@@ -1,0 +1,658 @@
+use std::num::NonZeroU32;
+
+use crate::bytes::{split, u8_at, u16_at, u32_at};
+use crate::error::{Error, Result};
+use crate::varint;
+
+/// The number of a page. The first is 1.
+pub type PageNumber = NonZeroU32;
+
+/// The largest row or index entry SQLite allows.
+const MAX_PAYLOAD: u64 = 0x7fff_ffff;
+
+/// What kind of B-tree page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Row numbers and the pages below them.
+    TableInterior,
+    /// Rows.
+    TableLeaf,
+    /// Index entries and the pages between them.
+    IndexInterior,
+    /// Index entries.
+    IndexLeaf,
+}
+
+/// One entry of a B-tree page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cell<'a> {
+    /// `child` holds the rows up to and including `rowid`.
+    TableInterior {
+        /// The page below.
+        child: PageNumber,
+        /// The largest row number there.
+        rowid: i64,
+    },
+    /// A row.
+    TableLeaf {
+        /// Its number.
+        rowid: i64,
+        /// Its record.
+        payload: Payload<'a>,
+    },
+    /// `child` holds the entries before this one.
+    IndexInterior {
+        /// The page below.
+        child: PageNumber,
+        /// The entry's record.
+        payload: Payload<'a>,
+    },
+    /// An index entry.
+    IndexLeaf {
+        /// Its record.
+        payload: Payload<'a>,
+    },
+}
+
+/// A record as a cell holds it: whole, or its start and where the rest is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Payload<'a> {
+    /// The size of the whole, at most 2³¹ − 1. A damaged file can claim any
+    /// size, so check it before allocating.
+    pub size: u32,
+    /// The part in this page.
+    pub local: &'a [u8],
+    /// The first overflow page. `None` when `local` is everything.
+    pub overflow: Option<PageNumber>,
+}
+
+/// A B-tree page.
+///
+/// [`parse`](Self::parse) looks at its header only. Every other method checks
+/// what it reads, but only [`check`](Self::check) finds cells that overlap.
+#[derive(Debug, Clone, Copy)]
+pub struct Page<'a> {
+    bytes: &'a [u8],
+    /// Where the page's header starts: 100 on page 1.
+    start: usize,
+    kind: Kind,
+    cells: u16,
+    content: usize,
+    right: Option<PageNumber>,
+}
+
+impl<'a> Page<'a> {
+    /// Reads page `number`. `usable` is the page without its reserved bytes.
+    ///
+    /// # Errors
+    ///
+    /// When the header is not that of a B-tree page.
+    pub fn parse(number: PageNumber, usable: &'a [u8]) -> Result<Self> {
+        if !(480..=65536).contains(&usable.len()) {
+            return Err(Error::Corrupt("impossible size of a page"));
+        }
+        let start = if number.get() == 1 { 100_usize } else { 0 };
+        let short = Error::Corrupt("a page shorter than its header");
+        let kind = match u8_at(usable, start).ok_or(short)? {
+            2 => Kind::IndexInterior,
+            5 => Kind::TableInterior,
+            10 => Kind::IndexLeaf,
+            13 => Kind::TableLeaf,
+            _ => return Err(Error::Corrupt("not a B-tree page")),
+        };
+        let field = |offset| u16_at(usable, start.saturating_add(offset)).ok_or(short);
+        let cells = field(3)?;
+        let content = match field(5)? {
+            0 => 65536,
+            content => usize::from(content),
+        };
+        let right = match kind {
+            Kind::TableInterior | Kind::IndexInterior => {
+                let raw = u32_at(usable, start.saturating_add(8)).ok_or(short)?;
+                Some(child(raw)?)
+            }
+            Kind::TableLeaf | Kind::IndexLeaf => None,
+        };
+        let page = Self {
+            bytes: usable,
+            start,
+            kind,
+            cells,
+            content,
+            right,
+        };
+        if content > usable.len() || page.pointers_end() > content {
+            return Err(Error::Corrupt("impossible start of a page's content"));
+        }
+        Ok(page)
+    }
+
+    /// What kind of page.
+    #[must_use]
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// How many cells it has.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        usize::from(self.cells)
+    }
+
+    /// Whether it has none.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cells == 0
+    }
+
+    /// The page below that holds everything after the last cell. `None` in a
+    /// leaf.
+    #[must_use]
+    pub fn right(&self) -> Option<PageNumber> {
+        self.right
+    }
+
+    /// Reads one cell. The first is 0.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such cell, or it breaks the format.
+    pub fn cell(&self, index: usize) -> Result<Cell<'a>> {
+        self.cell_at(self.pointer(index)?).map(|(cell, _)| cell)
+    }
+
+    /// Checks the page in full: that every cell is whole, that none overlaps
+    /// another or a free block, and that the free blocks are in order. The
+    /// order of the keys is not looked at.
+    ///
+    /// # Errors
+    ///
+    /// Names the first rule the page breaks.
+    pub fn check(&self) -> Result<()> {
+        let mut used = Vec::with_capacity(self.len());
+        for index in 0..self.len() {
+            let at = self.pointer(index)?;
+            let (_, size) = self.cell_at(at)?;
+            used.push((at, at.saturating_add(size)));
+        }
+        self.free_blocks(&mut used)?;
+        used.sort_unstable();
+        let mut end = self.content;
+        for (from, to) in used {
+            if from < end {
+                return Err(Error::Corrupt("overlapping content in a page"));
+            }
+            end = to;
+        }
+        if end > self.bytes.len() {
+            return Err(Error::Corrupt("content past the end of a page"));
+        }
+        Ok(())
+    }
+
+    /// Adds the free blocks to `used`. They are in rising order, and two of
+    /// them are at least 4 bytes apart, or they would be one. So this ends.
+    fn free_blocks(&self, used: &mut Vec<(usize, usize)>) -> Result<()> {
+        let short = Error::Corrupt("a free block outside its page");
+        let mut at = usize::from(u16_at(self.bytes, self.start.saturating_add(1)).ok_or(short)?);
+        while at != 0 {
+            let next = usize::from(u16_at(self.bytes, at).ok_or(short)?);
+            let size = usize::from(u16_at(self.bytes, at.saturating_add(2)).ok_or(short)?);
+            let end = at.saturating_add(size);
+            if size < 4 || end > self.bytes.len() {
+                return Err(Error::Corrupt("impossible size of a free block"));
+            }
+            if next != 0 && next < end.saturating_add(4) {
+                return Err(Error::Corrupt("free blocks out of order"));
+            }
+            used.push((at, end));
+            at = next;
+        }
+        Ok(())
+    }
+
+    fn header_size(&self) -> usize {
+        if self.right.is_some() { 12 } else { 8 }
+    }
+
+    fn pointers_end(&self) -> usize {
+        self.start
+            .saturating_add(self.header_size())
+            .saturating_add(self.len().saturating_mul(2))
+    }
+
+    /// Where a cell starts.
+    fn pointer(&self, index: usize) -> Result<usize> {
+        if index >= self.len() {
+            return Err(Error::Corrupt("no such cell"));
+        }
+        let at = self
+            .start
+            .saturating_add(self.header_size())
+            .saturating_add(index.saturating_mul(2));
+        let pointer = u16_at(self.bytes, at).map_or(0, usize::from);
+        if pointer < self.content {
+            return Err(Error::Corrupt("a cell before its page's content"));
+        }
+        Ok(pointer)
+    }
+
+    /// The cell at an offset, and the bytes it takes.
+    fn cell_at(&self, at: usize) -> Result<(Cell<'a>, usize)> {
+        let short = Error::Corrupt("a cell past the end of its page");
+        let whole = self.bytes.get(at..).ok_or(short)?;
+        let mut rest = whole;
+        let mut below = || -> Result<PageNumber> {
+            let (_, after) = split(rest, 4).ok_or(short)?;
+            let raw = u32_at(rest, 0).ok_or(short)?;
+            rest = after;
+            child(raw)
+        };
+        let cell = match self.kind {
+            Kind::TableInterior => Cell::TableInterior {
+                child: below()?,
+                rowid: number(&mut rest)?.cast_signed(),
+            },
+            Kind::TableLeaf => {
+                let size = number(&mut rest)?;
+                Cell::TableLeaf {
+                    rowid: number(&mut rest)?.cast_signed(),
+                    payload: self.payload(size, &mut rest)?,
+                }
+            }
+            Kind::IndexInterior => {
+                let child = below()?;
+                let size = number(&mut rest)?;
+                let payload = self.payload(size, &mut rest)?;
+                Cell::IndexInterior { child, payload }
+            }
+            Kind::IndexLeaf => {
+                let size = number(&mut rest)?;
+                let payload = self.payload(size, &mut rest)?;
+                Cell::IndexLeaf { payload }
+            }
+        };
+        // Freed, a cell must have room for a free block.
+        let size = whole.len().saturating_sub(rest.len()).max(4);
+        if size > whole.len() {
+            return Err(short);
+        }
+        Ok((cell, size))
+    }
+
+    /// Takes a payload of `size` bytes off `rest`, with its overflow page.
+    fn payload(&self, size: u64, rest: &mut &'a [u8]) -> Result<Payload<'a>> {
+        let short = Error::Corrupt("a cell past the end of its page");
+        if size > MAX_PAYLOAD {
+            return Err(Error::Corrupt("a payload larger than the format allows"));
+        }
+        let size = u32::try_from(size).map_err(|_| short)?;
+        let whole = usize::try_from(size).map_err(|_| short)?;
+        let kept = local(self.kind, self.bytes.len(), whole);
+        let (local, after) = split(rest, kept).ok_or(short)?;
+        *rest = after;
+        let mut overflow = None;
+        if kept < whole {
+            let raw = u32_at(after, 0).ok_or(short)?;
+            overflow = Some(child(raw)?);
+            *rest = split(after, 4).ok_or(short)?.1;
+        }
+        Ok(Payload {
+            size,
+            local,
+            overflow,
+        })
+    }
+}
+
+/// How many bytes of a payload stay in the page. The numbers are the format's.
+fn local(kind: Kind, usable: usize, size: usize) -> usize {
+    let part = |of: usize| {
+        let scaled = usable.saturating_sub(12).saturating_mul(of);
+        (scaled / 255).saturating_sub(23)
+    };
+    let most = match kind {
+        Kind::TableLeaf | Kind::TableInterior => usable.saturating_sub(35),
+        Kind::IndexLeaf | Kind::IndexInterior => part(64),
+    };
+    if size <= most {
+        return size;
+    }
+    // Fill the last overflow page, if that leaves no more than `most` here.
+    let least = part(32);
+    let odd = size
+        .saturating_sub(least)
+        .checked_rem(usable.saturating_sub(4))
+        .unwrap_or(0);
+    let filled = least.saturating_add(odd);
+    if filled <= most { filled } else { least }
+}
+
+fn number(rest: &mut &[u8]) -> Result<u64> {
+    let short = Error::Corrupt("a cell past the end of its page");
+    let (value, length) = varint::read(rest).ok_or(short)?;
+    *rest = split(rest, length).ok_or(short)?.1;
+    Ok(value)
+}
+
+/// A page that another refers to, which page 1 never is.
+fn child(raw: u32) -> Result<PageNumber> {
+    if raw < 2 {
+        return Err(Error::Corrupt("a reference to an impossible page"));
+    }
+    PageNumber::new(raw).ok_or(Error::Corrupt("a reference to an impossible page"))
+}
+
+fn link(raw: u32) -> Result<Option<PageNumber>> {
+    if raw == 0 {
+        Ok(None)
+    } else {
+        child(raw).map(Some)
+    }
+}
+
+/// Reads an overflow page: the next one, and the bytes of the payload here,
+/// of which the last page uses only as many as it needs.
+///
+/// # Errors
+///
+/// When it refers to a page that cannot be.
+pub fn overflow(usable: &[u8]) -> Result<(Option<PageNumber>, &[u8])> {
+    let short = Error::Corrupt("impossible size of a page");
+    let next = link(u32_at(usable, 0).ok_or(short)?)?;
+    Ok((next, split(usable, 4).ok_or(short)?.1))
+}
+
+/// A page of the freelist that lists other free pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trunk<'a> {
+    /// The next such page.
+    pub next: Option<PageNumber>,
+    leaves: &'a [u8],
+}
+
+impl<'a> Trunk<'a> {
+    /// Reads one. `usable` is the page without its reserved bytes.
+    ///
+    /// # Errors
+    ///
+    /// When it claims more pages than fit.
+    pub fn parse(usable: &'a [u8]) -> Result<Self> {
+        let short = Error::Corrupt("impossible size of a page");
+        let next = link(u32_at(usable, 0).ok_or(short)?)?;
+        let count = u32_at(usable, 4).ok_or(short)?;
+        let leaves = usize::try_from(count)
+            .ok()
+            .and_then(|count| count.checked_mul(4)?.checked_add(8))
+            .and_then(|end| usable.get(8..end))
+            .ok_or(Error::Corrupt("a freelist page with too many entries"))?;
+        Ok(Self { next, leaves })
+    }
+
+    /// The free pages it lists.
+    pub fn leaves(&self) -> impl ExactSizeIterator<Item = Result<PageNumber>> + use<'a> {
+        let (numbers, _) = self.leaves.as_chunks::<4>();
+        numbers
+            .iter()
+            .map(|bytes| child(u32::from_be_bytes(*bytes)))
+    }
+}
+
+/// The page at 1 GiB, which older systems lock and which therefore holds
+/// nothing. `page_size` must not be 0.
+#[must_use]
+pub fn lock_byte_page(page_size: u32) -> Option<PageNumber> {
+    let before = 0x4000_0000_u32.checked_div(page_size)?;
+    PageNumber::new(before.checked_add(1)?)
+}
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
+mod tests {
+    use super::*;
+
+    const TWO: PageNumber = PageNumber::new(2).unwrap();
+    const ONE: PageNumber = PageNumber::MIN;
+
+    /// A page of 512 bytes with these cells, at these offsets.
+    fn page(flag: u8, cells: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut bytes = vec![0; 512];
+        let start = cells.iter().map(|(at, _)| *at).min().unwrap_or(512);
+        bytes[0] = flag;
+        bytes[3..5].copy_from_slice(&u16::try_from(cells.len()).unwrap().to_be_bytes());
+        bytes[5..7].copy_from_slice(&start.to_be_bytes());
+        let header = if flag < 8 { 12 } else { 8 };
+        if flag < 8 {
+            bytes[8..12].copy_from_slice(&9_u32.to_be_bytes());
+        }
+        for (index, (at, cell)) in cells.iter().enumerate() {
+            let pointer = header + index * 2;
+            bytes[pointer..pointer + 2].copy_from_slice(&at.to_be_bytes());
+            let at = usize::from(*at);
+            bytes[at..at + cell.len()].copy_from_slice(cell);
+        }
+        bytes
+    }
+
+    fn check(bytes: &[u8]) -> Result<()> {
+        Page::parse(TWO, bytes)?.check()
+    }
+
+    #[track_caller]
+    fn damaged(bytes: &[u8], why: &'static str) {
+        assert_eq!(check(bytes), Err(Error::Corrupt(why)));
+    }
+
+    #[test]
+    fn a_leaf_with_rows() {
+        let bytes = page(
+            13,
+            &[(500, &[2, 1, b'a', b'b']), (506, &[1, 0x81, 0, b'c'])],
+        );
+        let page = Page::parse(TWO, &bytes).unwrap();
+        page.check().unwrap();
+        assert_eq!((page.len(), page.right()), (2, None));
+        let rowid = |index| match page.cell(index) {
+            Ok(Cell::TableLeaf { rowid, payload }) => (rowid, payload.local, payload.overflow),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(rowid(0), (1, &b"ab"[..], None));
+        assert_eq!(rowid(1), (128, &b"c"[..], None));
+        assert_eq!(page.cell(2), Err(Error::Corrupt("no such cell")));
+    }
+
+    #[test]
+    fn interior_pages() {
+        let bytes = page(
+            5,
+            &[(
+                500,
+                &[0, 0, 0, 7, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            )],
+        );
+        damaged(&bytes, "a cell past the end of its page");
+        let mut cell = vec![0, 0, 0, 7];
+        cell.extend([0xff; 9]);
+        let bytes = page(5, &[(499, &cell)]);
+        let table = Page::parse(TWO, &bytes).unwrap();
+        table.check().unwrap();
+        assert_eq!(table.right().unwrap().get(), 9);
+        let child = PageNumber::new(7).unwrap();
+        assert_eq!(table.cell(0), Ok(Cell::TableInterior { child, rowid: -1 }));
+
+        let bytes = page(2, &[(500, &[0, 0, 0, 7, 1, b'x'])]);
+        let index = Page::parse(TWO, &bytes).unwrap();
+        let payload = Payload {
+            size: 1,
+            local: b"x",
+            overflow: None,
+        };
+        assert_eq!(index.cell(0), Ok(Cell::IndexInterior { child, payload }));
+    }
+
+    #[test]
+    fn page_1_starts_after_the_file_header() {
+        let mut bytes = vec![0xee; 512];
+        bytes[100..108].copy_from_slice(&[13, 0, 0, 0, 0, 2, 0, 0]);
+        let page = Page::parse(ONE, &bytes).unwrap();
+        assert!(page.is_empty() && page.check().is_ok());
+        assert!(Page::parse(TWO, &bytes).is_err());
+    }
+
+    #[test]
+    fn a_content_start_of_0_means_65536() {
+        let mut bytes = vec![0; 65536];
+        bytes[0] = 10;
+        assert_eq!(check(&bytes), Ok(()));
+        bytes.pop();
+        damaged(&bytes, "impossible start of a page's content");
+    }
+
+    #[test]
+    fn local_sizes_from_the_format() {
+        // By hand from "The B-tree page format", for 4096 usable bytes:
+        // X = 4061 and 1002, M = 489.
+        for (kind, size, expected) in [
+            (Kind::TableLeaf, 4061, 4061),
+            (Kind::TableLeaf, 4062, 489),
+            (Kind::TableLeaf, 4581, 489),
+            (Kind::TableLeaf, 4582, 490),
+            (Kind::IndexLeaf, 1002, 1002),
+            (Kind::IndexLeaf, 1003, 489),
+            (Kind::IndexInterior, 4581 + 513, 1002),
+            (Kind::IndexInterior, 4581 + 514, 489),
+        ] {
+            assert_eq!(local(kind, 4096, size), expected, "{kind:?} {size}");
+        }
+    }
+
+    #[test]
+    fn a_payload_with_overflow() {
+        // 512 usable bytes: at most 477 here, at least 39.
+        let mut cell = vec![0x83, 0x5e, 1];
+        cell.extend([b'z'; 39]);
+        cell.extend([0, 0, 0, 5]);
+        let bytes = page(13, &[(400, &cell)]);
+        check(&bytes).unwrap();
+        let Ok(Cell::TableLeaf { payload, .. }) = Page::parse(TWO, &bytes).unwrap().cell(0) else {
+            panic!();
+        };
+        assert_eq!((payload.size, payload.local.len()), (478, 39));
+        assert_eq!(payload.overflow, PageNumber::new(5));
+        for impossible in [0, 1] {
+            *cell.last_mut().unwrap() = impossible;
+            let bytes = page(13, &[(400, &cell)]);
+            damaged(&bytes, "a reference to an impossible page");
+        }
+    }
+
+    #[test]
+    fn damaged_headers() {
+        for size in [0, 7, 479, 65537] {
+            damaged(&vec![13; size], "impossible size of a page");
+        }
+        damaged(&page(0, &[]), "not a B-tree page");
+        let mut bytes = page(13, &[]);
+        bytes[5..7].copy_from_slice(&513_u16.to_be_bytes());
+        damaged(&bytes, "impossible start of a page's content");
+        // More cells than fit before the content.
+        let mut bytes = page(13, &[(500, &[1, 1, 1])]);
+        bytes[4] = 255;
+        damaged(&bytes, "impossible start of a page's content");
+        let mut bytes = page(5, &[]);
+        bytes[11] = 0;
+        damaged(&bytes, "a reference to an impossible page");
+    }
+
+    #[test]
+    fn damaged_cells() {
+        let mut bytes = page(13, &[(500, &[1, 1, 1])]);
+        bytes[8..10].copy_from_slice(&499_u16.to_be_bytes());
+        damaged(&bytes, "a cell before its page's content");
+        bytes[8..10].copy_from_slice(&600_u16.to_be_bytes());
+        damaged(&bytes, "a cell past the end of its page");
+        // Its bytes fit, but not the 4 every cell takes.
+        damaged(
+            &page(13, &[(509, &[1, 1, 1])]),
+            "a cell past the end of its page",
+        );
+        damaged(
+            &page(13, &[(500, &[60, 1])]),
+            "a cell past the end of its page",
+        );
+        damaged(
+            &page(13, &[(500, &[0x88, 0x80, 0x80, 0x80, 0, 1])]),
+            "a payload larger than the format allows",
+        );
+        damaged(
+            &page(13, &[(500, &[3, 1, 9, 9, 9]), (504, &[1, 1, 9])]),
+            "overlapping content in a page",
+        );
+        // The same cell twice.
+        damaged(
+            &page(13, &[(500, &[1, 1, 9]), (500, &[1, 1, 9])]),
+            "overlapping content in a page",
+        );
+    }
+
+    #[test]
+    fn free_blocks() {
+        let with = |first: u16, blocks: &[(u16, u16, u16)]| {
+            let mut bytes = page(13, &[(400, &[1, 1, 1])]);
+            bytes[1..3].copy_from_slice(&first.to_be_bytes());
+            for (at, next, size) in blocks {
+                let at = usize::from(*at);
+                bytes[at..at + 2].copy_from_slice(&next.to_be_bytes());
+                bytes[at + 2..at + 4].copy_from_slice(&size.to_be_bytes());
+            }
+            bytes
+        };
+        check(&with(404, &[(404, 420, 10), (420, 0, 92)])).unwrap();
+        damaged(&with(511, &[]), "a free block outside its page");
+        damaged(
+            &with(404, &[(404, 0, 3)]),
+            "impossible size of a free block",
+        );
+        damaged(
+            &with(404, &[(404, 0, 109)]),
+            "impossible size of a free block",
+        );
+        let order = "free blocks out of order";
+        damaged(&with(404, &[(404, 404, 4)]), order);
+        damaged(&with(420, &[(420, 404, 4), (404, 420, 4)]), order);
+        damaged(&with(404, &[(404, 411, 4), (411, 0, 4)]), order);
+        damaged(&with(402, &[(402, 0, 8)]), "overlapping content in a page");
+        // In front of the content.
+        damaged(&with(300, &[(300, 0, 8)]), "overlapping content in a page");
+    }
+
+    #[test]
+    fn overflow_and_freelist_pages() {
+        let mut bytes = vec![0; 512];
+        assert_eq!(overflow(&bytes), Ok((None, &[0; 508][..])));
+        bytes[3] = 8;
+        bytes[7] = 2;
+        bytes[11] = 4;
+        assert_eq!(overflow(&bytes).unwrap().0, PageNumber::new(8));
+        let trunk = Trunk::parse(&bytes).unwrap();
+        assert_eq!(trunk.next, PageNumber::new(8));
+        let leaves: Vec<_> = trunk.leaves().collect();
+        assert_eq!(leaves[0].unwrap().get(), 4);
+        assert!(leaves[1].is_err() && leaves.len() == 2);
+        bytes[7] = 126;
+        assert_eq!(Trunk::parse(&bytes).unwrap().leaves().len(), 126);
+        bytes[7] = 127;
+        assert!(Trunk::parse(&bytes).is_err());
+        bytes[4] = 0xff;
+        assert!(Trunk::parse(&bytes).is_err());
+        bytes[3] = 1;
+        assert!(overflow(&bytes).is_err() && overflow(&[1]).is_err());
+    }
+
+    #[test]
+    fn the_lock_byte_page() {
+        assert_eq!(lock_byte_page(4096), PageNumber::new(262_145));
+        assert_eq!(lock_byte_page(65536), PageNumber::new(16385));
+        assert_eq!(lock_byte_page(0), None);
+    }
+}

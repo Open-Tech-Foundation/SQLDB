@@ -1,6 +1,24 @@
 //! The SQLite file format for SQLDB: header, pages, cells, records and WAL frames, as pure functions over bytes.
 //!
-//! Empty so far: see the
+//! Every function takes bytes that may come from a damaged or hostile file.
+//! They give an [`Error`], never a panic, and allocate nothing that such bytes
+//! can make large. Reading only, so far: see the
 //! [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
+//!
+//! The format itself is described at <https://sqlite.org/fileformat2.html>.
 
 #![forbid(unsafe_code)]
+
+mod bytes;
+mod error;
+mod header;
+mod page;
+mod record;
+pub mod varint;
+mod wal;
+
+pub use error::{Error, Result};
+pub use header::{Header, ReadOnly};
+pub use page::{Cell, Kind, Page, PageNumber, Payload, Trunk, lock_byte_page, overflow};
+pub use record::{Record, Value, Values};
+pub use wal::{Checksum, Frame, WalHeader};

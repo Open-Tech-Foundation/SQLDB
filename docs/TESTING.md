@@ -38,6 +38,7 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 | `referee slt` | The SQL Logic Test corpus, by the rules of the original runner. `tsr slt:fetch` downloads it at a pinned commit and hash |
 | `referee crash` | Runs the engine unmodified under `strace` (so on Linux only) and replays its writes on the simulated disk, with a power cut at every one. SQLite then opens what is left |
 | `referee/edb.sh` | The same for edb, which opens and checks its own files |
+| `referee/tests/format.rs` | Reads files SQLite wrote with `otf-sqldb-format` alone: every row and index entry in order, and every page accounted for. Then changes single bytes: where SQLite's `integrity_check` finds nothing wrong, reading must succeed and agree |
 | `referee/consumers.sh` | The suites of ES-Runtime and its Drizzle, Prisma and Kysely adapters |
 
 - `planted:<fault>` is SQLite with a fault added on purpose, such as a dropped
@@ -48,6 +49,9 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
   sync of a directory.
 - `referee/tests/findings` holds what was found in other engines, as scripts
   that SQLite must pass.
+
+**Fuzz targets** are in `fuzz/`, one for each parser. `tsr fuzz` starts them from
+pieces of a database SQLite makes.
 
 **Speed** is measured with a committed benchmark against SQLite on the same
 machine. The release target is in [PLAN.md](PLAN.md#m6-first-release).

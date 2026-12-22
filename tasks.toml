@@ -130,8 +130,13 @@ run = "./referee/edb.sh"
 [tasks.consumers]
 run = "./referee/consumers.sh"
 
+# Every fuzz target for 30 seconds, all at once. Needs cargo-fuzz and nightly.
+# For longer, or for one: scripts/fuzz.sh 600 page
+[tasks.fuzz]
+run = "./scripts/fuzz.sh"
+
 # What a pull request must pass, needing nothing beyond a Rust toolchain and
-# Python. `msrv`, `deny` and the referee need extra tools or take longer, and run
+# Python. `msrv`, `deny`, `fuzz` and the referee need extra tools or take longer, and run
 # as their own CI jobs.
 [tasks.ci]
 deps = ["docs:check", "fmt", "clippy", "crates", "readmes", "test", "test:doc", "doc"]

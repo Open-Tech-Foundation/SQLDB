@@ -51,6 +51,7 @@ answers, compatibility, speed, size.
 | With a hot rollback journal, left by a crash | After recovery | After recovery |
 | `auto_vacuum` or `incremental_vacuum` | Yes | No: `ReadOnlyFormat` |
 | Schema formats 1–3 | Yes | No |
+| Schema formats above 4 | No | No |
 | Any page size, 512–65536; any reserved size that leaves 480 usable bytes | Yes | Yes |
 | UTF-16 text | No | No |
 | Read version above 2 | No | No |

@@ -28,6 +28,10 @@ md-5 = "0.11"
 # The same version and features as ES-Runtime.
 turso_core = { version = "0.8.4", default-features = false, features = ["fs", "encryption", "json", "uuid", "time"] }
 
+[dev-dependencies]
+# Its reading of real files is compared with SQLite's.
+otf-sqldb-format = { path = "../crates/otf-sqldb-format" }
+
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "forbid"

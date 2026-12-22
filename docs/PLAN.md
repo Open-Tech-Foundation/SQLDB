@@ -9,7 +9,7 @@ pass. Tick a task in the same change that finishes it.
 | Milestone | Result | Status |
 |---|---|---|
 | [M0](#m0-referee) | Referee: the test tools | Done |
-| [M1](#m1-read) | Reads SQLite files | — |
+| [M1](#m1-read) | Reads SQLite files | In progress |
 | [M2](#m2-write) | Writes them, and survives power cuts | — |
 | [M3](#m3-core-sql) | Core SQL | — |
 | [M4](#m4-complete-sql) | All SQL in the spec; the ORMs pass | — |
@@ -35,7 +35,7 @@ findings reported.
 
 ## M1: Read
 
-- [ ] `otf-sqldb-format`: header, pages, cells, records, WAL frames, checksums
+- [x] `otf-sqldb-format`: header, pages, cells, records, WAL frames, checksums
 - [ ] B-tree cursors and overflow chains
 - [ ] WAL reading
 - [ ] `integrity_check`

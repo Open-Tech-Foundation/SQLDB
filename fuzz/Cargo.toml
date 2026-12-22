@@ -1,0 +1,45 @@
+[package]
+name = "otf-sqldb-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Its own workspace: cargo-fuzz builds on nightly with sanitizer flags, which
+# must not leak into the main workspace's build.
+[workspace]
+
+[dependencies]
+# The fuzzing runtime, never shipped.
+libfuzzer-sys = "0.4.13"
+otf-sqldb-format = { path = "../crates/otf-sqldb-format" }
+
+[[bin]]
+name = "header"
+path = "fuzz_targets/header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "page"
+path = "fuzz_targets/page.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "record"
+path = "fuzz_targets/record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wal"
+path = "fuzz_targets/wal.rs"
+test = false
+doc = false
+bench = false

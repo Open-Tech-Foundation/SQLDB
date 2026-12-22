@@ -31,3 +31,7 @@ versioning: [SemVer](https://semver.org/).
 - Runners for edb (`tsr edb:crash`) and for the ES-Runtime, Drizzle, Prisma and
   Kysely suites (`tsr consumers`), and the first findings in Turso
   (`tsr turso:findings`).
+- `otf-sqldb-format` reads the file header, B-tree, overflow and freelist pages,
+  cells, records, and WAL headers and frames. Damaged bytes are an error that
+  names the broken rule.
+- `tsr fuzz`, which fuzzes each of those parsers.

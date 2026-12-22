@@ -1,0 +1,43 @@
+"""Write starting inputs for the fuzz targets, cut from a database SQLite makes.
+
+    python3 -I scripts/fuzz-seeds.py fuzz/corpus
+"""
+
+import pathlib
+import sqlite3
+import sys
+import tempfile
+
+corpus = pathlib.Path(sys.argv[1])
+SIZE = 512
+
+
+def seed(target: str, name: str, content: bytes) -> None:
+    folder = corpus / target
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"seed-{name}").write_bytes(content)
+
+
+with tempfile.TemporaryDirectory() as folder:
+    path = pathlib.Path(folder) / "a.db"
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA page_size = {SIZE}")
+    db.execute("PRAGMA journal_mode = WAL")
+    db.execute("CREATE TABLE t(a, b)")
+    db.execute("CREATE INDEX i ON t(b, a)")
+    for n in range(60):
+        db.execute("INSERT INTO t VALUES (?, ?)", (n * 1.5, "x" * (n * 13)))
+    db.execute("DELETE FROM t WHERE rowid % 3 = 0")
+    db.commit()
+    wal = pathlib.Path(f"{path}-wal").read_bytes()
+    seed("wal", "whole", wal[: 32 + 6 * (SIZE + 24)])
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    data = path.read_bytes()
+    seed("header", "first", data[:100])
+    for at in range(0, len(data), SIZE):
+        first = b"\0" if at == 0 else b"\1"
+        seed("page", str(at // SIZE + 1), first + data[at : at + SIZE])
+    db.close()
+
+seed("record", "types", bytes([8, 0, 1, 2, 8, 9, 17, 14, 255, 1, 2]) + b"hi!")
+seed("record", "real", bytes([2, 7, 64, 4, 0, 0, 0, 0, 0, 0]))
