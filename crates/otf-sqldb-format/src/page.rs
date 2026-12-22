@@ -252,6 +252,45 @@ impl<'a> Page<'a> {
         Ok(())
     }
 
+    /// The bytes between its pointers and its content. There may be more that are
+    /// free, in between its cells.
+    #[must_use]
+    pub fn gap(&self) -> usize {
+        self.content.saturating_sub(self.pointers_end())
+    }
+
+    /// The bytes a cell takes, with its pointer: its [`Item::space`].
+    ///
+    /// # Errors
+    ///
+    /// As [`cell`](Self::cell).
+    pub fn space(&self, index: usize) -> Result<usize> {
+        let (_, size) = self.cell_at(self.pointer(index)?)?;
+        Ok(size.max(LEAST).saturating_add(2))
+    }
+
+    /// Whether [`edit_page`] can do this.
+    ///
+    /// # Errors
+    ///
+    /// When the cell to be replaced breaks the format.
+    pub fn can_edit(&self, index: usize, replace: bool, item: Option<&Item<'_>>) -> Result<bool> {
+        let new = item.map_or(0, Item::space);
+        let mut room = self.gap();
+        if replace {
+            let old = self.space(index)?;
+            if old == new {
+                return Ok(true);
+            }
+            if u16_at(self.bytes, self.start.saturating_add(1)) != Some(0) {
+                // Moving cells would run over the free blocks.
+                return Ok(false);
+            }
+            room = room.saturating_add(old);
+        }
+        Ok(new <= room && index <= self.len())
+    }
+
     fn header_size(&self) -> usize {
         if self.right.is_some() { 12 } else { 8 }
     }
@@ -426,6 +465,20 @@ impl Item<'_> {
         self.body.len().saturating_add(child).max(LEAST)
     }
 
+    /// Writes it at an offset. `None` when it does not fit there.
+    fn write(&self, page: &mut [u8], at: usize) -> Option<()> {
+        let mut rest = page.get_mut(at..)?.get_mut(..self.size())?;
+        if let Some(child) = self.child {
+            let (first, after) = rest.split_first_chunk_mut()?;
+            *first = child.get().to_be_bytes();
+            rest = after;
+        }
+        let (body, spare) = rest.split_at_mut_checked(self.body.len())?;
+        body.copy_from_slice(&self.body);
+        spare.fill(0);
+        Some(())
+    }
+
     /// The row number in a cell of a table's leaf.
     ///
     /// # Errors
@@ -478,13 +531,7 @@ pub fn write_page(
     let mut pointer = if interior { 12_usize } else { 8 };
     for item in items {
         end = end.checked_sub(item.size()).ok_or(full)?;
-        let mut at = end;
-        let child = item.child.map(|child| child.get().to_be_bytes());
-        for part in [child.as_ref().map_or(&[][..], |child| child), &item.body] {
-            let after = at.saturating_add(part.len());
-            page.get_mut(at..after).ok_or(full)?.copy_from_slice(part);
-            at = after;
-        }
+        item.write(page, end).ok_or(full)?;
         put_u16(page, pointer, end.saturating_add(start)).ok_or(full)?;
         pointer = pointer.saturating_add(2);
     }
@@ -500,6 +547,74 @@ pub fn write_page(
         put_u32(page, 8, right.get()).ok_or(full)?;
     }
     Ok(())
+}
+
+/// Changes one cell of page `number` and leaves the others: takes out the one at
+/// `index` if `replace`, and puts `item` there if there is one. A page that was
+/// sound stays so.
+///
+/// # Errors
+///
+/// When [`Page::can_edit`] says no, the item is not of this kind, or the page is
+/// damaged. It may then be partly changed.
+pub fn edit_page(
+    number: PageNumber,
+    usable: &mut [u8],
+    index: usize,
+    replace: bool,
+    item: Option<&Item<'_>>,
+) -> Result<()> {
+    let full = Error::Corrupt("more cells than fit in a page");
+    let page = Page::parse(number, usable)?;
+    if item.is_some_and(|item| item.child.is_some() != page.kind.is_interior()) {
+        return Err(Error::Corrupt("cells of another kind of page"));
+    }
+    if !page.can_edit(index, replace, item)? {
+        return Err(full);
+    }
+    let start = page.start;
+    let pointers = start.saturating_add(page.header_size());
+    let place = pointers.saturating_add(index.saturating_mul(2));
+    let (mut count, mut content) = (page.len(), page.content);
+    let mut end = page.pointers_end();
+    if replace {
+        let at = page.pointer(index)?;
+        let size = page.space(index)?.saturating_sub(2);
+        if let Some(item) = item
+            && item.size() == size
+        {
+            return item.write(usable, at).ok_or(full);
+        }
+        // Closes the hole, by moving what is before it.
+        let after = content.saturating_add(size);
+        usable.copy_within(content..at, after);
+        usable.get_mut(content..after).ok_or(full)?.fill(0);
+        for pointer in usable
+            .get_mut(pointers..end)
+            .ok_or(full)?
+            .as_chunks_mut::<2>()
+            .0
+        {
+            let old = usize::from(u16::from_be_bytes(*pointer));
+            if old < at {
+                put_u16(pointer, 0, old.saturating_add(size)).ok_or(full)?;
+            }
+        }
+        usable.copy_within(place.saturating_add(2)..end, place);
+        end = end.saturating_sub(2);
+        put_u16(usable, end, 0).ok_or(full)?;
+        count = count.saturating_sub(1);
+        content = after;
+    }
+    if let Some(item) = item {
+        content = content.checked_sub(item.size()).ok_or(full)?;
+        item.write(usable, content).ok_or(full)?;
+        usable.copy_within(place..end, place.saturating_add(2));
+        put_u16(usable, place, content).ok_or(full)?;
+        count = count.saturating_add(1);
+    }
+    put_u16(usable, start.saturating_add(3), count).ok_or(full)?;
+    put_u16(usable, start.saturating_add(5), content).ok_or(full)
 }
 
 /// How many bytes of a payload stay in the page. The numbers are the format's.
@@ -978,5 +1093,128 @@ mod tests {
         assert_eq!(lock_byte_page(4096), PageNumber::new(262_145));
         assert_eq!(lock_byte_page(65536), PageNumber::new(16385));
         assert_eq!(lock_byte_page(0), None);
+    }
+
+    /// The cells of a page, and that it is sound and has no gaps but the one.
+    fn contents(number: PageNumber, bytes: &[u8], tidy: bool) -> Vec<Item<'static>> {
+        let page = Page::parse(number, bytes).unwrap();
+        let stray = page.check().unwrap();
+        assert!(!tidy || stray == 0);
+        let items: Vec<_> = (0..page.len())
+            .map(|index| page.item(index).unwrap().into_owned())
+            .collect();
+        if tidy {
+            let used: usize = items.iter().map(Item::space).sum();
+            assert_eq!(page.gap() + used, page.kind().room(number, bytes.len()));
+            // Nothing is left of what was removed.
+            let gap = &bytes[page.pointers_end()..page.content];
+            assert!(gap.iter().all(|byte| *byte == 0));
+            for (index, item) in items.iter().enumerate() {
+                assert_eq!(page.space(index).unwrap(), item.space());
+            }
+        }
+        items
+    }
+
+    #[test]
+    fn one_cell_changed_in_place() {
+        let mut next = 5_u32;
+        let mut random = |below: usize| {
+            next = next.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (next >> 16) as usize % below
+        };
+        let (mut done, mut refused) = (0, 0);
+        for (number, size, kind) in [
+            (1, 512, Kind::TableLeaf),
+            (2, 512, Kind::TableLeaf),
+            (2, 4096, Kind::IndexLeaf),
+            (2, 512, Kind::IndexInterior),
+            (3, 65536, Kind::TableLeaf),
+        ] {
+            let number = PageNumber::new(number).unwrap();
+            let interior = kind.is_interior();
+            let right = interior.then_some(PageNumber::new(9).unwrap());
+            let mut bytes = vec![0; size];
+            write_page(number, &mut bytes, kind, &[], right).unwrap();
+            let file = bytes[..if number.get() == 1 { 100 } else { 0 }].to_vec();
+            let mut model: Vec<Item<'static>> = Vec::new();
+            for _ in 0..3000 {
+                let replace = !model.is_empty() && random(2) == 0;
+                let index = random(model.len() + usize::from(!replace));
+                let item = (!replace || random(2) == 0).then(|| {
+                    // Some so short that they are filled up.
+                    let most = if random(4) == 0 { 2 } else { 60 };
+                    let local = vec![u8::try_from(random(256)).unwrap(); random(most)];
+                    let rowid =
+                        (kind == Kind::TableLeaf).then_some(i64::try_from(random(300)).unwrap());
+                    let mut item =
+                        Item::entry(rowid, u32::try_from(local.len()).unwrap(), &local, None);
+                    item.child = interior.then_some(PageNumber::new(7).unwrap());
+                    item
+                });
+                let page = Page::parse(number, &bytes).unwrap();
+                if !page.can_edit(index, replace, item.as_ref()).unwrap() {
+                    let old = if replace { model[index].space() } else { 0 };
+                    assert!(item.as_ref().unwrap().space() > page.gap() + old);
+                    let before = bytes.clone();
+                    assert!(edit_page(number, &mut bytes, index, replace, item.as_ref()).is_err());
+                    assert_eq!(bytes, before);
+                    refused += 1;
+                    continue;
+                }
+                edit_page(number, &mut bytes, index, replace, item.as_ref()).unwrap();
+                model.splice(index..index + usize::from(replace), item);
+                assert_eq!(contents(number, &bytes, true), model);
+                assert_eq!(Page::parse(number, &bytes).unwrap().right(), right);
+                assert_eq!(&bytes[..file.len()], file);
+                done += 1;
+            }
+        }
+        assert!(done > 5000 && refused > 500, "{done} {refused}");
+    }
+
+    #[test]
+    fn what_fills_up_a_short_cell_is_zero() {
+        let number = PageNumber::new(2).unwrap();
+        let mut bytes = vec![0; 512];
+        let long = Item::entry(None, 3, &[7; 3], None);
+        let short = Item::entry(None, 1, &[8], None);
+        assert_eq!(long.space(), short.space());
+        write_page(number, &mut bytes, Kind::IndexLeaf, &[long], None).unwrap();
+        edit_page(number, &mut bytes, 0, true, Some(&short)).unwrap();
+        assert_eq!(bytes[508..], [1, 8, 0, 0]);
+    }
+
+    #[test]
+    fn free_blocks_are_not_run_over() {
+        let number = PageNumber::new(2).unwrap();
+        let row = |id, size| Item::entry(Some(id), size, &vec![1; size as usize], None);
+        let mut bytes = vec![0; 512];
+        let rows = [row(1, 20), row(2, 20), row(3, 20)];
+        write_page(number, &mut bytes, Kind::TableLeaf, &rows, None).unwrap();
+        // As SQLite removes the second: its 22 bytes are now a free block.
+        let at = 512 - 44;
+        bytes[at..at + 4].copy_from_slice(&[0, 0, 0, 22]);
+        bytes.copy_within(12..14, 10);
+        bytes[4] = 2;
+        put_u16(&mut bytes, 1, at).unwrap();
+        assert_eq!(contents(number, &bytes, false).len(), 2);
+        let page = Page::parse(number, &bytes).unwrap();
+        assert!(!page.can_edit(0, true, None).unwrap());
+        assert!(!page.can_edit(0, true, Some(&row(1, 5))).unwrap());
+        assert!(
+            !page.can_edit(3, false, Some(&row(1, 5))).unwrap(),
+            "no such place"
+        );
+        assert!(page.can_edit(9, true, None).is_err());
+        // Adding one is safe, and so is another of the same size.
+        edit_page(number, &mut bytes, 2, false, Some(&row(4, 5))).unwrap();
+        edit_page(number, &mut bytes, 1, true, Some(&row(9, 20))).unwrap();
+        assert_eq!(
+            contents(number, &bytes, false),
+            [row(1, 20), row(9, 20), row(4, 5)]
+        );
+        let wrong = Item::separator(PageNumber::new(5).unwrap(), 1);
+        assert!(edit_page(number, &mut bytes, 0, false, Some(&wrong)).is_err());
     }
 }

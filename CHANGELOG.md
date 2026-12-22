@@ -22,6 +22,9 @@ versioning: [SemVer](https://semver.org/).
 - `Storage`, the trait a host implements, with in-memory and file versions.
 - `tsr referee:crash:sqldb`, power cuts at every write of SQLDB on real files, and
   `tsr bench:storage`, its speed beside SQLite.
+- Faster large transactions: entries are changed in place, and a transaction larger
+  than the cache writes over its own frames in the WAL, which no longer grows with
+  every change.
 - The exclusive lock on real files, on Linux, macOS and Windows, which keeps out
   SQLite and other programs. On Linux it needs `rustix`.
 - `otf-sqldb-sim`, a test tool: a disk that loses, reorders and tears writes that

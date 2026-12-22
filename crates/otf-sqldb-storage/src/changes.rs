@@ -48,14 +48,64 @@ struct Spill {
     limit: usize,
     /// After the last frame written. `None` before the first.
     tail: Option<Tail>,
+    /// Before the first frame written.
+    start: Option<Tail>,
+    /// Whether any was written over, so that the checksums are wrong.
+    overwritten: bool,
     /// Where the newest version of each page that was written is.
     written: BTreeMap<PageNumber, u64>,
-    /// Pages read back.
+    /// Pages that were written, or read back.
     cache: Cache,
 }
 
 /// How many bytes to write at once.
 const BATCH: usize = 1 << 18;
+
+impl Tail {
+    /// Appends whole frames, and moves on past them.
+    fn write(&mut self, storage: &impl Storage, bytes: &mut Vec<u8>) -> Result<()> {
+        if !bytes.is_empty() {
+            storage.write(Role::Wal, self.at, bytes)?;
+            self.at = self.at.saturating_add(to_u64(bytes.len()));
+            bytes.clear();
+        }
+        Ok(())
+    }
+}
+
+/// Writes the frames from `tail` to `end` again with the right checksums. None
+/// of them has a commit.
+fn sum_again(storage: &impl Storage, mut tail: Tail, end: u64) -> Result<Tail> {
+    let wrong = || {
+        Error::Page(
+            1,
+            FormatError::Corrupt("the WAL changed while it was written"),
+        )
+    };
+    let page_size = usize::try_from(tail.header.page_size).map_err(|_| wrong())?;
+    let frame = page_size.saturating_add(Frame::HEADER);
+    let most = BATCH.checked_div(frame).unwrap_or(0).max(1);
+    let mut old = vec![0; most.saturating_mul(frame)];
+    let mut bytes = Vec::with_capacity(old.len());
+    while tail.at < end {
+        let left = usize::try_from(end.saturating_sub(tail.at)).unwrap_or(usize::MAX);
+        let part = old.get_mut(..left.min(most.saturating_mul(frame)));
+        let part = part.ok_or_else(wrong)?;
+        if storage.read(Role::Wal, tail.at, part)? < part.len() {
+            return Err(wrong());
+        }
+        for frame in part.chunks(frame) {
+            let (header, page) = frame.split_at_checked(Frame::HEADER).ok_or_else(wrong)?;
+            let number = header.first_chunk().map(|bytes| u32::from_be_bytes(*bytes));
+            let number = number.and_then(PageNumber::new).ok_or_else(wrong)?;
+            tail.checksum = tail
+                .header
+                .write_frame(tail.checksum, number, None, page, &mut bytes);
+        }
+        tail.write(storage, &mut bytes)?;
+    }
+    Ok(tail)
+}
 
 impl<S: Storage> Reader<S> {
     /// Begins to change the database, in memory.
@@ -93,6 +143,21 @@ impl<S: Storage> Changes<S> {
             None => self.page(number)?,
         };
         Ok(self.changed.entry(number).or_insert(page).change())
+    }
+
+    /// Changes a page as `edit` does, given what it holds now.
+    pub(crate) fn edit(
+        &mut self,
+        number: PageNumber,
+        mut page: PageRef,
+        edit: impl FnOnce(&mut [u8]) -> otf_sqldb_format::Result<()>,
+    ) -> Result<()> {
+        // The other holder, so that it need not be copied.
+        self.changed.remove(&number);
+        page.edit(edit)
+            .map_err(|error| Error::Page(number.get(), error))?;
+        self.changed.insert(number, page);
+        Ok(())
     }
 
     /// The usable bytes of a page whose content no longer matters, such as a
@@ -154,6 +219,8 @@ impl<S: Storage> Changes<S> {
             shared,
             limit,
             tail: None,
+            start: None,
+            overwritten: false,
             written: BTreeMap::new(),
             cache: Cache::new(limit),
         });
@@ -202,6 +269,10 @@ impl<S: Storage> Changes<S> {
 
     /// Writes the changed pages to the WAL, and keeps them no longer. The last
     /// one ends the transaction if `commit` is the size of the database.
+    ///
+    /// A page that this transaction wrote before is written over its old frame,
+    /// or the WAL would grow without end. Until the commit, no one reads these
+    /// frames, so their checksums can wait for it.
     fn append(&mut self, commit: Option<u32>) -> Result<()> {
         let Some(spill) = &mut self.spill else {
             return Ok(());
@@ -211,26 +282,48 @@ impl<S: Storage> Changes<S> {
             Some(tail) => tail,
             None => spill.shared.begin(storage)?,
         };
+        let start = spill.start.get_or_insert_with(|| tail.clone());
+        let changed = std::mem::take(&mut self.changed);
+        // The commit is marked on the last frame of all, so on a new one.
+        let last = changed.last_key_value().map(|(number, _)| *number);
+        let last = last.filter(|_| commit.is_some());
+        let (old, new): (Vec<_>, Vec<_>) = changed
+            .iter()
+            .partition(|(number, _)| Some(**number) != last && spill.written.contains_key(number));
+        for (number, page) in old {
+            if let Some(at) = spill.written.get(number) {
+                storage.write(Role::Wal, *at, page.whole())?;
+                spill.overwritten = true;
+            }
+        }
+        if commit.is_some() && spill.overwritten {
+            tail = sum_again(storage, start.clone(), tail.at)?;
+        }
+
         let mut bytes = Vec::new();
-        let mut start = tail.at;
-        let last = self.changed.last_key_value().map(|(number, _)| *number);
-        for (number, page) in &self.changed {
+        for (number, page) in new {
             let commit = commit.filter(|_| Some(*number) == last);
             let commit = commit.and_then(PageNumber::new);
-            let at = start.saturating_add(to_u64(bytes.len().saturating_add(Frame::HEADER)));
+            let at = to_u64(bytes.len().saturating_add(Frame::HEADER));
+            let at = tail.at.saturating_add(at);
             tail.checksum =
                 tail.header
                     .write_frame(tail.checksum, *number, commit, page.whole(), &mut bytes);
             spill.written.insert(*number, at);
-            if bytes.len() >= BATCH || Some(*number) == last {
-                storage.write(Role::Wal, start, &bytes)?;
-                start = start.saturating_add(to_u64(bytes.len()));
-                bytes.clear();
+            if bytes.len() >= BATCH {
+                tail.write(storage, &mut bytes)?;
             }
         }
-        tail.at = start;
+        tail.write(storage, &mut bytes)?;
         spill.tail = Some(tail);
-        self.changed.clear();
+        if commit.is_none() {
+            // Most are soon wanted again.
+            for (number, page) in changed {
+                if let Some(at) = spill.written.get(&number) {
+                    spill.cache.put((number, *at), page);
+                }
+            }
+        }
         Ok(())
     }
 

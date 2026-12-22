@@ -47,6 +47,18 @@ impl PageRef {
         held.whole.get_mut(..usable).unwrap_or_default()
     }
 
+    /// Lets `edit` change the usable bytes of a page, which must stay sound if it
+    /// was. Copies the page if anyone else holds it.
+    pub(crate) fn edit<E>(
+        &mut self,
+        edit: impl FnOnce(&mut [u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let checked = self.0.checked.load(Ordering::Relaxed);
+        edit(self.change())?;
+        self.0.checked.store(checked, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Checks the page with `check`, unless it passed before.
     pub(crate) fn check_once<E>(&self, check: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         // It only ever goes from false to true for the same bytes, so a thread
@@ -160,6 +172,15 @@ impl Cache {
         page
     }
 
+    /// Adds a page that was just written, in place of what was there before.
+    pub(crate) fn put(&self, key: Key, page: PageRef) {
+        if let Some(entry) = self.state().pages.get_mut(&key) {
+            entry.page = page;
+            return;
+        }
+        self.add(key, page);
+    }
+
     /// Notes that the database file now holds this version of a page.
     pub(crate) fn moved(&self, (number, version): Key) {
         let mut state = self.state();
@@ -248,6 +269,35 @@ mod tests {
         }
         cache.add(number, page(page_number));
         false
+    }
+
+    #[test]
+    fn an_edited_page_is_as_checked_as_before() {
+        let mut page = PageRef::new(vec![0; 8], 8);
+        let checks = |page: &PageRef| {
+            let mut count = 0;
+            let mut check = || {
+                count += 1;
+                Ok::<_, ()>(())
+            };
+            page.check_once(&mut check).unwrap();
+            count
+        };
+        let set = |bytes: &mut [u8]| {
+            bytes[0] = 1;
+            Ok::<_, ()>(())
+        };
+        page.edit(set).unwrap();
+        assert_eq!(checks(&page), 1);
+        // Also when it has to be copied.
+        let other = page.clone();
+        page.edit(set).unwrap();
+        assert_eq!(checks(&page), 0);
+        // One that failed may be anything.
+        assert!(page.edit(|_| Err(())).is_err());
+        assert_eq!((checks(&page), checks(&other)), (1, 0));
+        page.change();
+        assert_eq!(checks(&page), 1);
     }
 
     #[test]

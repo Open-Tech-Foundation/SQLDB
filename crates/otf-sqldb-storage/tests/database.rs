@@ -663,3 +663,29 @@ fn threads() {
         assert_eq!(sum(&rows(&reader)), 100 * ACCOUNTS);
     }
 }
+
+#[test]
+fn a_large_transaction_writes_over_its_own_frames() {
+    let file = MemoryStorage::new();
+    let small = options(|options| options.cache = 8 * 512);
+    let database = Database::open(file.another(), small).unwrap();
+    commit(&database, 1, 1);
+    let before = file.size(Role::Wal).unwrap().unwrap();
+    let mut transaction = database.write(NOW).unwrap();
+    // Far apart each time, so that every page is moved to the WAL often.
+    for step in 0..4000 {
+        put(&mut transaction, step * 77 % 401, step, 60);
+    }
+    transaction.commit().unwrap();
+    let found = rows(&database.read());
+    assert_eq!(found.len(), 401);
+    assert!(database.read().check(3).unwrap().is_empty());
+    let frames = (file.size(Role::Wal).unwrap().unwrap() - before) / (512 + 24);
+    let pages = u64::from(database.read().pages());
+    // Once for each page, and once more for the one with the commit.
+    assert!(frames <= pages + 1, "{frames} frames, {pages} pages");
+    // Whoever comes next finds every checksum right.
+    drop(database);
+    let database = Database::open(file.another(), options(|_| ())).unwrap();
+    assert_eq!(rows(&database.read()), found);
+}

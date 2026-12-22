@@ -89,7 +89,9 @@ These rules make the guarantees of SPEC §6.2 hold.
 - A B-tree page is checked in full the first time it is used as one, and that is
   remembered with it in the cache: type, cell count, cell bounds, overlaps,
   freeblock chain. Later reads rely on it, until the page is changed.
-- A page that changes is written anew as a whole, without gaps. One that is too
+- One entry of a leaf is changed in place, where the page has room and no free
+  blocks are in the way. The page stays without gaps, and counts as checked.
+- Otherwise a page that changes is written anew as a whole. One that is too
   full, or less than a third full after a removal, shares its entries out with up
   to two neighbours. The page above is then treated the same way.
 - Sequential inserts split pages unevenly to keep them full.
@@ -109,7 +111,8 @@ These rules make the guarantees of SPEC §6.2 hold.
 
 1. A write transaction changes copies of pages in memory. If they exceed the
    cache, they go to the WAL early, without a commit mark. If it is undone, the
-   next one writes over them.
+   next one writes over them. A page that goes there again is written over its own
+   frame, and the checksums are put right at the commit.
 2. Commit appends the changed pages as frames; the last carries the commit mark
    and the new size. With `synchronous = FULL`, the WAL is synced before
    `COMMIT` returns.

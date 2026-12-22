@@ -1,14 +1,15 @@
 //! Changing B-trees, their overflow chains and the freelist.
 //!
-//! A page that changes is written anew as a whole. If its cells then need more
-//! or much less than a page, they are shared out again with those of up to two
-//! neighbours. That changes the page above, which is treated the same way.
+//! A change to one entry of a leaf is made in place where it can be. Otherwise
+//! the page is written anew as a whole. If its cells need more or much less than
+//! a page, they are shared out again with those of up to two neighbours. That
+//! changes the page above, which is treated the same way.
 
 use std::ops::Range;
 
 use otf_sqldb_format::{
-    Error as FormatError, Header, Item, KeyPart, Kind, Page, PageNumber, Trunk, local, overflow,
-    write_page,
+    Error as FormatError, Header, Item, KeyPart, Kind, Page, PageNumber, Trunk, edit_page, local,
+    overflow, write_page,
 };
 
 use crate::cache::PageRef;
@@ -121,6 +122,11 @@ fn share_out(
     Some(parts)
 }
 
+/// As in SQLite: with less than a third in use, sharing out is worth it.
+fn is_sparse(space: usize, usable: usize) -> bool {
+    space.saturating_mul(3) < usable
+}
+
 impl<S: Storage> Changes<S> {
     /// Does something that would leave a tree half changed if it failed. If it
     /// does, nothing more can be done but to drop the transaction.
@@ -156,7 +162,7 @@ impl<S: Storage> Changes<S> {
     pub fn put_row(&mut self, root: PageNumber, rowid: i64, record: &[u8]) -> Result<bool> {
         self.sound()?;
         let (found, path) = self.table(root).place_row(rowid)?;
-        self.put(&path, found, Some(rowid), record)?;
+        self.put(path, found, Some(rowid), record)?;
         Ok(found)
     }
 
@@ -175,7 +181,7 @@ impl<S: Storage> Changes<S> {
     ) -> Result<bool> {
         self.sound()?;
         let (found, path) = self.index(root).place_key(key)?;
-        self.put(&path, found, None, record)?;
+        self.put(path, found, None, record)?;
         Ok(found)
     }
 
@@ -188,7 +194,7 @@ impl<S: Storage> Changes<S> {
         self.sound()?;
         let (found, path) = self.table(root).place_row(rowid)?;
         if found {
-            self.remove(&path, None)?;
+            self.remove(path, None)?;
         }
         Ok(found)
     }
@@ -211,7 +217,7 @@ impl<S: Storage> Changes<S> {
         // always in a leaf.
         let longer = cursor.before(path)?;
         let between = (longer.len() > place.saturating_add(1)).then_some(place);
-        self.remove(&longer, between)?;
+        self.remove(longer, between)?;
         Ok(true)
     }
 
@@ -291,7 +297,7 @@ impl<S: Storage> Changes<S> {
 
     fn put(
         &mut self,
-        path: &[Level],
+        mut path: Vec<Level>,
         found: bool,
         rowid: Option<i64>,
         record: &[u8],
@@ -300,10 +306,10 @@ impl<S: Storage> Changes<S> {
             .ok()
             .filter(|_| record.len() <= MAX_RECORD)
             .ok_or(Error::TooLarge)?;
-        let Some((level, above)) = path.split_last() else {
+        let Some(level) = path.last() else {
             return Ok(());
         };
-        let mut node = Node::read(level.number, &level.bytes)?;
+        let kind = level.page()?.kind();
         let old = if found {
             self.chain(level)?
         } else {
@@ -313,7 +319,7 @@ impl<S: Storage> Changes<S> {
         let mut change = Change::Other;
         if !found {
             change = Change::Appended;
-            for level in path {
+            for level in &path {
                 if !at_end(level)? {
                     change = Change::Added;
                 }
@@ -323,7 +329,14 @@ impl<S: Storage> Changes<S> {
             for page in old {
                 changes.free(page)?;
             }
-            let mut item = changes.entry(node.kind, rowid, size, record)?;
+            let mut item = changes.entry(kind, rowid, size, record)?;
+            if changes.edit_leaf(&mut path, found, Some(&item), change)? {
+                return Ok(());
+            }
+            let Some((level, above)) = path.split_last() else {
+                return Ok(());
+            };
+            let mut node = Node::read(level.number, &level.bytes)?;
             if !found {
                 node.items.insert(level.index.min(node.items.len()), item);
             } else if let Some(place) = node.items.get_mut(level.index) {
@@ -332,42 +345,96 @@ impl<S: Storage> Changes<S> {
             }
             let mut nodes: Vec<_> = above.iter().map(|_| None).collect();
             nodes.push(Some(node));
-            changes.settle(path, nodes, change)
+            changes.settle(&path, nodes, change)
         })
+    }
+
+    /// Changes the leaf at the end of a path in place: takes the entry out if
+    /// `replace`, and puts the item there. Returns `false`, and has done nothing,
+    /// if that cannot be done or the pages should be shared out again.
+    fn edit_leaf(
+        &mut self,
+        path: &mut Vec<Level>,
+        replace: bool,
+        item: Option<&Item<'_>>,
+        change: Change,
+    ) -> Result<bool> {
+        let below_root = path.len() > 1;
+        let Some(level) = path.last() else {
+            return Ok(false);
+        };
+        let wrong = |error| Error::Page(level.number.get(), error);
+        let page = level.page()?;
+        if page.kind().is_interior() || !page.can_edit(level.index, replace, item).map_err(wrong)? {
+            return Ok(false);
+        }
+        if below_root && change == Change::Other {
+            let room = page.kind().room(level.number, self.size());
+            let old = if replace {
+                page.space(level.index).map_err(wrong)?
+            } else {
+                0
+            };
+            let left = room.saturating_sub(page.gap()).saturating_sub(old);
+            if is_sparse(
+                left.saturating_add(item.map_or(0, Item::space)),
+                self.size(),
+            ) {
+                return Ok(false);
+            }
+        }
+        let Some(level) = path.pop() else {
+            return Ok(false);
+        };
+        path.clear();
+        let (number, index) = (level.number, level.index);
+        self.edit(number, level.bytes, |bytes| {
+            edit_page(number, bytes, index, replace, item)
+        })?;
+        Ok(true)
     }
 
     /// Removes the entry at the end of the path. If `between`, that takes the
     /// place of the one at this depth, which is what goes.
-    fn remove(&mut self, path: &[Level], between: Option<usize>) -> Result<()> {
-        let Some(level) = path.last() else {
+    fn remove(&mut self, mut path: Vec<Level>, between: Option<usize>) -> Result<()> {
+        let goes = match between {
+            Some(depth) => path.get(depth),
+            None => path.last(),
+        };
+        let Some(goes) = goes else {
             return Ok(());
         };
-        let lost = |level: &Level| corrupt(level.number, "an entry that is not there");
-        let mut nodes: Vec<Option<Node<'_>>> = path.iter().map(|_| None).collect();
-        let mut node = Node::read(level.number, &level.bytes)?;
-        if level.index >= node.items.len() {
-            return Err(lost(level));
-        }
-        let taken = node.items.remove(level.index);
-        if let Some(last) = nodes.last_mut() {
-            *last = Some(node);
-        }
-        let mut goes = level;
-        if let Some(depth) = between {
-            goes = path.get(depth).ok_or_else(|| lost(level))?;
-            let mut node = Node::read(goes.number, &goes.bytes)?;
-            let place = node.items.get_mut(goes.index).ok_or_else(|| lost(goes))?;
-            place.body = taken.body;
-            if let Some(slot) = nodes.get_mut(depth) {
-                *slot = Some(node);
-            }
-        }
         let old = self.chain(goes)?;
         self.whole(|changes| {
             for page in old {
                 changes.free(page)?;
             }
-            changes.settle(path, nodes, Change::Other)
+            if between.is_none() && changes.edit_leaf(&mut path, true, None, Change::Other)? {
+                return Ok(());
+            }
+            let lost = |level: &Level| corrupt(level.number, "an entry that is not there");
+            let Some(level) = path.last() else {
+                return Ok(());
+            };
+            let mut nodes: Vec<Option<Node<'_>>> = path.iter().map(|_| None).collect();
+            let mut node = Node::read(level.number, &level.bytes)?;
+            if level.index >= node.items.len() {
+                return Err(lost(level));
+            }
+            let taken = node.items.remove(level.index);
+            if let Some(last) = nodes.last_mut() {
+                *last = Some(node);
+            }
+            if let Some(depth) = between {
+                let goes = path.get(depth).ok_or_else(|| lost(level))?;
+                let mut node = Node::read(goes.number, &goes.bytes)?;
+                let place = node.items.get_mut(goes.index).ok_or_else(|| lost(goes))?;
+                place.body = taken.body;
+                if let Some(slot) = nodes.get_mut(depth) {
+                    *slot = Some(node);
+                }
+            }
+            changes.settle(&path, nodes, Change::Other)
         })
     }
 
@@ -389,8 +456,7 @@ impl<S: Storage> Changes<S> {
             };
             let space = node.space();
             let fits = space <= node.kind.room(level.number, self.size());
-            // As in SQLite: with less than a third in use, it is worth it.
-            let sparse = change == Change::Other && space.saturating_mul(3) < self.size();
+            let sparse = change == Change::Other && is_sparse(space, self.size());
             if fits && !sparse {
                 self.write(level.number, node.kind, &node.items, node.right)?;
                 continue;

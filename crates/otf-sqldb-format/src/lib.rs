@@ -25,7 +25,8 @@ pub use header::{Header, ReadOnly};
 pub use journal::{JournalHeader, SUPER_JOURNAL_TAIL, names_super_journal};
 pub use order::{Collation, KeyPart};
 pub use page::{
-    Cell, Item, Kind, Page, PageNumber, Payload, Trunk, local, lock_byte_page, overflow, write_page,
+    Cell, Item, Kind, Page, PageNumber, Payload, Trunk, edit_page, local, lock_byte_page, overflow,
+    write_page,
 };
 pub use pointer_map::Owner;
 pub use record::{Record, Value, Values, write_record};
