@@ -66,14 +66,19 @@ fn the_other_program() {
                 "ok".to_owned()
             }
             sql => {
-                let connection = connection.get_or_insert_with(|| {
-                    let connection = Connection::open(path).unwrap();
-                    connection.busy_timeout(Duration::ZERO).unwrap();
-                    connection
-                });
-                match connection.execute_batch(sql) {
-                    Ok(()) => "ok".to_owned(),
-                    Err(error) => error.to_string(),
+                // Kept once it is open, and tried again if it could not be.
+                let opened = match connection.take() {
+                    Some(connection) => Ok(connection),
+                    None => Connection::open(path),
+                };
+                match opened {
+                    Ok(opened) => {
+                        opened.busy_timeout(Duration::ZERO).unwrap();
+                        let done = opened.execute_batch(sql);
+                        connection = Some(opened);
+                        done.map_or_else(|error| error.to_string(), |()| "ok".to_owned())
+                    }
+                    Err(error) => format!("{NOT_OPENED}{error}"),
                 }
             }
         };
@@ -134,8 +139,13 @@ impl Drop for Other {
 const READ: &str = "SELECT count(*) FROM t";
 const WRITE: &str = "INSERT INTO w VALUES (5000000, 'theirs', 1)";
 
+const NOT_OPENED: &str = "cannot open: ";
+
 fn is_refused(answer: &str) -> bool {
-    answer.contains("locked") || answer.contains("locking protocol")
+    // On opening a file, SQLite reads its header before it takes a lock. On
+    // Windows a lock also keeps others from reading, so it gets no further.
+    let unread = cfg!(windows) && answer.starts_with(&format!("{NOT_OPENED}disk I/O error"));
+    unread || answer.contains("locked") || answer.contains("locking protocol")
 }
 
 #[test]

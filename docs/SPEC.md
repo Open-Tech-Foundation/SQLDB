@@ -227,7 +227,9 @@ whose sync failed, it can still be there when the database is opened again.
 - With it, programs using SQLDB on the same machine read and write one file.
   A program that dies releases its locks.
 - SQLite tools stay locked out. Most wait about 10 seconds and then report
-  "locking protocol".
+  "locking protocol". On Windows, one that opens the file meanwhile reports
+  "disk I/O error", as a lock there also keeps others from reading. For the same
+  reason the file cannot be copied there while it is open.
 - A host must not open the database's files itself while a connection is open: on
   POSIX systems, closing any handle to a file drops its locks. Opening it again
   through `otf-sqldb-os` is safe, and a busy error.
