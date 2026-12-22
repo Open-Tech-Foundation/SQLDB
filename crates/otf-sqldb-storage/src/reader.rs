@@ -1,21 +1,74 @@
+use std::sync::Arc;
+
 use otf_sqldb_format::{Error as FormatError, Header, PageNumber, lock_byte_page};
 
 use crate::cache::{Cache, PageRef};
 use crate::cursor::Cursor;
-use crate::log::Log;
+use crate::database::Lease;
+use crate::log::{Log, Wal};
 use crate::{Error, Result, Role, Storage};
 
 /// A database open for reading, as of its last commit when it was opened. That
 /// may be in the WAL.
 ///
-/// It takes no locks yet, so nobody may write to the database meanwhile.
+/// One from [`Database::read`](crate::Database::read) stays as it is while
+/// others write. One opened by itself takes no locks and changes nothing, so
+/// nobody may write to the database meanwhile.
 #[derive(Debug)]
 pub struct Reader<S> {
-    storage: S,
+    files: Arc<Files<S>>,
     header: Header,
     pages: u32,
-    log: Option<Log>,
-    cache: Cache,
+    view: Option<View>,
+    lease: Option<Arc<Lease>>,
+}
+
+impl<S> Clone for Reader<S> {
+    fn clone(&self) -> Self {
+        Self {
+            files: Arc::clone(&self.files),
+            header: self.header.clone(),
+            pages: self.pages,
+            view: self.view.clone(),
+            lease: self.lease.clone(),
+        }
+    }
+}
+
+/// The files of a database, and pages of them in memory.
+#[derive(Debug)]
+pub(crate) struct Files<S> {
+    pub(crate) storage: S,
+    pub(crate) cache: Cache,
+}
+
+impl<S> Files<S> {
+    pub(crate) fn with_new_cache(self, cache: usize, header: &Header) -> Self {
+        Self {
+            storage: self.storage,
+            cache: Cache::new(in_pages(cache, header.page_size)),
+        }
+    }
+}
+
+/// Which part of the WAL counts.
+#[derive(Debug, Clone)]
+pub(crate) struct View {
+    pub(crate) wal: Arc<Wal>,
+    /// Only versions before this one.
+    pub(crate) end: u64,
+}
+
+/// How many pages these bytes are.
+pub(crate) fn in_pages(bytes: usize, page_size: u32) -> usize {
+    let size = usize::try_from(page_size).unwrap_or(usize::MAX);
+    bytes.checked_div(size).unwrap_or(0)
+}
+
+/// Where the database file has a page.
+pub(crate) fn page_offset(number: PageNumber, page_size: u32) -> u64 {
+    let before = u64::from(number.get()).saturating_sub(1);
+    before.saturating_mul(page_size.into())
 }
 
 /// Where cursors read pages from: a [`Reader`], or the
@@ -36,13 +89,7 @@ pub trait Source {
 }
 
 /// The memory for pages when none is given, as in SQLite.
-const CACHE: usize = 2 * 1024 * 1024;
-
-/// Where the newest version of a page is. `at` is where the database has it.
-fn locate(log: Option<&Log>, number: PageNumber, at: u64) -> (Role, u64) {
-    log.and_then(|log| log.find(number))
-        .map_or((Role::Database, at), |at| (Role::Wal, at))
-}
+pub(crate) const CACHE: usize = 2 * 1024 * 1024;
 
 impl<S: Storage> Reader<S> {
     /// Opens a database. `None` when it is empty: a file without a single byte
@@ -75,12 +122,15 @@ impl<S: Storage> Reader<S> {
         let log = Log::read(&storage)?;
         let mut bytes = [0; Header::SIZE];
         // The newest page 1: a checkpoint cut short can leave the file's torn.
-        let (file, at) = locate(log.as_ref(), PageNumber::MIN, 0);
+        let newest = log
+            .as_ref()
+            .and_then(|log| log.wal.find(PageNumber::MIN, u64::MAX));
+        let (file, at) = newest.map_or((Role::Database, 0), |at| (Role::Wal, at));
         let count = storage.read(file, at, &mut bytes)?;
         let whole = |error| Error::Page(1, error);
         let header = Header::parse(bytes.get(..count).unwrap_or_default()).map_err(whole)?;
         let held = if let Some(log) = &log {
-            if log.page_size != header.page_size {
+            if log.header.page_size != header.page_size {
                 return Err(whole(FormatError::Corrupt(
                     "the WAL has pages of another size",
                 )));
@@ -95,14 +145,46 @@ impl<S: Storage> Reader<S> {
         if pages > held {
             return Err(whole(FormatError::Corrupt("the file is cut short")));
         }
-        let size = usize::try_from(header.page_size).unwrap_or(usize::MAX);
-        Ok(Some(Self {
-            cache: Cache::new(cache.checked_div(size).unwrap_or(0)),
+        let files = Files {
             storage,
+            cache: Cache::new(in_pages(cache, header.page_size)),
+        };
+        let view = log.map(|log| View {
+            wal: Arc::new(log.wal),
+            end: log.end,
+        });
+        Ok(Some(Self::at(Arc::new(files), header, pages, view, None)))
+    }
+
+    pub(crate) fn at(
+        files: Arc<Files<S>>,
+        header: Header,
+        pages: u32,
+        view: Option<View>,
+        lease: Option<Arc<Lease>>,
+    ) -> Self {
+        Self {
+            files,
             header,
             pages,
-            log,
-        }))
+            view,
+            lease,
+        }
+    }
+
+    /// What it is made of, unless someone else uses the files too.
+    pub(crate) fn into_parts(self) -> Option<(Files<S>, Header, u32, Option<View>)> {
+        let files = Arc::try_unwrap(self.files).ok()?;
+        Some((files, self.header, self.pages, self.view))
+    }
+
+    pub(crate) fn files(&self) -> &Arc<Files<S>> {
+        &self.files
+    }
+
+    /// Which commit this shows.
+    pub(crate) fn end(&self) -> Option<u64> {
+        self.view.as_ref().map(|view| view.end)
     }
 
     /// The file's header.
@@ -132,7 +214,10 @@ impl<S: Storage> Source for Reader<S> {
     }
 
     fn page(&self, number: PageNumber) -> Result<PageRef> {
-        if let Some(page) = self.cache.get(number) {
+        let view = self.view.as_ref();
+        let found = view.and_then(|view| Some((view, view.wal.find(number, view.end)?)));
+        let key = (number, found.map_or(0, |(_, version)| version));
+        if let Some(page) = self.files.cache.get(key) {
             return Ok(page);
         }
         let wrong = |what| Error::Page(number.get(), FormatError::Corrupt(what));
@@ -143,16 +228,17 @@ impl<S: Storage> Source for Reader<S> {
         if lock_byte_page(size) == Some(number) {
             return Err(wrong("the page kept free for locks is in use"));
         }
-        let before = u64::from(number.get()).saturating_sub(1);
-        let at = before.saturating_mul(u64::from(size));
         let length = |bytes| usize::try_from(bytes).map_err(|_| wrong("impossible size of a page"));
         let usable = length(self.header.usable())?;
         let mut bytes = vec![0; length(size)?];
-        let (file, at) = locate(self.log.as_ref(), number, at);
+        let (file, at) = match found {
+            Some((view, version)) => (Role::Wal, view.wal.place(version)),
+            None => (Role::Database, page_offset(number, size)),
+        };
         // Only the reserved bytes may be missing, and then count as zeros.
-        if self.storage.read(file, at, &mut bytes)? < usable {
+        if self.files.storage.read(file, at, &mut bytes)? < usable {
             return Err(wrong("the page is cut short"));
         }
-        Ok(self.cache.add(number, PageRef::new(bytes, usable)))
+        Ok(self.files.cache.add(key, PageRef::new(bytes, usable)))
     }
 }

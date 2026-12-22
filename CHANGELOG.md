@@ -49,6 +49,9 @@ versioning: [SemVer](https://semver.org/).
 - Changing tables and indexes in `otf-sqldb-storage`, in memory: adding, replacing
   and removing entries, making and dropping trees, overflow chains and the
   freelist.
+- `Database` in `otf-sqldb-storage`: snapshots for readers, one writer at a time,
+  commits to the WAL that share syncs, transactions larger than memory,
+  checkpoints, and recovery when it is opened. For files in WAL mode so far.
 - `tsr referee:read` and `tsr referee:read:all`, which read whole databases with
   SQLDB and compare every table and index with SQLite.
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.

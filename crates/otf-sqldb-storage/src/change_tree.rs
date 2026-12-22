@@ -121,13 +121,14 @@ fn share_out(
     Some(parts)
 }
 
-impl<S: Storage> Changes<'_, S> {
+impl<S: Storage> Changes<S> {
     /// Does something that would leave a tree half changed if it failed. If it
     /// does, nothing more can be done but to drop the transaction.
     fn whole<T>(&mut self, act: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.sound()?;
         self.broken = true;
         let done = act(self)?;
+        self.spill_if_large()?;
         self.broken = false;
         Ok(done)
     }
@@ -279,7 +280,7 @@ impl<S: Storage> Changes<'_, S> {
     /// When an earlier change was left half done, or page 1 cannot be read.
     pub fn seal(&mut self) -> Result<()> {
         self.sound()?;
-        if self.changed().len() == 0 {
+        if self.is_unchanged() {
             return Ok(());
         }
         let (pages, free) = (self.pages(), self.free_pages);

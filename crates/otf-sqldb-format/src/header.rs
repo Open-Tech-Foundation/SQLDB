@@ -1,5 +1,6 @@
-use crate::bytes::{put_u32, u8_at, u16_at, u32_at};
+use crate::bytes::{put_u16, put_u32, u8_at, u16_at, u32_at};
 use crate::error::{Error, Result};
+use crate::page::{Kind, PageNumber, write_page};
 
 /// The version of SQLite whose behaviour is followed, as files say it.
 const SQLITE_VERSION: u32 = 3_055_000;
@@ -123,6 +124,40 @@ impl Header {
         })
     }
 
+    /// Page 1 of a new database without tables: in WAL mode, with UTF-8 text and
+    /// schema format 4. `page_size` must be one that is allowed.
+    ///
+    /// # Errors
+    ///
+    /// When it is not.
+    pub fn new_database(page_size: u32) -> Result<Vec<u8>> {
+        let wrong = Error::NotADatabase("impossible page size");
+        let size = usize::try_from(page_size).map_err(|_| wrong)?;
+        let mut page = vec![0; size];
+        let start = page.first_chunk_mut::<{ Self::SIZE }>().ok_or(wrong)?;
+        for (place, byte) in start.iter_mut().zip(b"SQLite format 3\0") {
+            *place = *byte;
+        }
+        let stored = if size == 65536 { 1 } else { size };
+        put_u16(start, 16, stored).ok_or(wrong)?;
+        // Versions, reserved bytes and payload fractions.
+        put_u32(start, 18, 0x0202_0040).ok_or(wrong)?;
+        put_u16(start, 22, 0x2020).ok_or(wrong)?;
+        for (at, value) in [
+            (24, 1),
+            (28, 1),
+            (44, 4),
+            (56, 1),
+            (92, 1),
+            (96, SQLITE_VERSION),
+        ] {
+            put_u32(start, at, value).ok_or(wrong)?;
+        }
+        Self::parse(start)?;
+        write_page(PageNumber::MIN, &mut page, Kind::TableLeaf, &[], None)?;
+        Ok(page)
+    }
+
     /// Records in page 1 that a transaction changed the database: its size, the
     /// freelist, and that the size can be trusted.
     ///
@@ -189,6 +224,22 @@ mod tests {
             bytes[*at] = *byte;
         }
         Header::parse(&bytes)
+    }
+
+    #[test]
+    fn a_new_database() {
+        for bits in 9..=16 {
+            let page = Header::new_database(1 << bits).unwrap();
+            let header = Header::parse(&page).unwrap();
+            assert_eq!((header.page_size, page.len()), (1 << bits, 1 << bits));
+            assert!(header.wal && header.read_only().is_none());
+            assert_eq!((header.pages, header.schema_format), (Some(1), 4));
+            let page = crate::Page::parse(PageNumber::MIN, &page).unwrap();
+            assert_eq!((page.check(), page.len()), (Ok(0), 0));
+        }
+        for size in [0, 1, 256, 1000, 1 << 17] {
+            assert!(Header::new_database(size).is_err());
+        }
     }
 
     #[test]

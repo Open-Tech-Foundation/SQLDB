@@ -82,7 +82,7 @@ fuzz_target!(|bytes: &[u8]| {
 });
 
 fn index(
-    changes: &mut Changes<'_, MemoryStorage>,
+    changes: &mut Changes<MemoryStorage>,
     root: PageNumber,
     what: u8,
     n: i64,

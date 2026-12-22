@@ -217,7 +217,8 @@ opened again.
 
 Commits that are waiting at the same time share one disk sync. `COMMIT` still
 returns only after a sync that covers it, and readers see a commit only once it
-is synced. If that sync fails, every commit it covered fails.
+is synced. If that sync fails, every commit it covered fails. Like any commit
+whose sync failed, it can still be there when the database is opened again.
 
 ### 5.4 Several programs
 

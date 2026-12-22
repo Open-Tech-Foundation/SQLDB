@@ -101,6 +101,73 @@ impl WalHeader {
         valid.then_some((header, u32_at(bytes, 4)?))
     }
 
+    /// The header of a new WAL.
+    #[must_use]
+    pub fn new(page_size: u32, checkpoint: u32, salts: (u32, u32)) -> Self {
+        let mut header = Self {
+            big_endian: false,
+            page_size,
+            checkpoint,
+            salts,
+            checksum: Checksum::default(),
+        };
+        let bytes = header.to_bytes();
+        header.checksum = Checksum::default().over(false, bytes.get(..24).unwrap_or_default());
+        header
+    }
+
+    /// The header as it is stored.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let words = [
+            if self.big_endian {
+                0x377f_0683
+            } else {
+                0x377f_0682
+            },
+            Self::VERSION,
+            self.page_size,
+            self.checkpoint,
+            self.salts.0,
+            self.salts.1,
+            self.checksum.0,
+            self.checksum.1,
+        ];
+        let mut bytes = [0; Self::SIZE];
+        for (place, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *place = u32::to_be_bytes(word);
+        }
+        bytes
+    }
+
+    /// Adds a frame to `bytes`: its header and the page. `previous` is the
+    /// checksum of the frame before it, or of this header. `commit` is the size
+    /// of the database, in the last frame of a transaction. Returns where the
+    /// next frame's checksum continues from.
+    pub fn write_frame(
+        &self,
+        previous: Checksum,
+        number: PageNumber,
+        commit: Option<PageNumber>,
+        page: &[u8],
+        bytes: &mut Vec<u8>,
+    ) -> Checksum {
+        let mut start = [0; 8];
+        let words = [number.get(), commit.map_or(0, PageNumber::get)];
+        for (place, word) in start.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *place = word.to_be_bytes();
+        }
+        let checksum = previous
+            .over(self.big_endian, &start)
+            .over(self.big_endian, page);
+        bytes.extend(start);
+        for word in [self.salts.0, self.salts.1, checksum.0, checksum.1] {
+            bytes.extend(word.to_be_bytes());
+        }
+        bytes.extend_from_slice(page);
+        checksum
+    }
+
     /// Reads a frame: its header and page together. `previous` is the checksum
     /// of the frame before it, or of this header. `None` when it is not valid
     /// there: that is where the WAL ends.
@@ -235,5 +302,32 @@ mod tests {
             WalHeader::parse(&header(0x377f_0682, 3_007_000, 512)[..31]),
             Ok(None)
         );
+    }
+
+    #[test]
+    fn what_is_written_reads_the_same() {
+        let two = PageNumber::new(2).unwrap();
+        for big_endian in [false, true] {
+            let mut header = WalHeader::new(512, 7, (8, u32::MAX));
+            if big_endian {
+                header.big_endian = true;
+                header.checksum = Checksum::default().over(true, &header.to_bytes()[..24]);
+            }
+            assert_eq!(
+                WalHeader::parse(&header.to_bytes()),
+                Ok(Some(header.clone()))
+            );
+            let mut bytes = Vec::new();
+            let first = header.write_frame(header.checksum, two, None, &[7; 512], &mut bytes);
+            header.write_frame(first, PageNumber::MIN, Some(two), &[8; 512], &mut bytes);
+            let (one, other) = bytes.split_at(536);
+            let frame = header.frame(header.checksum, one).unwrap();
+            assert_eq!((frame.page, frame.commit), (two, None));
+            assert_eq!(frame.checksum, first);
+            let frame = header.frame(first, other).unwrap();
+            assert_eq!((frame.page, frame.commit), (PageNumber::MIN, Some(two)));
+            // Only in its place.
+            assert!(header.frame(header.checksum, other).is_none());
+        }
     }
 }

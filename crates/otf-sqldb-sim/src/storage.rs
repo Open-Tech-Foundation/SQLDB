@@ -71,6 +71,25 @@ impl SimStorage {
         self.lock_log().ops.push(op);
     }
 
+    /// After a failed sync the system may drop what it could not write, and
+    /// still show it to programs. A later sync then has nothing to do. So this
+    /// takes it out of the log, and leaves it readable.
+    fn forget(&self, lost: FileId) {
+        let mut log = self.lock_log();
+        let synced = log.ops.iter().rposition(|op| *op == Op::Sync(lost));
+        let mut index = 0_usize;
+        log.ops.retain(|op| {
+            let pending = synced.is_none_or(|synced| index > synced);
+            index = index.saturating_add(1);
+            let on_it = match op {
+                Op::Write { file, .. } | Op::Truncate { file, .. } => *file == lost,
+                Op::Create(file) | Op::Remove(file) => *file == lost,
+                Op::Sync(_) | Op::SyncDirectory | Op::Mark(_) => false,
+            };
+            !(pending && on_it)
+        });
+    }
+
     fn check(&self, kind: Kind) -> Result<()> {
         if self.faults.check(kind) {
             return Err(io::Error::other(format!("planned fault: {kind:?}")).into());
@@ -97,7 +116,10 @@ impl Storage for SimStorage {
     }
 
     fn sync(&self, file: Role) -> Result<()> {
-        self.check(Kind::Sync)?;
+        if let Err(error) = self.check(Kind::Sync) {
+            self.forget(id(file));
+            return Err(error);
+        }
         self.inner.sync(file)?;
         self.record(Op::Sync(id(file)));
         Ok(())

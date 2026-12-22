@@ -26,6 +26,7 @@ dependencies = [
 name = "otf-sqldb-sim"
 version = "0.0.0"
 dependencies = [
+ "otf-sqldb-format",
  "otf-sqldb-storage",
 ]
 

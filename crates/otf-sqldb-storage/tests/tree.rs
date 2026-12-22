@@ -50,7 +50,7 @@ fn empty(reserved: u8) -> MemoryStorage {
 /// One transaction. Its result must be sound.
 fn change<T>(
     file: &MemoryStorage,
-    act: impl FnOnce(&mut Changes<'_, MemoryStorage>) -> Result<T>,
+    act: impl FnOnce(&mut Changes<MemoryStorage>) -> Result<T>,
 ) -> T {
     let reader = Reader::open(file.another()).unwrap().unwrap();
     let mut changes = reader.changes().unwrap();
@@ -294,7 +294,7 @@ fn a_schema_over_many_pages() {
 #[test]
 fn free_pages_are_used_again() {
     let file = empty(0);
-    let fill = |changes: &mut Changes<'_, MemoryStorage>| {
+    let fill = |changes: &mut Changes<MemoryStorage>| {
         for n in 0..300 {
             changes.put_row(number(2), n, &blob(700))?;
             let record = entry(n, 700);

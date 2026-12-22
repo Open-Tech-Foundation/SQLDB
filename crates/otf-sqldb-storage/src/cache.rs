@@ -81,6 +81,9 @@ impl fmt::Debug for PageRef {
     }
 }
 
+/// A page and which version of it: 0 is the one in the database file.
+pub(crate) type Key = (PageNumber, u64);
+
 /// The pages read last, up to a limit, by the S3-FIFO rules.
 ///
 /// A new page waits in a short queue. If it is used again there it moves to the
@@ -95,12 +98,12 @@ pub(crate) struct Cache {
 
 #[derive(Debug, Default)]
 struct State {
-    pages: HashMap<PageNumber, Entry>,
-    new: VecDeque<PageNumber>,
-    main: VecDeque<PageNumber>,
-    /// Dropped from `new` lately: only their numbers.
-    dropped: VecDeque<PageNumber>,
-    remembered: HashSet<PageNumber>,
+    pages: HashMap<Key, Entry>,
+    new: VecDeque<Key>,
+    main: VecDeque<Key>,
+    /// Dropped from `new` lately: only their keys.
+    dropped: VecDeque<Key>,
+    remembered: HashSet<Key>,
 }
 
 #[derive(Debug)]
@@ -127,38 +130,64 @@ impl Cache {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn get(&self, number: PageNumber) -> Option<PageRef> {
+    pub(crate) fn get(&self, key: Key) -> Option<PageRef> {
         let mut state = self.state();
-        let entry = state.pages.get_mut(&number)?;
+        let entry = state.pages.get_mut(&key)?;
         entry.uses = entry.uses.saturating_add(1).min(MOST_USES);
         Some(entry.page.clone())
     }
 
     /// Adds a page that was just read. If another thread was faster, gives the
     /// one that is there.
-    pub(crate) fn add(&self, number: PageNumber, page: PageRef) -> PageRef {
+    pub(crate) fn add(&self, key: Key, page: PageRef) -> PageRef {
         let mut state = self.state();
-        if let Some(entry) = state.pages.get(&number) {
+        if let Some(entry) = state.pages.get(&key) {
             return entry.page.clone();
         }
         while state.pages.len() >= self.limit {
             state.remove_one(self.limit);
         }
-        if state.remembered.remove(&number) {
-            state.main.push_back(number);
+        if state.remembered.remove(&key) {
+            state.main.push_back(key);
         } else {
-            state.new.push_back(number);
+            state.new.push_back(key);
         }
         let entry = Entry {
             page: page.clone(),
             uses: 0,
         };
-        state.pages.insert(number, entry);
+        state.pages.insert(key, entry);
         page
+    }
+
+    /// Notes that the database file now holds this version of a page.
+    pub(crate) fn moved(&self, (number, version): Key) {
+        let mut state = self.state();
+        let newest = state.pages.get(&(number, version));
+        let newest = newest.map(|entry| entry.page.clone());
+        match newest {
+            Some(page) => {
+                // The other key is never asked for again, and leaves in time.
+                if let Some(entry) = state.pages.get_mut(&(number, 0)) {
+                    entry.page = page;
+                } else {
+                    drop(state);
+                    self.add((number, 0), page);
+                }
+            }
+            None => state.forget((number, 0)),
+        }
     }
 }
 
 impl State {
+    fn forget(&mut self, key: Key) {
+        if self.pages.remove(&key).is_some() {
+            self.new.retain(|other| *other != key);
+            self.main.retain(|other| *other != key);
+        }
+    }
+
     /// Looks at the oldest page of a queue, and removes it or moves it on. After
     /// a few calls one is removed.
     fn remove_one(&mut self, limit: usize) {
@@ -168,12 +197,12 @@ impl State {
         } else {
             &mut self.main
         };
-        let Some(number) = queue.pop_front() else {
+        let Some(key) = queue.pop_front() else {
             // Never so: every page is in a queue.
             self.pages.clear();
             return;
         };
-        if let Some(entry) = self.pages.get_mut(&number)
+        if let Some(entry) = self.pages.get_mut(&key)
             && entry.uses > 0
         {
             entry.uses = if from_new {
@@ -181,13 +210,13 @@ impl State {
             } else {
                 entry.uses.saturating_sub(1)
             };
-            self.main.push_back(number);
+            self.main.push_back(key);
             return;
         }
-        self.pages.remove(&number);
+        self.pages.remove(&key);
         if from_new {
-            self.dropped.push_back(number);
-            self.remembered.insert(number);
+            self.dropped.push_back(key);
+            self.remembered.insert(key);
             if self.dropped.len() > limit
                 && let Some(oldest) = self.dropped.pop_front()
             {
@@ -202,8 +231,8 @@ impl State {
 mod tests {
     use super::*;
 
-    fn number(page: u32) -> PageNumber {
-        PageNumber::new(page).unwrap()
+    fn number(page: u32) -> Key {
+        (PageNumber::new(page).unwrap(), 0)
     }
 
     fn page(mark: u32) -> PageRef {
@@ -302,5 +331,23 @@ mod tests {
         mine.change()[1] = 8;
         assert_eq!((mine.whole().as_ptr(), &mine[..]), (place, &[9, 8, 3][..]));
         assert_eq!(mine.check_once(|| Err(5)), Err(5));
+    }
+
+    #[test]
+    fn a_checkpoint_moves_versions() {
+        let cache = Cache::new(4);
+        let one = number(1);
+        let newer = (one.0, 77);
+        cache.add(one, page(1));
+        cache.add(newer, page(2));
+        cache.moved(newer);
+        assert_eq!(cache.get(one), Some(page(2)));
+        // One that is not here must not leave the old one behind.
+        cache.moved((one.0, 99));
+        assert_eq!(cache.get(one), None);
+        cache.moved(newer);
+        assert_eq!(cache.get(one), Some(page(2)));
+        let state = cache.state();
+        assert_eq!(state.pages.len(), state.new.len() + state.main.len());
     }
 }

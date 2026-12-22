@@ -15,6 +15,9 @@ default = ["storage"]
 # `SimStorage`, the adapter to SQLDB's storage trait, and its contract tests.
 storage = ["dep:otf-sqldb-storage"]
 
+[dev-dependencies]
+otf-sqldb-format.workspace = true
+
 [dependencies]
 otf-sqldb-storage = { workspace = true, optional = true }
 

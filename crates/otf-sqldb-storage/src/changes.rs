@@ -1,24 +1,31 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use otf_sqldb_format::{Error as FormatError, PageNumber, lock_byte_page};
+use otf_sqldb_format::{Error as FormatError, Frame, PageNumber, lock_byte_page};
 
-use crate::cache::PageRef;
+use crate::cache::{Cache, PageRef};
 use crate::cursor::Cursor;
+use crate::database::{Shared, Tail};
+use crate::log::to_u64;
+use crate::reader::in_pages;
 use crate::set::PageSet;
-use crate::{Error, Reader, Result, Source, Storage};
+use crate::{Error, Reader, Result, Role, Source, Storage};
 
 /// The largest page number SQLite allows.
 const LAST_PAGE: u32 = u32::MAX - 1;
 
 /// What a write transaction changes: copies of pages that only it sees, over the
-/// state it began with. Nothing is written, so dropping it undoes everything.
+/// state it began with. Dropping it undoes everything.
+///
+/// In a [`Transaction`](crate::Transaction), changes that need too much memory
+/// are moved to the WAL, where without a commit they do not count.
 ///
 /// It remembers which pages it read, so that a transaction that overlapped with
 /// others can tell whether it acted on something they changed.
 #[derive(Debug)]
-pub struct Changes<'r, S> {
-    base: &'r Reader<S>,
+pub struct Changes<S> {
+    base: Reader<S>,
     changed: BTreeMap<PageNumber, PageRef>,
     /// The size of the database in pages, with those added.
     pages: u32,
@@ -29,7 +36,26 @@ pub struct Changes<'r, S> {
     pub(crate) free_pages: u32,
     /// Whether a change was left half done.
     pub(crate) broken: bool,
+    spill: Option<Spill>,
 }
+
+/// Where the changes of a transaction go when there are too many, and in the
+/// end.
+#[derive(Debug)]
+struct Spill {
+    shared: Arc<Shared>,
+    /// How many changed pages to keep in memory.
+    limit: usize,
+    /// After the last frame written. `None` before the first.
+    tail: Option<Tail>,
+    /// Where the newest version of each page that was written is.
+    written: BTreeMap<PageNumber, u64>,
+    /// Pages read back.
+    cache: Cache,
+}
+
+/// How many bytes to write at once.
+const BATCH: usize = 1 << 18;
 
 impl<S: Storage> Reader<S> {
     /// Begins to change the database, in memory.
@@ -37,23 +63,24 @@ impl<S: Storage> Reader<S> {
     /// # Errors
     ///
     /// When it is of a kind that can only be read.
-    pub fn changes(&self) -> Result<Changes<'_, S>> {
+    pub fn changes(&self) -> Result<Changes<S>> {
         if let Some(why) = self.header().read_only() {
             return Err(Error::ReadOnly(why));
         }
         Ok(Changes {
-            base: self,
+            base: self.clone(),
             changed: BTreeMap::new(),
             pages: self.pages(),
             read: RefCell::default(),
             first_trunk: PageNumber::new(self.header().first_trunk),
             free_pages: self.header().free_pages,
             broken: false,
+            spill: None,
         })
     }
 }
 
-impl<'r, S: Storage> Changes<'r, S> {
+impl<S: Storage> Changes<S> {
     /// The usable bytes of a page, to be changed. They hold what the page has
     /// now.
     ///
@@ -120,7 +147,117 @@ impl<'r, S: Storage> Changes<'r, S> {
         Ok(())
     }
 
-    /// The changed pages in rising order, with their reserved bytes.
+    /// Lets this move changed pages to the WAL, when they take more than `bytes`.
+    pub(crate) fn may_spill(&mut self, shared: Arc<Shared>, bytes: usize) {
+        let limit = in_pages(bytes, self.base.header().page_size).max(1);
+        self.spill = Some(Spill {
+            shared,
+            limit,
+            tail: None,
+            written: BTreeMap::new(),
+            cache: Cache::new(limit),
+        });
+    }
+
+    pub(crate) fn is_unchanged(&self) -> bool {
+        let written = self.spill.as_ref().map(|spill| &spill.written);
+        self.changed.is_empty() && written.is_none_or(BTreeMap::is_empty)
+    }
+
+    /// Moves the changed pages to the WAL if there are too many.
+    pub(crate) fn spill_if_large(&mut self) -> Result<()> {
+        match &self.spill {
+            Some(spill) if self.changed.len() > spill.limit => self.append(None),
+            _ => Ok(()),
+        }
+    }
+
+    /// Writes all changes to the WAL with a commit. Returns where it goes on,
+    /// and where each page is.
+    pub(crate) fn finish(&mut self) -> Result<(Tail, BTreeMap<PageNumber, u64>)> {
+        let unready = Error::Unsupported("committing outside a transaction");
+        let before = match &self.spill {
+            Some(spill) => match &spill.tail {
+                Some(tail) => tail.clone(),
+                None => spill.shared.begin(&self.base.files().storage)?,
+            },
+            None => return Err(unready),
+        };
+        if let Some(spill) = &mut self.spill {
+            spill.tail = Some(before.clone());
+        }
+        if let Err(error) = self.append(Some(self.pages)) {
+            // The commit may be in the file all the same. If it cannot be cut
+            // off, it is no longer known what the WAL holds.
+            let storage = &self.base.files().storage;
+            if let (Err(_), Some(spill)) = (storage.truncate(Role::Wal, before.at), &self.spill) {
+                spill.shared.fail();
+            }
+            return Err(error);
+        }
+        let spill = self.spill.take();
+        let spill = spill.and_then(|spill| Some((spill.tail?, spill.written)));
+        spill.ok_or(unready)
+    }
+
+    /// Writes the changed pages to the WAL, and keeps them no longer. The last
+    /// one ends the transaction if `commit` is the size of the database.
+    fn append(&mut self, commit: Option<u32>) -> Result<()> {
+        let Some(spill) = &mut self.spill else {
+            return Ok(());
+        };
+        let storage = &self.base.files().storage;
+        let mut tail = match spill.tail.take() {
+            Some(tail) => tail,
+            None => spill.shared.begin(storage)?,
+        };
+        let mut bytes = Vec::new();
+        let mut start = tail.at;
+        let last = self.changed.last_key_value().map(|(number, _)| *number);
+        for (number, page) in &self.changed {
+            let commit = commit.filter(|_| Some(*number) == last);
+            let commit = commit.and_then(PageNumber::new);
+            let at = start.saturating_add(to_u64(bytes.len().saturating_add(Frame::HEADER)));
+            tail.checksum =
+                tail.header
+                    .write_frame(tail.checksum, *number, commit, page.whole(), &mut bytes);
+            spill.written.insert(*number, at);
+            if bytes.len() >= BATCH || Some(*number) == last {
+                storage.write(Role::Wal, start, &bytes)?;
+                start = start.saturating_add(to_u64(bytes.len()));
+                bytes.clear();
+            }
+        }
+        tail.at = start;
+        spill.tail = Some(tail);
+        self.changed.clear();
+        Ok(())
+    }
+
+    /// A page that was moved to the WAL.
+    fn spilled(&self, number: PageNumber) -> Result<Option<PageRef>> {
+        let Some(spill) = &self.spill else {
+            return Ok(None);
+        };
+        let Some(at) = spill.written.get(&number) else {
+            return Ok(None);
+        };
+        if let Some(page) = spill.cache.get((number, *at)) {
+            return Ok(Some(page));
+        }
+        let wrong = |what| Error::Page(number.get(), FormatError::Corrupt(what));
+        let header = self.base.header();
+        let size = |bytes| usize::try_from(bytes).map_err(|_| wrong("impossible size of a page"));
+        let mut bytes = vec![0; size(header.page_size)?];
+        if self.base.files().storage.read(Role::Wal, *at, &mut bytes)? < bytes.len() {
+            return Err(wrong("the page is cut short"));
+        }
+        let page = PageRef::new(bytes, size(header.usable())?);
+        Ok(Some(spill.cache.add((number, *at), page)))
+    }
+
+    /// The changed pages in rising order, with their reserved bytes. In a
+    /// transaction, only those not moved to the WAL.
     pub fn changed(&self) -> impl ExactSizeIterator<Item = (PageNumber, &[u8])> {
         self.changed
             .iter()
@@ -144,7 +281,7 @@ impl<'r, S: Storage> Changes<'r, S> {
     }
 }
 
-impl<S: Storage> Source for Changes<'_, S> {
+impl<S: Storage> Source for Changes<S> {
     fn usable(&self) -> u32 {
         self.base.header().usable()
     }
@@ -156,6 +293,9 @@ impl<S: Storage> Source for Changes<'_, S> {
     fn page(&self, number: PageNumber) -> Result<PageRef> {
         if let Some(page) = self.changed.get(&number) {
             return Ok(page.clone());
+        }
+        if let Some(page) = self.spilled(number)? {
+            return Ok(page);
         }
         // Before the page is read: that there is none is an answer too.
         self.read.borrow_mut().add(number);

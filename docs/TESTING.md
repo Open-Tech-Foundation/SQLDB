@@ -42,6 +42,8 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 | `referee/tests/format.rs` | Reads files SQLite wrote with `otf-sqldb-format` alone: every row and index entry in order, and every page accounted for. Then changes single bytes: where SQLite's `integrity_check` finds nothing wrong, reading must succeed and agree |
 | `referee/tests/cursor.rs` | The same for cursors: scans both ways, and seeks to row numbers and keys, at the place SQLite counts to. Also that any two values compare as in SQLite |
 | `referee/tests/wal.rs` | The state read from a database with a WAL is the one SQLite recovers: at every page size, in both byte orders, with the WAL cut or changed anywhere, and with pages torn by a checkpoint |
+| `referee/tests/change.rs` | SQLite and SQLDB change a file in turns. SQLite's `integrity_check` passes each time, indexes included, and it reads the rows expected |
+| `referee/tests/commit.rs` | The power is cut during our commits on a file SQLite made. SQLite recovers the same state as we do, one that was committed, and goes on from there |
 | `referee/tests/check.rs` | The structural check's verdict on a file is that of SQLite's `integrity_check`, both ways: on files with every kind of schema, page size and `auto_vacuum`, and after changing bytes, header numbers or whole pages |
 | `referee/consumers.sh` | The suites of ES-Runtime and its Drizzle, Prisma and Kysely adapters |
 
@@ -51,6 +53,10 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 - The simulator loses unsynced writes in units of 512 bytes. It assumes that
   syncing a file also makes its name durable, so it does not find a missing
   sync of a directory.
+- `otf-sqldb-sim/tests/commit.rs` cuts the power at every write of our own
+  commits, checkpoints and recovery, and with every operation failing in turn.
+  After a failed sync the simulator drops what was not synced, and still shows it
+  to the program, as systems do.
 - `referee/tests/findings` holds what was found in other engines, as scripts
   that SQLite must pass.
 

@@ -1,5 +1,6 @@
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use otf_sqldb_format::ReadOnly;
 
@@ -25,6 +26,15 @@ pub enum Error {
     TooLarge,
     /// An earlier change failed halfway, so the transaction can only be undone.
     Broken,
+    /// Another program has the database open, or another writer did not finish
+    /// in time.
+    Busy,
+    /// Someone committed after this snapshot was taken, so it cannot be written
+    /// from. Start again.
+    BusySnapshot,
+    /// A sync failed earlier. Nothing can be written until the database is
+    /// opened again.
+    Stopped,
 }
 
 impl fmt::Display for Error {
@@ -43,6 +53,11 @@ impl fmt::Display for Error {
             }),
             Self::TooLarge => f.write_str("a row or index entry larger than 2147483647 bytes"),
             Self::Broken => f.write_str("a change failed halfway: undo the transaction"),
+            Self::Busy => f.write_str("the database is in use"),
+            Self::BusySnapshot => f.write_str("the database changed since this was read"),
+            Self::Stopped => {
+                f.write_str("writing stopped after a failed sync: open the database again")
+            }
             Self::Full => f.write_str("the database has as many pages as it can"),
         }
     }
@@ -57,7 +72,10 @@ impl std::error::Error for Error {
             | Self::ReadOnly(_)
             | Self::Full
             | Self::TooLarge
-            | Self::Broken => None,
+            | Self::Broken
+            | Self::Busy
+            | Self::BusySnapshot
+            | Self::Stopped => None,
         }
     }
 }
@@ -146,4 +164,52 @@ pub trait Storage: Send + Sync {
     /// Changes how this handle holds a lock, without waiting. Returns `false`,
     /// and leaves the lock as it was, if another holder is in the way.
     fn lock(&self, lock: Lock, mode: LockMode) -> Result<bool>;
+}
+
+impl<T: Storage + ?Sized> Storage for &T {
+    fn read(&self, file: Role, at: u64, into: &mut [u8]) -> Result<usize> {
+        (**self).read(file, at, into)
+    }
+    fn write(&self, file: Role, at: u64, bytes: &[u8]) -> Result<()> {
+        (**self).write(file, at, bytes)
+    }
+    fn sync(&self, file: Role) -> Result<()> {
+        (**self).sync(file)
+    }
+    fn size(&self, file: Role) -> Result<Option<u64>> {
+        (**self).size(file)
+    }
+    fn truncate(&self, file: Role, size: u64) -> Result<()> {
+        (**self).truncate(file, size)
+    }
+    fn remove(&self, file: Role) -> Result<()> {
+        (**self).remove(file)
+    }
+    fn lock(&self, lock: Lock, mode: LockMode) -> Result<bool> {
+        (**self).lock(lock, mode)
+    }
+}
+
+impl<T: Storage + ?Sized> Storage for Arc<T> {
+    fn read(&self, file: Role, at: u64, into: &mut [u8]) -> Result<usize> {
+        (**self).read(file, at, into)
+    }
+    fn write(&self, file: Role, at: u64, bytes: &[u8]) -> Result<()> {
+        (**self).write(file, at, bytes)
+    }
+    fn sync(&self, file: Role) -> Result<()> {
+        (**self).sync(file)
+    }
+    fn size(&self, file: Role) -> Result<Option<u64>> {
+        (**self).size(file)
+    }
+    fn truncate(&self, file: Role, size: u64) -> Result<()> {
+        (**self).truncate(file, size)
+    }
+    fn remove(&self, file: Role) -> Result<()> {
+        (**self).remove(file)
+    }
+    fn lock(&self, lock: Lock, mode: LockMode) -> Result<bool> {
+        (**self).lock(lock, mode)
+    }
 }

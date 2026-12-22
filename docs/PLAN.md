@@ -49,7 +49,7 @@ same as in SQLite, and the fuzzers run clean.
 
 - [x] Page cache and private page sets, recording the pages read (for M8)
 - [x] B-tree changes, freelist, overflow
-- [ ] WAL writing, recovery, checkpoints, group commit
+- [x] WAL writing, recovery, checkpoints, group commit
 - [ ] Rolling back a hot journal; switching a file to WAL
 - [ ] `otf-sqldb-os` with the exclusive lock, on Linux, macOS and
   Windows, refusing network drives (D18)

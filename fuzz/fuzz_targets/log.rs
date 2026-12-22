@@ -8,7 +8,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use otf_sqldb_format::{Checksum, PageNumber};
-use otf_sqldb_storage::{MemoryStorage, Reader, Role, Source, Storage};
+use otf_sqldb_storage::{Database, MemoryStorage, Options, Reader, Role, Source, Storage};
 
 mod seal;
 use seal::seal;
@@ -76,6 +76,7 @@ fuzz_target!(|bytes: &[u8]| {
         return;
     };
     let copied = copied.unwrap().unwrap();
+    recover(database, &wal, &ours);
     assert_eq!(ours.header(), copied.header());
     assert_eq!(ours.pages(), copied.pages());
     for number in (1..=ours.pages()).filter_map(PageNumber::new) {
@@ -90,3 +91,34 @@ fuzz_target!(|bytes: &[u8]| {
         }
     }
 });
+
+/// Opening for writing moves the WAL into the database. That must show the same
+/// pages, before and after a commit, if they can be read at all.
+fn recover(database: &[u8], wal: &[u8], before: &Reader<MemoryStorage>) {
+    let storage = MemoryStorage::new();
+    storage.write(Role::Database, 0, database).unwrap();
+    storage.write(Role::Wal, 0, wal).unwrap();
+    let Ok(opened) = Database::open(storage, Options::default()) else {
+        return;
+    };
+    let same = |after: &Reader<MemoryStorage>, from: u32| {
+        assert_eq!(after.pages(), before.pages());
+        for number in (from..=before.pages()).filter_map(PageNumber::new) {
+            if let Ok(page) = before.page(number) {
+                assert_eq!(page, after.page(number).unwrap());
+            }
+        }
+    };
+    same(&opened.read(), 1);
+    let mut transaction = opened.write(std::time::Duration::ZERO).unwrap();
+    // Cut short after its header, page 1 cannot be changed.
+    let Ok(page) = transaction.change(PageNumber::MIN) else {
+        assert!(before.page(PageNumber::MIN).is_err());
+        return;
+    };
+    page[60] ^= 1;
+    transaction.commit().unwrap();
+    same(&opened.read(), 2);
+    assert!(opened.checkpoint(std::time::Duration::ZERO).unwrap());
+    same(&opened.read(), 2);
+}

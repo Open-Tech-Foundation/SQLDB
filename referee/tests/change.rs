@@ -3,40 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value, write_record};
+use otf_sqldb_format::{Collation, PageNumber};
 use otf_sqldb_sim::Rng;
 use otf_sqldb_storage::{Changes, MemoryStorage, Reader, Role, Source, Storage};
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, params_from_iter};
 
 mod common;
-use common::{Row, TREES, build, directory, roots, select, value};
+use common::{Row, TREES, build, directory, key, record, roots, select, stored, value};
 
-fn stored(value: &Sql) -> Value<'_> {
-    match value {
-        Sql::Null => Value::Null,
-        Sql::Integer(value) => Value::Integer(*value),
-        Sql::Real(value) => Value::Real(*value),
-        Sql::Text(text) => Value::Text(text.as_bytes()),
-        Sql::Blob(bytes) => Value::Blob(bytes),
-    }
-}
-
-fn record(row: &[Sql]) -> Vec<u8> {
-    write_record(&row.iter().map(stored).collect::<Vec<_>>())
-}
-
-fn key(row: &[Sql], descending: bool) -> Vec<KeyPart<'_>> {
-    let parts = row.iter().enumerate().map(|(index, value)| KeyPart {
-        value: stored(value),
-        collation: Collation::Binary,
-        descending: descending && index == 0,
-    });
-    parts.collect()
-}
-
-struct Ours<'c, 'r> {
-    changes: &'c mut Changes<'r, MemoryStorage>,
+struct Ours<'c> {
+    changes: &'c mut Changes<MemoryStorage>,
     roots: BTreeMap<String, PageNumber>,
     t: BTreeMap<i64, Row>,
     w: Vec<Row>,
@@ -52,7 +29,7 @@ fn entries(rowid: i64, row: &Row) -> [(&'static str, Row, bool); 2] {
     ]
 }
 
-impl Ours<'_, '_> {
+impl Ours<'_> {
     fn put_t(&mut self, rowid: i64, row: Row) {
         self.remove_t(rowid);
         let there = self.changes.put_row(self.roots["t"], rowid, &record(&row));

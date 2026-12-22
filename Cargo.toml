@@ -52,3 +52,7 @@ arithmetic_side_effects = "deny"
 cast_possible_truncation = "deny"
 cast_possible_wrap = "deny"
 cast_sign_loss = "deny"
+
+# The crash tests open thousands of databases. Overflow checks stay on.
+[profile.test]
+opt-level = 1

@@ -108,14 +108,23 @@ These rules make the guarantees of SPEC §6.2 hold.
 ### 3.2 Writing and recovery
 
 1. A write transaction changes copies of pages in memory. If they exceed the
-   cache, they go to the WAL early, without a commit mark.
+   cache, they go to the WAL early, without a commit mark. If it is undone, the
+   next one writes over them.
 2. Commit appends the changed pages as frames; the last carries the commit mark
    and the new size. With `synchronous = FULL`, the WAL is synced before
    `COMMIT` returns.
 3. Opening reads the WAL to the last valid commit, checking each frame's salts
-   and running checksum. Anything after it never happened.
+   and running checksum. Anything after it never happened. The WAL is then
+   written again over itself and synced, and a checkpoint empties it: after a
+   sync that failed, the system may still show what the disk never got. A database
+   of one page is written again for the same reason.
 4. A checkpoint syncs the WAL, copies pages into the database in order, syncs
    that, and only then allows the WAL to restart.
+5. The WAL restarts with a new header, with other salts, which is synced before
+   the first old frame is overwritten. Otherwise a power cut could keep the old
+   header and some old frames, which would pass for a newer state.
+6. A new database is one page, written and synced before there is a WAL. If a
+   power cut leaves only zeros of it, it is made again.
 
 macOS uses `F_FULLFSYNC`. A failed sync is never retried: the system may have
 dropped the data it could not write, so a second attempt can report success for
@@ -152,7 +161,17 @@ index entries, index against table, and constraints.
 Connections and threads coordinate through ordinary memory. Writers wait in a
 queue. For group commit, a writer appends its frames, hands the writer lock on,
 and waits; one sync then covers all waiting commits. A commit is published to
-readers after that sync.
+readers after that sync. The next writer builds on it before, so if the sync
+fails, all writing stops.
+
+Each version of a page has a number that is never used twice, and the cache keeps
+pages by it. A snapshot is a number too: it sees the versions before it. So one
+cache serves all snapshots.
+
+A checkpoint keeps the writers waiting, and starts when no snapshot is older than
+the last commit. The WAL restarts when no snapshot has pages in it. Neither waits
+for readers, until the WAL is ten times as long as it should be: then a commit
+waits up to 50 ms for them.
 
 ### 4.2 Checkpoints
 

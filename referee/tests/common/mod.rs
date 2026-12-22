@@ -5,9 +5,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use otf_sqldb_format::{PageNumber, Record};
+use otf_sqldb_format::{Collation, KeyPart, PageNumber, Record, Value, write_record};
 use otf_sqldb_sim::Rng;
-use otf_sqldb_storage::{Cursor, MemoryStorage, Reader, Result};
+use otf_sqldb_storage::{Cursor, Reader, Result, Storage};
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 
@@ -125,8 +125,7 @@ pub fn build(path: &Path, page_size: usize, reserved: u8, rows: usize, wal: bool
 }
 
 /// A value of the file as SQLite's own library would give it.
-pub fn sql(value: otf_sqldb_format::Value<'_>) -> Sql {
-    use otf_sqldb_format::Value;
+pub fn sql(value: Value<'_>) -> Sql {
     match value {
         Value::Null => Sql::Null,
         Value::Integer(value) => Sql::Integer(value),
@@ -157,7 +156,7 @@ fn values(record: &[u8], columns: usize) -> Result<Row> {
 }
 
 /// The current entry as `TREES` selects it, or `None`.
-pub fn entry(cursor: &Cursor<'_, Reader<MemoryStorage>>, columns: usize) -> Result<Option<Row>> {
+pub fn entry<S: Storage>(cursor: &Cursor<'_, Reader<S>>, columns: usize) -> Result<Option<Row>> {
     let Some(record) = cursor.record()? else {
         return Ok(None);
     };
@@ -166,8 +165,8 @@ pub fn entry(cursor: &Cursor<'_, Reader<MemoryStorage>>, columns: usize) -> Resu
     Ok(Some(row))
 }
 
-pub fn scan(
-    cursor: &mut Cursor<'_, Reader<MemoryStorage>>,
+pub fn scan<S: Storage>(
+    cursor: &mut Cursor<'_, Reader<S>>,
     forward: bool,
     columns: usize,
 ) -> Result<Vec<Row>> {
@@ -189,7 +188,7 @@ pub fn scan(
 }
 
 /// The root of each tree, from the schema as we read it.
-pub fn roots(database: &Reader<MemoryStorage>) -> Result<BTreeMap<String, PageNumber>> {
+pub fn roots<S: Storage>(database: &Reader<S>) -> Result<BTreeMap<String, PageNumber>> {
     let mut roots = BTreeMap::new();
     for row in scan(
         &mut database.table(PageNumber::MIN),
@@ -204,14 +203,39 @@ pub fn roots(database: &Reader<MemoryStorage>) -> Result<BTreeMap<String, PageNu
     Ok(roots)
 }
 
-pub fn cursor<'d>(
-    database: &'d Reader<MemoryStorage>,
+pub fn cursor<'d, S: Storage>(
+    database: &'d Reader<S>,
     tree: &str,
     root: PageNumber,
-) -> Cursor<'d, Reader<MemoryStorage>> {
+) -> Cursor<'d, Reader<S>> {
     if tree == "t" {
         database.table(root)
     } else {
         database.index(root)
     }
+}
+
+/// The other way round.
+pub fn stored(value: &Sql) -> Value<'_> {
+    match value {
+        Sql::Null => Value::Null,
+        Sql::Integer(value) => Value::Integer(*value),
+        Sql::Real(value) => Value::Real(*value),
+        Sql::Text(text) => Value::Text(text.as_bytes()),
+        Sql::Blob(bytes) => Value::Blob(bytes),
+    }
+}
+
+pub fn record(row: &[Sql]) -> Vec<u8> {
+    write_record(&row.iter().map(stored).collect::<Vec<_>>())
+}
+
+/// These values as a key. If `descending`, the first column is.
+pub fn key(row: &[Sql], descending: bool) -> Vec<KeyPart<'_>> {
+    let parts = row.iter().enumerate().map(|(index, value)| KeyPart {
+        value: stored(value),
+        collation: Collation::Binary,
+        descending: descending && index == 0,
+    });
+    parts.collect()
 }
