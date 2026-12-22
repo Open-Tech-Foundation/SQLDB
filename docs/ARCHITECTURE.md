@@ -71,8 +71,9 @@ These rules make the guarantees of SPEC §6.2 hold.
   The parser keeps its own stack. Syntax trees are arrays of nodes addressed by
   number, so building, walking and freeing them are loops.
 - **Files are checked on every read:** page numbers, offsets, lengths, cell
-  counts, record headers, serial types. B-tree and overflow walks have a depth
-  limit and refuse to visit a page twice, so a loop in the file is an error.
+  counts, record headers, serial types. B-trees have a depth
+  limit, a scan may not load more pages than the database has, and an overflow
+  chain may not be longer than its record. So a loop in the file is an error.
 - **The WAL's page size must equal the database's.** Page buffers are zeroed, and
   never shown beyond what was read into them.
 - **Limits are applied before allocating.**

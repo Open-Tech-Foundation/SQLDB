@@ -24,7 +24,7 @@ pids=()
 for name in "$@"; do
     mkdir -p "corpus/$name"
     cargo +nightly fuzz run --target "$host" "$name" "corpus/$name" -- \
-        -max_total_time="$seconds" -rss_limit_mb=1024 -timeout=10 -max_len=4096 \
+        -max_total_time="$seconds" -rss_limit_mb=1024 -timeout=10 -max_len=8192 \
         >"corpus/$name.log" 2>&1 &
     pids+=($!)
 done

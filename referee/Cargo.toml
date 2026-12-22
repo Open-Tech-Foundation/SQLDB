@@ -31,6 +31,7 @@ turso_core = { version = "0.8.4", default-features = false, features = ["fs", "e
 [dev-dependencies]
 # Its reading of real files is compared with SQLite's.
 otf-sqldb-format = { path = "../crates/otf-sqldb-format" }
+otf-sqldb-storage = { path = "../crates/otf-sqldb-storage" }
 
 [lints.rust]
 missing_docs = "deny"

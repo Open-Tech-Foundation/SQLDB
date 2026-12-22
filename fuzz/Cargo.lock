@@ -79,6 +79,14 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "otf-sqldb-format",
+ "otf-sqldb-storage",
+]
+
+[[package]]
+name = "otf-sqldb-storage"
+version = "0.0.0"
+dependencies = [
+ "otf-sqldb-format",
 ]
 
 [[package]]

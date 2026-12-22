@@ -34,4 +34,8 @@ versioning: [SemVer](https://semver.org/).
 - `otf-sqldb-format` reads the file header, B-tree, overflow and freelist pages,
   cells, records, and WAL headers and frames. Damaged bytes are an error that
   names the broken rule.
-- `tsr fuzz`, which fuzzes each of those parsers.
+- SQLite's order of values and its three text collations, in `otf-sqldb-format`.
+- `Reader` and `Cursor` in `otf-sqldb-storage`: scan a table or index both ways,
+  and find a row number or key. A database with a WAL or an unfinished
+  transaction is refused for now.
+- `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.

@@ -36,7 +36,7 @@ findings reported.
 ## M1: Read
 
 - [x] `otf-sqldb-format`: header, pages, cells, records, WAL frames, checksums
-- [ ] B-tree cursors and overflow chains
+- [x] B-tree cursors and overflow chains
 - [ ] WAL reading
 - [ ] `integrity_check`
 - [ ] A fuzz target for each of these

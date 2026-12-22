@@ -1,0 +1,492 @@
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use otf_sqldb_format::{
+    Cell, Error as FormatError, KeyPart, Kind, Page, PageNumber, Payload, Record, overflow,
+};
+
+use crate::{Error, Reader, Result, Storage};
+
+/// As in SQLite. A tree of real pages is never this deep: each level has at
+/// least twice the pages of the one above.
+const DEPTH: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tree {
+    Table,
+    Index,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    Backward,
+}
+
+/// A place in a B-tree: on one of its entries, or on none.
+///
+/// A new cursor is on none. So is one that moved past either end, or failed.
+///
+/// In a damaged file any page can refer to any other. Two rules make every scan
+/// end all the same. A tree has a greatest depth. And as a scan in one direction
+/// loads each page once, one that loads more than there are is in a loop.
+#[derive(Debug)]
+pub struct Cursor<'r, S> {
+    reader: &'r Reader<S>,
+    root: PageNumber,
+    tree: Tree,
+    /// From the root to the current entry. Above the last level, `index` is
+    /// that of the child gone into, which is the number of cells for the
+    /// rightmost. Only in an index can the last level be an interior page.
+    path: Vec<Level>,
+    direction: Direction,
+    /// Pages loaded since the last seek or change of direction.
+    loads: u32,
+}
+
+#[derive(Debug)]
+struct Level {
+    number: PageNumber,
+    bytes: Arc<[u8]>,
+    index: usize,
+}
+
+impl Level {
+    fn page(&self) -> Result<Page<'_>> {
+        Page::parse(self.number, &self.bytes).map_err(|error| Error::Page(self.number.get(), error))
+    }
+
+    fn cell(&self) -> Result<Cell<'_>> {
+        self.page()?
+            .cell(self.index)
+            .map_err(|error| Error::Page(self.number.get(), error))
+    }
+
+    fn corrupt(&self, what: &'static str) -> Error {
+        Error::Page(self.number.get(), FormatError::Corrupt(what))
+    }
+
+    /// The page below at `index`, or `None` in a leaf.
+    fn child(&self) -> Result<Option<PageNumber>> {
+        let page = self.page()?;
+        if self.index >= page.len() {
+            return Ok(page.right());
+        }
+        Ok(match self.cell()? {
+            Cell::TableInterior { child, .. } | Cell::IndexInterior { child, .. } => Some(child),
+            Cell::TableLeaf { .. } | Cell::IndexLeaf { .. } => None,
+        })
+    }
+}
+
+impl<'r, S: Storage> Cursor<'r, S> {
+    pub(crate) fn new(reader: &'r Reader<S>, root: PageNumber, tree: Tree) -> Self {
+        Self {
+            reader,
+            root,
+            tree,
+            path: Vec::new(),
+            direction: Direction::Forward,
+            loads: 0,
+        }
+    }
+
+    /// Whether it is on an entry.
+    #[must_use]
+    pub fn is_on_entry(&self) -> bool {
+        !self.path.is_empty()
+    }
+
+    /// Moves to the first entry. Returns whether there is one.
+    ///
+    /// # Errors
+    ///
+    /// When a page cannot be read or is damaged, here and in every other move.
+    pub fn first(&mut self) -> Result<bool> {
+        self.restart(Direction::Forward);
+        self.moving(|cursor| cursor.descend(cursor.root))
+    }
+
+    /// Moves to the last entry. Returns whether there is one.
+    ///
+    /// # Errors
+    ///
+    /// As [`first`](Self::first).
+    pub fn last(&mut self) -> Result<bool> {
+        self.restart(Direction::Backward);
+        self.moving(|cursor| cursor.descend(cursor.root))
+    }
+
+    /// Moves to the next entry. Returns whether there is one.
+    ///
+    /// # Errors
+    ///
+    /// As [`first`](Self::first).
+    pub fn forward(&mut self) -> Result<bool> {
+        self.step(Direction::Forward)
+    }
+
+    /// Moves to the entry before. Returns whether there is one.
+    ///
+    /// # Errors
+    ///
+    /// As [`first`](Self::first).
+    pub fn backward(&mut self) -> Result<bool> {
+        self.step(Direction::Backward)
+    }
+
+    /// Moves to the row with this number, or to the first above it. Returns
+    /// whether it is the row itself.
+    ///
+    /// # Errors
+    ///
+    /// As [`first`](Self::first), and for an index, which has no row numbers.
+    pub fn seek_row(&mut self, rowid: i64) -> Result<bool> {
+        self.seek(|_, cell| match cell {
+            Cell::TableInterior { rowid: found, .. } | Cell::TableLeaf { rowid: found, .. } => {
+                Ok(found.cmp(&rowid))
+            }
+            Cell::IndexInterior { .. } | Cell::IndexLeaf { .. } => {
+                Err(Error::Unsupported("row numbers in an index"))
+            }
+        })
+    }
+
+    /// Moves to the first index entry that is not before the key. Returns
+    /// whether it starts with the key.
+    ///
+    /// # Errors
+    ///
+    /// As [`first`](Self::first), and for a table, which has no keys.
+    pub fn seek_key(&mut self, key: &[KeyPart<'_>]) -> Result<bool> {
+        self.seek(|cursor, cell| cursor.compare(cell, key))
+    }
+
+    /// Moves to the first index entry after all those that start with the key.
+    /// Returns whether there is one.
+    ///
+    /// # Errors
+    ///
+    /// As [`seek_key`](Self::seek_key).
+    pub fn seek_after(&mut self, key: &[KeyPart<'_>]) -> Result<bool> {
+        self.seek(|cursor, cell| Ok(cursor.compare(cell, key)?.then(Ordering::Less)))?;
+        Ok(self.is_on_entry())
+    }
+
+    /// The number of the current row. `None` on no entry, and in an index.
+    ///
+    /// # Errors
+    ///
+    /// When the page is damaged.
+    pub fn rowid(&self) -> Result<Option<i64>> {
+        let Some(level) = self.path.last() else {
+            return Ok(None);
+        };
+        Ok(match level.cell()? {
+            Cell::TableLeaf { rowid, .. } | Cell::TableInterior { rowid, .. } => Some(rowid),
+            Cell::IndexLeaf { .. } | Cell::IndexInterior { .. } => None,
+        })
+    }
+
+    /// The size of the current record in bytes, so that a limit can be applied
+    /// before [`record`](Self::record) reads it. 0 on no entry.
+    ///
+    /// # Errors
+    ///
+    /// When the page is damaged.
+    pub fn record_size(&self) -> Result<u32> {
+        let Some(level) = self.path.last() else {
+            return Ok(0);
+        };
+        Ok(payload(level.cell()?).map_or(0, |payload| payload.size))
+    }
+
+    /// The bytes of the current record. `None` on no entry.
+    ///
+    /// # Errors
+    ///
+    /// When a page is damaged or cannot be read.
+    pub fn record(&self) -> Result<Option<Cow<'_, [u8]>>> {
+        let Some(level) = self.path.last() else {
+            return Ok(None);
+        };
+        payload(level.cell()?)
+            .map(|payload| self.whole(level.number, payload))
+            .transpose()
+    }
+
+    fn restart(&mut self, direction: Direction) {
+        self.path.clear();
+        self.direction = direction;
+        self.loads = 0;
+    }
+
+    /// Does a move. If it fails the cursor is on no entry.
+    fn moving(&mut self, go: impl FnOnce(&mut Self) -> Result<()>) -> Result<bool> {
+        let result = go(self);
+        if result.is_err() {
+            self.path.clear();
+        }
+        result.map(|()| self.is_on_entry())
+    }
+
+    /// Loads a page below the current ones and checks it in full.
+    fn enter(&mut self, number: PageNumber) -> Result<()> {
+        let corrupt = |what| Error::Page(number.get(), FormatError::Corrupt(what));
+        if self.path.len() >= DEPTH {
+            return Err(corrupt("a tree that is too deep"));
+        }
+        if self.loads >= self.reader.pages() {
+            return Err(corrupt("a tree that uses a page twice"));
+        }
+        self.loads = self.loads.saturating_add(1);
+        let level = Level {
+            number,
+            bytes: self.reader.page(number)?,
+            index: 0,
+        };
+        let page = level.page()?;
+        page.check()
+            .map_err(|error| Error::Page(number.get(), error))?;
+        let tree = match page.kind() {
+            Kind::TableInterior | Kind::TableLeaf => Tree::Table,
+            Kind::IndexInterior | Kind::IndexLeaf => Tree::Index,
+        };
+        if tree != self.tree {
+            return Err(corrupt("a page of another kind of tree"));
+        }
+        // The root of an empty tree has no entry. Page 1 has less room than
+        // others, so as a root it can be left with a single child.
+        let may_be_empty = self.path.is_empty() && (page.right().is_none() || number.get() == 1);
+        if page.is_empty() && !may_be_empty {
+            return Err(corrupt("a page without entries inside a tree"));
+        }
+        self.path.push(level);
+        Ok(())
+    }
+
+    /// Goes from a page to the nearest entry below it in the direction of the
+    /// scan: its first or its last.
+    fn descend(&mut self, from: PageNumber) -> Result<()> {
+        let mut next = Some(from);
+        while let Some(number) = next {
+            self.enter(number)?;
+            let backward = self.direction == Direction::Backward;
+            let Some(level) = self.path.last_mut() else {
+                break;
+            };
+            let page = level.page()?;
+            let (count, leaf) = (page.len(), page.right().is_none());
+            if leaf && count == 0 {
+                self.path.clear();
+                break;
+            }
+            if backward {
+                level.index = if leaf { count.saturating_sub(1) } else { count };
+            }
+            next = level.child()?;
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, direction: Direction) -> Result<bool> {
+        if self.direction != direction {
+            self.direction = direction;
+            self.loads = 0;
+        }
+        let before = self.rowid()?;
+        let found = self.moving(|cursor| cursor.advance())?;
+        // Binary searches rely on the order, so a file that breaks it would
+        // give different answers to the same question.
+        if let (true, Some(before), Some(after)) = (found, before, self.rowid()?) {
+            let ordered = match direction {
+                Direction::Forward => before < after,
+                Direction::Backward => before > after,
+            };
+            if !ordered {
+                let error = self
+                    .path
+                    .last()
+                    .map(|level| level.corrupt("rows out of order"));
+                self.path.clear();
+                return error.map_or(Ok(false), Err);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Moves by one entry in the current direction.
+    fn advance(&mut self) -> Result<()> {
+        let Some(level) = self.path.last_mut() else {
+            return Ok(());
+        };
+        let page = level.page()?;
+        let (count, leaf) = (page.len(), page.right().is_none());
+        if !leaf {
+            // On an entry between two children: the nearest is below.
+            if self.direction == Direction::Forward {
+                level.index = level.index.saturating_add(1);
+            }
+            return match level.child()? {
+                Some(child) => self.descend(child),
+                None => Ok(()),
+            };
+        }
+        match self.direction {
+            Direction::Forward => {
+                level.index = level.index.saturating_add(1);
+                if level.index < count {
+                    return Ok(());
+                }
+            }
+            Direction::Backward => {
+                if let Some(index) = level.index.checked_sub(1) {
+                    level.index = index;
+                    return Ok(());
+                }
+            }
+        }
+        self.climb()
+    }
+
+    /// Leaves a page that has no more entries in the current direction, for the
+    /// nearest one elsewhere. On none, if there is no other.
+    fn climb(&mut self) -> Result<()> {
+        self.path.pop();
+        while let Some(level) = self.path.last_mut() {
+            let count = level.page()?.len();
+            let index = match self.direction {
+                Direction::Forward if level.index < count => Some(level.index),
+                Direction::Forward => None,
+                Direction::Backward => level.index.checked_sub(1),
+            };
+            let Some(index) = index else {
+                self.path.pop();
+                continue;
+            };
+            level.index = index;
+            if self.tree == Tree::Index {
+                return Ok(());
+            }
+            // In a table this cell only separates two children.
+            if self.direction == Direction::Forward {
+                level.index = index.saturating_add(1);
+            }
+            return match level.child()? {
+                Some(child) => self.descend(child),
+                None => Err(level.corrupt("a page without a child")),
+            };
+        }
+        Ok(())
+    }
+
+    /// Moves to the first entry that `compare` does not call less than what is
+    /// looked for. Returns whether it calls that one equal.
+    fn seek(&mut self, compare: impl Fn(&Self, Cell<'_>) -> Result<Ordering>) -> Result<bool> {
+        self.restart(Direction::Forward);
+        self.moving(|cursor| {
+            let mut next = Some(cursor.root);
+            while let Some(number) = next {
+                cursor.enter(number)?;
+                let index = cursor.search(&compare)?;
+                let Some(level) = cursor.path.last_mut() else {
+                    break;
+                };
+                level.index = index;
+                next = level.child()?;
+            }
+            // Everything in this leaf can be less, but not what comes next.
+            match cursor.path.last() {
+                Some(level) if level.index >= level.page()?.len() => cursor.climb(),
+                _ => Ok(()),
+            }
+        })?;
+        match self.path.last() {
+            Some(level) => {
+                let order = level.cell().and_then(|cell| compare(self, cell));
+                if order.is_err() {
+                    self.path.clear();
+                }
+                order.map(Ordering::is_eq)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// In the last page of the path, the first cell not less than what is
+    /// looked for, or their number.
+    fn search(&self, compare: &impl Fn(&Self, Cell<'_>) -> Result<Ordering>) -> Result<usize> {
+        let Some(level) = self.path.last() else {
+            return Ok(0);
+        };
+        let page = level.page()?;
+        let (mut low, mut high) = (0, page.len());
+        while low < high {
+            let middle = low.midpoint(high);
+            let cell = page
+                .cell(middle)
+                .map_err(|error| Error::Page(level.number.get(), error))?;
+            if compare(self, cell)?.is_lt() {
+                low = middle.saturating_add(1);
+            } else {
+                high = middle;
+            }
+        }
+        Ok(low)
+    }
+
+    fn compare(&self, cell: Cell<'_>, key: &[KeyPart<'_>]) -> Result<Ordering> {
+        let (Cell::IndexLeaf { payload } | Cell::IndexInterior { payload, .. }) = cell else {
+            return Err(Error::Unsupported("keys in a table"));
+        };
+        let number = self.path.last().map_or(self.root, |level| level.number);
+        let bytes = self.whole(number, payload)?;
+        Record::parse(&bytes)
+            .and_then(|record| record.compare(key))
+            .map_err(|error| Error::Page(number.get(), error))
+    }
+
+    /// Joins a payload with its overflow pages. `number` is its cell's page.
+    fn whole<'a>(&self, number: PageNumber, payload: Payload<'a>) -> Result<Cow<'a, [u8]>> {
+        let Some(first) = payload.overflow else {
+            return Ok(Cow::Borrowed(payload.local));
+        };
+        let corrupt =
+            |number: PageNumber, what| Error::Page(number.get(), FormatError::Corrupt(what));
+        let database =
+            u64::from(self.reader.pages()).saturating_mul(u64::from(self.reader.header().usable()));
+        let size = usize::try_from(payload.size)
+            .ok()
+            .filter(|_| u64::from(payload.size) <= database)
+            .ok_or_else(|| corrupt(number, "a record larger than the database"))?;
+        // Each page adds to it, so a chain in a loop ends too.
+        let mut bytes = Vec::with_capacity(size);
+        bytes.extend_from_slice(payload.local);
+        let (mut at, mut next) = (number, Some(first));
+        while let Some(number) = next {
+            let left = size.saturating_sub(bytes.len());
+            if left == 0 {
+                return Err(corrupt(at, "an overflow chain that is too long"));
+            }
+            let page = self.reader.page(number)?;
+            let (after, part) =
+                overflow(&page).map_err(|error| Error::Page(number.get(), error))?;
+            bytes.extend_from_slice(part.get(..left).unwrap_or(part));
+            (at, next) = (number, after);
+        }
+        if bytes.len() < size {
+            return Err(corrupt(at, "an overflow chain that is too short"));
+        }
+        Ok(Cow::Owned(bytes))
+    }
+}
+
+fn payload(cell: Cell<'_>) -> Option<Payload<'_>> {
+    match cell {
+        Cell::TableLeaf { payload, .. }
+        | Cell::IndexLeaf { payload }
+        | Cell::IndexInterior { payload, .. } => Some(payload),
+        Cell::TableInterior { .. } => None,
+    }
+}

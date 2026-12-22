@@ -12,6 +12,7 @@
 mod bytes;
 mod error;
 mod header;
+mod order;
 mod page;
 mod record;
 pub mod varint;
@@ -19,6 +20,7 @@ mod wal;
 
 pub use error::{Error, Result};
 pub use header::{Header, ReadOnly};
+pub use order::{Collation, KeyPart};
 pub use page::{Cell, Kind, Page, PageNumber, Payload, Trunk, lock_byte_page, overflow};
 pub use record::{Record, Value, Values};
 pub use wal::{Checksum, Frame, WalHeader};

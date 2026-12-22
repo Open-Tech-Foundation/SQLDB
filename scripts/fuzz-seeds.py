@@ -39,5 +39,17 @@ with tempfile.TemporaryDirectory() as folder:
         seed("page", str(at // SIZE + 1), first + data[at : at + SIZE])
     db.close()
 
+    path = pathlib.Path(folder) / "b.db"
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA page_size = {SIZE}")
+    db.execute("CREATE TABLE t(a, b)")
+    db.execute("CREATE INDEX i ON t(b)")
+    for n in range(14):
+        db.execute("INSERT INTO t VALUES (?, ?)", (n, "x" * (n * 11)))
+    db.execute("INSERT INTO t VALUES (99, ?)", ("y" * 700,))
+    db.commit()
+    seed("tree", "whole", path.read_bytes())
+    db.close()
+
 seed("record", "types", bytes([8, 0, 1, 2, 8, 9, 17, 14, 255, 1, 2]) + b"hi!")
 seed("record", "real", bytes([2, 7, 64, 4, 0, 0, 0, 0, 0, 0]))

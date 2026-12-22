@@ -44,6 +44,10 @@ impl<'a> Record<'a> {
     }
 
     /// Its values, in order. After an error there are no more.
+    ///
+    /// Only what is read is checked. A damaged row can claim more values than
+    /// its table has columns, and SQLite never notices those: to agree with it,
+    /// read no more than the columns.
     #[must_use]
     pub fn values(&self) -> Values<'a> {
         Values {

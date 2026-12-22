@@ -12,6 +12,9 @@ pub enum Error {
     Io(io::Error),
     /// This storage cannot do what was asked. The text names it.
     Unsupported(&'static str),
+    /// A page cannot be used: it is damaged, or needs what is not supported.
+    /// Page 1 also stands for the file as a whole.
+    Page(u32, otf_sqldb_format::Error),
 }
 
 impl fmt::Display for Error {
@@ -19,6 +22,7 @@ impl fmt::Display for Error {
         match self {
             Self::Io(error) => write!(f, "storage: {error}"),
             Self::Unsupported(what) => write!(f, "storage does not support {what}"),
+            Self::Page(number, error) => write!(f, "page {number}: {error}"),
         }
     }
 }
@@ -27,6 +31,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::Page(_, error) => Some(error),
             Self::Unsupported(_) => None,
         }
     }

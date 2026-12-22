@@ -39,6 +39,7 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 | `referee crash` | Runs the engine unmodified under `strace` (so on Linux only) and replays its writes on the simulated disk, with a power cut at every one. SQLite then opens what is left |
 | `referee/edb.sh` | The same for edb, which opens and checks its own files |
 | `referee/tests/format.rs` | Reads files SQLite wrote with `otf-sqldb-format` alone: every row and index entry in order, and every page accounted for. Then changes single bytes: where SQLite's `integrity_check` finds nothing wrong, reading must succeed and agree |
+| `referee/tests/cursor.rs` | The same for cursors: scans both ways, and seeks to row numbers and keys, at the place SQLite counts to. Also that any two values compare as in SQLite |
 | `referee/consumers.sh` | The suites of ES-Runtime and its Drizzle, Prisma and Kysely adapters |
 
 - `planted:<fault>` is SQLite with a fault added on purpose, such as a dropped
