@@ -1,0 +1,141 @@
+# SQLDB — Research
+
+What we learned from SQLite, Turso and edb, with sources. Evidence only: the
+choices drawn from it are in [DECISIONS.md](DECISIONS.md).
+
+---
+
+## 1. SQLite
+
+### 1.1 Security history
+
+Each becomes a regression test on the day the code it concerns is written.
+
+| CVE | What happened in SQLite | What prevents it here |
+|---|---|---|
+| 2026-119371 | Tens of thousands of chained CTEs overflowed the stack; the depth limit did not count them | One nesting counter; no recursion |
+| 2026-119376 | The same, with 175,000 chained `COLLATE` | The same |
+| 2026-119591 | *Freeing* a deep expression overflowed the stack | Trees are arrays; freeing is flat |
+| 2026-119375 | A WAL with a smaller page size exposed old memory | WAL page size must equal the database's; buffers are zeroed |
+| 2026-119377 | The permission check covered only the first table of a `USING` column | Checked after resolving, for every source |
+| 2025-3277 | Integer overflow computing the size of `concat_ws()` | Checked arithmetic; limits applied before allocating |
+| 2025-7709, 2026-119373, -119374 | FTS5 wrote past buffers on a damaged index | Safe Rust; extension data is untrusted too |
+| 2026-119378 | R-Tree reused freed memory after its own tables were altered | Extension tables are protected |
+
+Those that are memory errors in C would, at worst, be errors or panics in safe
+Rust. A panic is still a bug here: see SPEC §6.2.
+
+### 1.2 The WAL-reset bug
+
+Present in every release from 3.7.0 (2010) to 3.51.2 (January 2026). A checkpoint
+that started while another connection restarted the WAL could mark new frames as
+already copied. A later checkpoint then skipped them, and the database was
+corrupt. The developers could not reproduce it without special test code.
+
+### 1.3 Testing
+
+SQLite has about 590 lines of test for each line of code, four independent
+harnesses, and a fuzzer that changes SQL and file together. Its maintainers
+now spend most testing time on fuzzing, which they credit for its resistance to
+hostile input.
+
+### 1.4 Locking SQLite out with safe locks
+
+A prototype on Linux, against SQLite 3.46.1: two processes each held a shared
+lock on the database and on an emptied `-shm` file. SQLite was refused reading,
+writing, checkpointing and leaving WAL mode; the files did not change; and it was
+still refused after one of the two processes was killed. Most refusals took about
+10 seconds. macOS and Windows are untested.
+
+## 2. Group commit
+
+Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using
+`bench/group_commit.py` on an NVMe disk. The grouped column imitates group commit
+with one writer thread that commits all waiting requests together:
+
+| Clients | One sync per commit | Grouped |
+|---:|---:|---:|
+| 1 | 245/s | 341/s |
+| 8 | 412/s | 1,567/s |
+| 32 | 422/s | 4,712/s |
+
+With each transaction held open for 5 ms by the application, 8 clients managed
+120 transactions a second. Group commit does not help there; overlapping write
+transactions do.
+
+## 3. Concurrent writes
+
+| | By page (SQLite's `begin-concurrent` branch) | By row (Turso) |
+|---|---|---|
+| Changes are kept | As private copies of pages | As row versions in memory |
+| Files | The database and a standard WAL | The database, a WAL and a separate log SQLite cannot read |
+| Conflict | Two transactions touched the same page | Two transactions changed the same row |
+| Extra code | Modest: the WAL and recovery stay as they are | Large: Turso's is about 52,800 lines, 25,000 of them tests |
+| Main weakness | False conflicts between unrelated rows on one page | Memory use, a second recovery path, weaker isolation |
+
+Turso documents that under its snapshot isolation a parent row's delete and a
+child's insert can both commit, leaving a broken foreign key.
+
+SQLite has not released its version: it is on a branch, and the current
+documentation does not mention it.
+
+## 4. Turso
+
+Also a Rust engine for SQLite files, and further along than anyone else. From
+its documentation, its source (0.8.4) and our own use:
+
+| What we saw | What we do |
+|---|---|
+| Unsupported or misread SQL was sometimes accepted: later statements dropped, `foreign_key_check` always clean, unknown collations replaced by the default | Anything unsupported is an error (SPEC §2.4) |
+| A 600-part `UNION ALL` ended the process | No recursion on input (D5) |
+| Capitals in table names broke `UPDATE`, `DELETE` and triggers | Names folded once (ARCHITECTURE §5) |
+| `VACUUM INTO` and temporary files went around our file layer | No way to open a file (D2) |
+| Asynchronous from the start; the source has notes about waiting synchronously inside cursors, and its makers wrote in September 2026 that they "haven't fully taken advantage of it yet" | Synchronous engine (D12) |
+| Its simulator replaced the real I/O loop, and so missed a bug with partial writes | The real file layer has its own fault tests (TESTING) |
+| Many features side by side: concurrent writes, encryption, incremental views, vectors, several of them experimental | One finished core before extensions (PLAN) |
+| Tests against SQLite as the referee found "dozens, if not hundreds of bugs" | The referee comes first (M0) |
+| Formal models found more than ten bugs in SQLite itself | Locking is modelled before it is written (ARCHITECTURE §4.2) |
+
+## 5. edb
+
+Our own embedded database, with structured requests instead of SQL. It stays a
+separate product with its own file format: its trees copy pages on write and
+need no WAL, so its pager and B-tree cannot read or write a SQLite file.
+
+| From edb | Use here |
+|---|---|
+| `IoBackend`: real file, memory and fault-injecting versions | The start of the shared crate. Needs locks, several files and Windows |
+| Group commit: the writer takes everything waiting and syncs once | The same idea, adapted to a WAL |
+| Snapshots kept alive by a count, checked with `loom` | The same, for WAL readers and checkpoints |
+| Seeded tests against a simple model; `validate()` for every structure | The same |
+| No `unwrap`, `expect` or `panic`, enforced by Clippy; limits per query | The same rules (ARCHITECTURE §2) |
+
+**What edb gains.** Its crash tests make a chosen write or sync fail, but keep
+every earlier write, even those never synced. A real power cut can lose or
+reorder them. The simulator of M0 covers that and should run on edb too.
+
+## 6. Sources
+
+SQLite's official documentation (sqlite.org), read 2026-12-22:
+
+- *Format:* `fileformat2`, `walformat`, `wal`, `cksumvfs`, `json1` (JSONB)
+- *Safety:* `security`, `cves`, `limits`, `howtocorrupt`, `testing`, `isolation`
+- *Behaviour:* `quirks`, `stricttables`, `foreignkeys`, `pragma`,
+  `optoverview`, `arch`, `releaselog/current`
+- *SQL:* the `lang_*` pages, `windowfunctions`
+- *Extensions:* `fts5`
+
+From ES-Runtime: the `EmbeddedDb` provider, the durable-workers schema, the
+Drizzle, Prisma and Kysely adapters, and its
+[decision log](https://github.com/Open-Tech-Foundation/ES-Runtime/blob/main/docs/DECISIONS.md)
+(entries 56, 80, 285, 286 and 291), which records the problems met with Turso.
+
+From Turso: `docs/manual.md`, `COMPAT.md` and `docs/testing.md` in its
+repository, `docs.turso.tech/tursodb/concurrent-writes`, posts on its blog
+(December 2024 to October 2026), and the source of `turso_core` 0.8.4.
+
+SQLite's concurrent-write work: the HC-tree page on sqlite.org, which also
+describes the `begin-concurrent` branch. The branch's own page could not be read
+automatically and should be read before M8.
+
+From edb: its source, `docs/ARCHITECTURE.md` and `DECISIONS.md` at `2dee01f`.

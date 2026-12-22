@@ -1,0 +1,369 @@
+# SQLDB — Specification
+
+What SQLDB does, as seen from outside: files, SQL, guarantees, limits and API.
+It describes version 0.1 unless marked **Later**. How it works inside is in
+[ARCHITECTURE.md](ARCHITECTURE.md), why it is so in [DECISIONS.md](DECISIONS.md),
+and what is built so far in [PLAN.md](PLAN.md).
+
+**Contents:** [1 Scope](#1-scope) · [2 Compatibility](#2-compatibility) ·
+[3 Left out](#3-left-out) · [4 SQL](#4-sql) ·
+[5 Transactions](#5-transactions) · [6 Security](#6-security) ·
+[7 Limits](#7-limits) · [8 Extensions](#8-extensions) · [9 API](#9-api)
+
+---
+
+## 1. Scope
+
+SQLDB is a general-purpose embedded SQL engine for any Rust program: servers,
+command-line tools, desktop applications, language runtimes. It reads and writes
+SQLite database files.
+
+It belongs to no runtime. The host supplies files, locks, clock, randomness and
+limits.
+
+| A server needs | SQLDB provides |
+|---|---|
+| Many requests reading at once | Readers never wait for the writer (§5.1) |
+| Writes from many requests | A fair queue with a time limit, and commits that share a disk sync (§5.3) |
+| Old and new version overlapping in a deploy; several worker processes | Several programs on one file (§5.4) |
+| Backup without stopping | `backup()` (§9) |
+| One bad query must not take the server down | Limits, deadlines, cancelling (§7) |
+| Surviving a crash or power cut | Every committed transaction, by default (§5.2) |
+
+**Not provided**
+
+- A C API, or loadable extensions.
+- A server, replication, or a network protocol.
+- SQLite's bytecode, `EXPLAIN` output, or error text.
+- Writing from several machines. That needs a database server.
+
+When requirements conflict, the order is: data safety, security, correct
+answers, compatibility, speed, size.
+
+## 2. Compatibility
+
+### 2.1 Files
+
+| File | Read | Write |
+|---|---|---|
+| WAL mode, UTF-8, schema format 4 | Yes | Yes |
+| Rollback-journal mode (what `sqlite3` creates by default) | Yes | Yes: switched to WAL at the first write |
+| With a hot rollback journal, left by a crash | After recovery | After recovery |
+| `auto_vacuum` or `incremental_vacuum` | Yes | No: `ReadOnlyFormat` |
+| Schema formats 1–3 | Yes | No |
+| Any page size, 512–65536; any reserved size that leaves 480 usable bytes | Yes | Yes |
+| UTF-16 text | No | No |
+| Read version above 2 | No | No |
+| Holds virtual tables whose extension is absent | Yes, except those tables | Yes, except those tables and any table with a trigger that uses them |
+
+- New files are WAL, UTF-8, schema format 4, 4096-byte pages, no auto-vacuum.
+- **Switching a file to WAL** changes header bytes 18 and 19 and needs the
+  exclusive lock. If another program has the file open, it is a busy error.
+- **A hot journal** is rolled back by the rules of the file format, under the
+  exclusive lock. A journal that names a super-journal, from a transaction over
+  several files, is refused.
+- **A read-only connection** never changes a file. If it finds one needing
+  recovery that it may not perform, it says so.
+- **`auto_vacuum` files** are read-only. The error tells the user how to turn
+  `auto_vacuum` off.
+- Header bytes 96–99 get one documented SQLite version number, the version whose
+  behaviour SQLDB follows. `sqlite_version()` returns the same. `sqldb_version()`
+  returns SQLDB's own.
+
+### 2.2 Using a file with other programs
+
+| Situation | Result |
+|---|---|
+| Nobody has the file open | Any SQLite tool can use it |
+| SQLDB has it open, a SQLite tool tries | Refused as locked |
+| A SQLite tool has it open, SQLDB tries | A busy error |
+| Two programs using SQLDB | Work together, when both ask for sharing (§5.4) |
+
+To look at live data with a SQLite tool, take a `backup()` and open the copy.
+Network filesystems are not supported.
+
+### 2.3 Types
+
+SQLite's storage classes, column affinity, comparison and sort order are kept
+exactly.
+
+- **`STRICT` tables** are fully supported.
+- **Ordinary tables** are the default, as in SQLite.
+- **Opt-in:** `strict_tables: "require"` refuses to create a table that is not
+  `STRICT`.
+
+### 2.4 Intended differences from SQLite
+
+| SQLite | Here |
+|---|---|
+| Foreign keys off unless enabled | On. `PRAGMA foreign_keys = OFF` still works, for migrations |
+| `"text"` becomes a string when no column has that name | An error naming the column. Accepted only when read from an existing schema |
+| An unknown `PRAGMA` is ignored | An error |
+| Only the first statement of a text is prepared | An error, unless run as a script |
+| `NULL` allowed in most primary keys | Refused in tables SQLDB creates; kept for existing ones |
+
+Any other difference is a bug. Anything unsupported is an error that names it;
+nothing is accepted and then ignored.
+
+## 3. Left out
+
+Each of these is an error that names it.
+
+| Left out | Instead |
+|---|---|
+| Journal modes `DELETE`, `TRUNCATE`, `PERSIST`, `MEMORY`, `OFF` | WAL |
+| `ATTACH`, `DETACH` | Another connection |
+| `VACUUM INTO` | `backup()`, to a writer the host opened (§9) |
+| `load_extension()` | Extensions built in (§8) |
+| `writable_schema` | — |
+| UTF-16 databases and functions | UTF-8 |
+| Shared-cache mode, `read_uncommitted` | Readers and the writer do not block each other (§5.1) |
+| Memory-mapped database files | The page cache |
+| FTS3 and FTS4 | FTS5 (§8) |
+| Reading or writing `sqlite_stat2`, `sqlite_stat3` | `sqlite_stat1`; `sqlite_stat4` later |
+| Temporary files | Temporary data in memory, within the limit (§7) |
+| `soundex()`, `sqlite_offset()`, compile-option functions, deprecated pragmas | — |
+
+## 4. SQL
+
+**Must** is part of version 0.1. **Later** is reserved: it gets a clear error until
+it is built.
+
+### 4.1 Statements
+
+| Area | Must | Later |
+|---|---|---|
+| Tables | `CREATE`/`DROP TABLE`, `IF [NOT] EXISTS`, `AS SELECT`, `STRICT`, `WITHOUT ROWID`, `AUTOINCREMENT`, `TEMP` | |
+| `ALTER TABLE` | `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN … SET/DROP NOT NULL` | |
+| Constraints | `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, `COLLATE`, `ON CONFLICT`; foreign keys with every action, composite and deferred | |
+| Columns | Generated, stored and virtual | |
+| Indexes | Unique, multi-column, `DESC`, partial, on expressions; `REINDEX` | |
+| Views | `CREATE`/`DROP VIEW`, `INSTEAD OF` triggers | |
+| Triggers | `BEFORE`, `AFTER`, `UPDATE OF`, `WHEN`, `RAISE`, recursive when enabled | |
+| Writing | `INSERT`, `REPLACE`, `OR …`, upsert with several targets, `UPDATE … FROM`, `DELETE`, `RETURNING`, row values | |
+| Transactions | `BEGIN DEFERRED/IMMEDIATE/EXCLUSIVE`, `COMMIT`, `ROLLBACK`, savepoints | `BEGIN CONCURRENT` (§5.5) |
+| Upkeep | `VACUUM` in place, `ANALYZE`, `PRAGMA optimize`, `EXPLAIN QUERY PLAN` | `EXPLAIN` (our own format) |
+| Virtual tables | `CREATE VIRTUAL TABLE` for built-in extensions | |
+
+### 4.2 Queries
+
+Every join (inner, left, right, full, cross, natural, `USING`); subqueries,
+correlated ones included; `EXISTS`, `IN`; `GROUP BY`, `HAVING`, `DISTINCT`;
+`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`; `ORDER BY` with `NULLS FIRST/LAST`;
+`LIMIT`, `OFFSET`; `VALUES`; common table expressions, recursive and with
+`MATERIALIZED` hints; window functions with every frame type, `EXCLUDE`,
+`FILTER` and named windows. All **Must**.
+
+### 4.3 Functions
+
+| Group | Must |
+|---|---|
+| Core | `abs`, `changes`, `char`, `coalesce`, `concat`, `concat_ws`, `format`/`printf`, `glob`, `hex`, `if`/`iif`, `ifnull`, `instr`, `last_insert_rowid`, `length`, `like`, `likelihood`/`likely`/`unlikely`, `lower`, `ltrim`, `max`, `min`, `nullif`, `octet_length`, `quote`, `random`, `randomblob`, `replace`, `round`, `rtrim`, `sign`, `sqlite_version`, `substr`/`substring`, `total_changes`, `trim`, `typeof`, `unhex`, `unicode`, `unistr`, `unistr_quote`, `upper`, `zeroblob` |
+| Date and time | `date`, `time`, `datetime`, `julianday`, `unixepoch`, `strftime`, `timediff`, with every modifier |
+| Aggregate | `avg`, `count`, `group_concat`/`string_agg`, `max`, `min`, `sum`, `total`, with `DISTINCT` and `ORDER BY` inside |
+| Window | `row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`, `lead`, `first_value`, `last_value`, `nth_value` |
+| Maths | The set in SQLite's `lang_mathfunc` |
+| JSON | All `json_*` and `jsonb_*` functions, `->`, `->>`, `json_each`, `json_tree`, JSON5 input |
+
+`random()` and `randomblob()` use the host's secure generator. `lower()`,
+`upper()`, `NOCASE` and `LIKE` fold ASCII only, as in SQLite; full Unicode
+folding would change indexes on disk, so it comes as an extension.
+
+### 4.4 Pragmas
+
+- **Schema:** `table_info`, `table_xinfo`, `table_list`, `index_list`,
+  `index_info`, `index_xinfo`, `foreign_key_list`, `function_list`,
+  `collation_list`, `pragma_list`, `database_list`; also as `pragma_*` table
+  functions, which Kysely uses.
+- **Checks:** `integrity_check`, `quick_check`, `foreign_key_check`.
+- **Settings:** `foreign_keys`, `defer_foreign_keys`, `recursive_triggers`,
+  `busy_timeout`, `cache_size`, `synchronous` (`FULL`, `NORMAL`), `query_only`,
+  `secure_delete`, `ignore_check_constraints`.
+- **File:** `user_version`, `application_id`, `page_size` (new files),
+  `page_count`, `freelist_count`, `max_page_count`, `schema_version` and
+  `data_version` (read), `encoding` (read), `wal_checkpoint`,
+  `wal_autocheckpoint`, `journal_mode` (answers `wal`).
+- **Upkeep:** `optimize`, `analysis_limit`.
+
+`synchronous = OFF` is refused except for in-memory databases, because a power
+cut can then corrupt the file.
+
+## 5. Transactions
+
+### 5.1 Isolation
+
+- Many readers, and one commit at a time. A reader sees the database as it was
+  when its transaction began. Readers and the writer do not block each other.
+- A reader that tries to write after another writer committed gets
+  `BusySnapshot` at once. Waiting could not help; it must start again.
+- Waiting for the writer is in arrival order within a program, and by retrying
+  between programs, up to `busy_timeout`.
+
+### 5.2 Durability
+
+| `synchronous` | After a power cut |
+|---|---|
+| `FULL` (default) | Every transaction whose `COMMIT` returned is there |
+| `NORMAL` | The last few may be missing. The database is intact |
+
+If a sync fails, the connection stops writing. The database recovers when it is
+opened again.
+
+### 5.3 Group commit
+
+Commits that are waiting at the same time share one disk sync. `COMMIT` still
+returns only after a sync that covers it, and readers see a commit only once it
+is synced. If that sync fails, every commit it covered fails.
+
+### 5.4 Several programs
+
+- Off unless asked for with `sharing: true`. Without it, a second program gets a
+  busy error at once.
+- With it, programs using SQLDB on the same machine read and write one file.
+  A program that dies releases its locks.
+- SQLite tools stay locked out. Most wait about 10 seconds and then report
+  "locking protocol".
+- A host must not open the database's files a second time while a connection is
+  open: on POSIX systems, closing any handle to a file drops its locks.
+- A program that ignores locks, or opens the file as `immutable`, cannot be kept
+  out.
+
+### 5.5 Concurrent write transactions (Later)
+
+`BEGIN CONCURRENT` starts a write transaction without waiting for others. It is
+serializable: if a page it read or changed was changed by a transaction that
+committed meanwhile, `COMMIT` fails with `BusySnapshot`, and the application runs
+it again. Transactions on unrelated rows can conflict when the rows share a page.
+Schema changes and `VACUUM` run alone. `BEGIN` behaves as in SQLite.
+
+## 6. Security
+
+### 6.1 Threats
+
+| # | Attacker | Must hold |
+|---|---|---|
+| T1 | **Controls the SQL** (injection, or an app that runs users' queries) | No crash. No file, network or process access. Cannot exceed the limits. Cannot corrupt the file |
+| T2 | **Controls the file** (an upload, or a file another user can write) | No crash, hang or out-of-bounds read. No code runs on opening. Damage is reported |
+| T3 | **Both at once** | The same as T1 and T2 |
+| T4 | **Another program** changes the file while it is open | No crash. Damage is detected where checks allow |
+| T5 | **Steals the disk** | With page encryption: learns sizes and access patterns, not content |
+
+Not covered: an attacker inside the host process; a disk that lies about syncing;
+someone who swaps in an older copy of an encrypted file; timing attacks.
+
+### 6.2 Guarantees
+
+1. **No way to open a file.** The engine receives handles, never paths. SQL that
+   would need another file is an error.
+2. **No `unsafe`** in any SQLDB crate.
+3. **No panic from input.** Hostile SQL, or a hostile file, is an error.
+4. **No unbounded nesting.** One counter covers expressions, subqueries, CTEs,
+   views, generated columns and `COLLATE` chains (§7).
+5. **Nothing in a file is trusted.** Damage is reported as `Corrupt`.
+6. **A schema is data, not code.** Views, triggers, defaults, checks, generated
+   columns and indexes can call only built-in functions without side effects. A
+   function the host adds is unavailable to them unless the host marks it safe.
+7. **SQL cannot corrupt the file.** Schema, sequence and statistics tables, and
+   an extension's own tables, are protected.
+8. **No leftover memory** is ever returned as data.
+9. **Errors do not leak values.** They name tables, columns and constraints. The
+   offending value is a separate field, for the host to use or drop.
+10. **Permissions.** The host can supply a policy deciding, per connection, which
+    statements, tables, columns, functions and pragmas are allowed. It covers
+    every column reference, in views, triggers and `USING` too. Ready-made:
+    `read_only`, `no_schema_changes`.
+
+### 6.3 Encryption
+
+Optional, and experimental until its format has been reviewed from outside.
+
+- AES-256-GCM on every page, in the database and the WAL alike. A changed or
+  moved page is an error.
+- The caller supplies the key. Each file uses its own key derived from it.
+- After a set number of page writes the engine asks for a new key.
+- SQLite tools cannot open an encrypted file.
+
+A separate checksum option adds 8 bytes to each page in SQLite's `cksumvfs`
+format, to detect failing disks.
+
+## 7. Limits
+
+All are per connection. SQL cannot raise them.
+
+| Limit | Default | `untrusted` preset | SQLite's default |
+|---|---:|---:|---:|
+| Statement text | 8 MiB | 100 kB | 1 GB |
+| String, blob or row | 256 MiB | 1 MB | 1 GB |
+| Nesting, all kinds together | 1,000 | 100 | 1,000 (expressions) |
+| Terms in a compound `SELECT` | 500 | 10 | 500 |
+| CTEs in a statement | 500 | 10 | since 3.55.0 |
+| Tables in a join | 64 | 8 | 64 |
+| Columns | 2,000 | 100 | 2,000 |
+| Function arguments | 1,000 | 8 | 1,000 |
+| Parameters | 32,766 | 100 | 32,766 |
+| `LIKE`/`GLOB` pattern | 50 kB | 50 B | 50 kB |
+| Trigger depth | 100 | 10 | 1,000 |
+| Objects in the schema | 100,000 | 100 | 10,000,000 |
+| Program instructions | 10,000,000 | 25,000 | 250,000,000 |
+| Working memory per connection | 256 MiB | 16 MiB | none |
+| Instructions run per statement | none | host's choice | none |
+| Time per statement | none | host's choice | none |
+
+- The `untrusted` preset starts from SQLite's own high-security suggestions,
+  loosened where those would refuse ordinary queries.
+- **Memory** covers sorts, hash tables, temporary tables, materialised results
+  and recursive CTEs. Exceeding it fails the statement, not the process.
+- **Cancelling and deadlines** are checked at every backward jump, and inside
+  long operations such as `integrity_check`, large sorts and pattern matching.
+
+## 8. Extensions
+
+An extension is a Rust crate the host registers when it opens a connection. SQL
+can use only what is registered. Nothing is ever loaded from a file.
+
+| Kind | Example |
+|---|---|
+| Scalar, aggregate and window functions | `uuid7()`, decimal arithmetic |
+| Collations | Unicode order |
+| Table functions | `generate_series` |
+| Virtual tables, with storage of their own | FTS5, R-Tree, vectors |
+| Page codecs | Encryption, checksums |
+
+- **An extension declares** whether it is deterministic, whether a schema may
+  call it, and which tables it owns. Only deterministic functions may be used in
+  indexes and generated columns.
+- **Its data lives in ordinary tables,** so transactions, recovery, limits,
+  encryption and backup cover it.
+- **It shares the connection's budget** for memory and time, and has no file
+  access.
+
+**Full-text search (Later)** follows SQLite's FTS5, on-disk structures included,
+so existing search tables work in both: tokenisers `unicode61`, `ascii`, `porter`
+and `trigram`; `bm25`, `highlight`, `snippet`; external-content tables.
+
+## 9. API
+
+```rust
+let db = Database::open(storage, Options::default())?;
+let mut conn = db.connect()?;
+
+conn.execute("INSERT INTO users (name) VALUES (?1)", params!["Ada"])?;
+
+let mut rows = conn.query("SELECT id, name FROM users WHERE id > ?1", params![0])?;
+while let Some(row) = rows.next()? {
+    let name: &str = row.get(1)?;
+}
+
+let tx = conn.begin(Mode::Write)?;   // BEGIN IMMEDIATE; dropping it rolls back
+tx.commit()?;
+```
+
+- `execute` and `query` take one statement. `execute_script` takes several.
+- `conn.interrupt_handle()` cancels from another thread.
+- `db.backup(&mut writer)` streams a consistent copy, WAL included, while others
+  read and write.
+- `Options`: limits, policy, codec, extensions, `strict_tables`, `read_only`,
+  cache size, `busy_timeout`.
+- **Errors** carry a stable code (`UniqueViolation`, `Busy`, `BusySnapshot`,
+  `Corrupt`, `LimitExceeded`, `Unsupported`, …), the table, columns and
+  constraint as fields, and the position in the SQL.

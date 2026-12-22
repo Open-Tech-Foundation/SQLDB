@@ -1,0 +1,232 @@
+# SQLDB — Architecture
+
+How SQLDB is built inside. What it promises is in [SPEC.md](SPEC.md); the reasons
+and rejected options are in [DECISIONS.md](DECISIONS.md).
+
+---
+
+## 1. Layers
+
+```
+SQL text ─► parse ─► resolve ─► plan ─► compile ─► verify ─► run
+             │          │         │                            │
+             └ limits   └ schema, └ statistics                 ▼
+                          policy                     B-trees ─► pager ─► codec
+                                                                  │
+                                               WAL · recovery · checkpoints
+                                                                  │
+                              ═══════ Storage trait (no paths) ═══╪═══════
+                                                                  ▼
+                                              host: files, locks, clock, random
+```
+
+| Crate | Holds | `unsafe` |
+|---|---|---|
+| `otf-sqldb-format` | Header, pages, cells, records, varints, WAL frames, checksums. Pure functions over bytes | Forbidden |
+| `otf-sqldb-storage` | Page cache, B-trees, freelist, WAL, recovery, checkpoints, the `Storage` trait | Forbidden |
+| `otf-sqldb-syntax` | Tokeniser, parser, syntax tree, printer | Forbidden |
+| `otf-sqldb-engine` | Schema, resolver, planner, compiler, machine, functions, JSON, extension traits | Forbidden |
+| `otf-sqldb` | The public API, the in-memory database, the row writer hosts use | Forbidden |
+| `otf-sqldb-os` | `Storage` over real files, for Linux, macOS and Windows. Optional: a host may bring its own | Forbidden |
+| `otf-sqldb-fts` | FTS5, after the first release | Forbidden |
+
+Dependencies point one way: `format ← storage ← engine ← otf-sqldb`, and
+`syntax ← engine`. No crate depends on a host. The engine crates have no outside
+dependencies; adding one needs a recorded decision. Rust edition 2024,
+`rust-version` 1.98.1, fuzz targets in their own workspace.
+
+**The storage trait**, in outline:
+
+```rust
+/// One database, already opened by the host. There is no way to name another.
+pub trait Storage: Send + Sync {
+    fn read(&self, file: Role, at: u64, into: &mut [u8]) -> Result<usize>;
+    fn write(&self, file: Role, at: u64, bytes: &[u8]) -> Result<()>;
+    fn sync(&self, file: Role) -> Result<()>;
+    fn size(&self, file: Role) -> Result<Option<u64>>;
+    fn truncate(&self, file: Role, size: u64) -> Result<()>;
+    fn remove(&self, file: Role) -> Result<()>;
+    fn lock(&self, lock: Lock, mode: LockMode) -> Result<bool>;
+}
+
+pub enum Role { Database, Wal, Journal }
+pub enum Lock { Whole, Writer, Checkpoint, Readers(u8) }
+```
+
+The clock, randomness and waiting come through a second small trait, so tests
+control them and every run can be repeated from a seed.
+
+## 2. Input safety
+
+These rules make the guarantees of SPEC §6.2 hold.
+
+- **Lints** deny `unwrap`, `expect`, `panic`, slice indexing and unchecked
+  arithmetic in the storage and SQL crates. Sizes from a file use checked
+  conversion.
+- **No recursion that input controls,** in parsing, planning, running or freeing.
+  The parser keeps its own stack. Syntax trees are arrays of nodes addressed by
+  number, so building, walking and freeing them are loops.
+- **Files are checked on every read:** page numbers, offsets, lengths, cell
+  counts, record headers, serial types. B-tree and overflow walks have a depth
+  limit and refuse to visit a page twice, so a loop in the file is an error.
+- **The WAL's page size must equal the database's.** Page buffers are zeroed, and
+  never shown beyond what was read into them.
+- **Limits are applied before allocating.**
+- **Files and locks** go through Rust's standard library and, on Unix, `rustix`,
+  whose functions here are safe to call.
+
+## 3. Storage
+
+### 3.1 Pages and B-trees
+
+- Table and index B-trees, overflow chains and the freelist, exactly as the file
+  format defines them, including the payload thresholds that decide what spills.
+- A page is checked in full when it enters the cache, once: type, cell count,
+  cell bounds, overlaps, freeblock chain. Later reads can rely on it.
+- Sequential inserts split pages unevenly to keep them full.
+- The page cache is bounded and evicts with a scan-resistant policy, so one full
+  table scan does not empty it.
+- Page 1 and the lock-byte page (at 1 GiB) have their special cases tested by
+  name.
+
+### 3.2 Writing and recovery
+
+1. A write transaction changes copies of pages in memory. If they exceed the
+   cache, they go to the WAL early, without a commit mark.
+2. Commit appends the changed pages as frames; the last carries the commit mark
+   and the new size. With `synchronous = FULL`, the WAL is synced before
+   `COMMIT` returns.
+3. Opening reads the WAL to the last valid commit, checking each frame's salts
+   and running checksum. Anything after it never happened.
+4. A checkpoint syncs the WAL, copies pages into the database in order, syncs
+   that, and only then allows the WAL to restart.
+
+macOS uses `F_FULLFSYNC`. A failed sync is never retried: the system may have
+dropped the data it could not write, so a second attempt can report success for
+something that was lost.
+
+### 3.3 Page codec
+
+The pager has one hook that transforms a page on its way to and from storage. It
+uses the reserved bytes the file format sets aside.
+
+- **Encryption:** 12 bytes of nonce and 16 of tag per page. The page number and a
+  per-file salt are authenticated, so pages cannot be swapped. Random nonces
+  limit how many pages one key may write; the engine counts them. The cipher
+  comes from the host's cryptography crate. The full format needs its own
+  document.
+- **Checksums:** the first use of the hook, in SQLite's `cksumvfs` format.
+
+### 3.4 Integrity check
+
+`integrity_check` verifies every page, tree order, index against table, freelist,
+unreferenced pages, `NOT NULL`, `CHECK`, `UNIQUE` and `STRICT` types. It must
+find whatever SQLite's finds.
+
+## 4. Concurrency
+
+### 4.1 Within one program
+
+Connections and threads coordinate through ordinary memory. Writers wait in a
+queue. For group commit, a writer appends its frames, hands the writer lock on,
+and waits; one sync then covers all waiting commits. A commit is published to
+readers after that sync.
+
+### 4.2 Checkpoints
+
+The most dangerous part of WAL. SQLite's **WAL-reset bug**
+([RESEARCH](RESEARCH.md) §1.2) shows how a checkpoint can lose committed data.
+
+- The WAL's identity (its salts) is read again *after* taking the checkpoint
+  lock, and compared before progress is recorded.
+- The locking protocol is written as a small state model, and every ordering of
+  two and three connections is explored by a model checker, with that bug as the
+  first case it must catch.
+- Only then is it written in Rust, where the same orderings are replayed with
+  the storage layer under test control.
+
+A read transaction left open stops the WAL from shrinking. Connections report
+the WAL's size and the age of the oldest reader, so a host can warn about it.
+
+### 4.3 Between programs
+
+Inside one process, connections and threads coordinate through ordinary memory.
+Separate programs cannot see each other's memory, yet must agree on who is
+writing, which snapshots are being read, and where the newest pages are.
+
+SQLite answers with a `-shm` file that every program maps into memory. Rust
+treats that as `unsafe`, since another program can change the memory at any
+moment. We use locks and ordinary reads instead:
+
+- **Who may do what:** small lock files beside the database, one lock each for
+  the writer, the checkpointer and two groups of readers, using the standard
+  library's file locks. The system releases them if a program dies.
+- **Where the newest pages are:** each program keeps its own index of the WAL.
+  When a transaction begins it takes a reader lock, reads the WAL header, and
+  then any frames added since last time, checking salts and checksums.
+- **What is safely on disk:** after each sync, the writer records how far the WAL
+  is synced in its lock file. Programs read no further than that, so none acts on
+  a commit that a power cut could still undo.
+- **Checkpoints:** new readers switch to the other group, so the checkpointer
+  waits only for readers that began before the switch. The WAL restarts only
+  when neither group holds an older snapshot.
+- **Keeping SQLite out:** every program holds a shared lock on the database and
+  on an emptied `-shm` file. SQLite then cannot get the locks it needs.
+
+The whole protocol goes into the model of §4.2 before it is written.
+
+### 4.4 Concurrent write transactions
+
+1. `BEGIN CONCURRENT` takes a snapshot and no lock. Changed pages stay private.
+   The pages it read are remembered.
+2. At commit it takes the writer lock and looks at the pages committed since its
+   snapshot.
+3. If it read or changed none of them, its frames are appended as usual.
+   Otherwise it fails with `BusySnapshot`, and the application runs it again.
+
+- **It is serializable.** Pages that were *read* are checked too, so two
+  transactions cannot each act on something the other has just changed.
+- **It works between programs** (§4.3), since the WAL holds all it needs.
+- **Pages every transaction needs** — page 1, the freelist, new page numbers —
+  are assigned at commit, or everything would conflict.
+- **Its known weak spot** is several clients adding rows to the end of one table,
+  since they share the last page. The next step is to check by key at commit and
+  re-apply the changes when the keys do not clash. Whether that is needed is
+  decided by measuring.
+- **Schema changes** and `VACUUM` still run alone.
+
+## 5. Query engine
+
+**Resolve.** Names, types, affinity and collation are settled once, with the
+permission check, and never looked up by text again. A name is folded once, when
+read, and shown as it was written.
+
+**Plan.**
+
+- *Rewrites:* flatten subqueries, push conditions down, simplify outer joins,
+  propagate constants, `OR` to `IN` or a union of indexes, `LIKE` prefix to a
+  range, drop unused joins.
+- *Access:* full scan, rowid lookup, index range, covering index, partial index,
+  skip-scan, automatic index, hash join.
+- *Join order:* a cost-based search that keeps the best few partial orders, so
+  time stays bounded up to 64 tables.
+- *Costs* come from `sqlite_stat1`, read and written in SQLite's format.
+- Every rewrite can be switched off in tests. Results must be the same with any
+  combination ([TESTING](TESTING.md)).
+
+**Compile and run.** A flat list of typed instructions over registers and
+cursors. Before its first run a **verifier** confirms every register, cursor and
+jump is in range and that every loop passes a cancel point. Subqueries and
+triggers are routines with an explicit stack, so depth is a counter.
+
+**Rows** are written straight into the host's buffer, encoded once, in whatever format
+the host's writer uses.
+
+**Schema changes** by another connection are noticed at the start of a
+transaction. Affected statements are compiled again.
+
+## 6. Extensions
+
+- Extension traits live in `otf-sqldb-engine`. `json_each`, `generate_series` and
+  the `pragma_*` functions are built on them, which proves the interface.
+- An extension reaches storage only through the engine's tables.

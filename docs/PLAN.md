@@ -1,0 +1,148 @@
+# SQLDB — Plan
+
+What gets built, in what order, and how we know it is done. Behaviour is in
+[SPEC.md](SPEC.md) and is not repeated here.
+
+No time estimates. Work is ordered tasks; a milestone is done when its checks
+pass. Tick a task in the same change that finishes it.
+
+| Milestone | Result | Status |
+|---|---|---|
+| [M0](#m0-referee) | Referee: the test tools | Next |
+| [M1](#m1-read) | Reads SQLite files | — |
+| [M2](#m2-write) | Writes them, and survives power cuts | — |
+| [M3](#m3-core-sql) | Core SQL | — |
+| [M4](#m4-complete-sql) | All SQL in the spec; the ORMs pass | — |
+| [M5](#m5-sharing) | Several programs on one file | — |
+| [M6](#m6-first-release) | **Release 0.1** | — |
+| [M7](#m7-default-in-es-runtime) | Default in ES-Runtime | — |
+| [M8](#m8-concurrent-writes) | Concurrent write transactions | — |
+| [M9](#m9-extensions) | Extensions, full-text search first | — |
+
+## M0: Referee
+
+- [ ] Workspace, lints, `deny.toml`, CI, release tooling, as in the other repos
+- [ ] Settle D14 and D15
+- [ ] Storage trait, with file, memory and fault-injecting versions
+- [ ] Crash simulator: loses, reorders and tears writes that were not synced
+- [ ] Differential harness: random schemas, data and queries, repeatable by seed
+- [ ] SQL Logic Test runner
+- [ ] Runners for the ES-Runtime, Drizzle, Prisma and Kysely suites
+
+*Done when:* SQLite compared with itself shows no difference; faults planted on
+purpose are caught; and the tools have run once against Turso and edb, with the
+findings reported.
+
+## M1: Read
+
+- [ ] `otf-sqldb-format`: header, pages, cells, records, WAL frames, checksums
+- [ ] B-tree cursors and overflow chains
+- [ ] WAL reading
+- [ ] `integrity_check`
+- [ ] A fuzz target for each of these
+
+*Done when:* every table of a large set of real and generated files reads the
+same as in SQLite, and the fuzzers run clean.
+
+## M2: Write
+
+- [ ] Page cache and private page sets, recording the pages read (for M8)
+- [ ] B-tree changes, freelist, overflow
+- [ ] WAL writing, recovery, checkpoints, group commit
+- [ ] Rolling back a hot journal; switching a file to WAL
+- [ ] `otf-sqldb-os` with the exclusive lock, on Linux, macOS and Windows
+
+*Done when:* a power cut at every write of the workloads loses nothing committed,
+and SQLite's `integrity_check` passes on every resulting file.
+
+## M3: Core SQL
+
+- [ ] Tokeniser, parser, syntax tree
+- [ ] Resolver, with the permission check
+- [ ] Compiler, verifier, machine, limits, cancelling
+- [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints
+- [ ] Joins, aggregates, sorting, subqueries
+- [ ] Core and date functions; schema pragmas
+
+*Done when:* the ES-Runtime database tests pass, and every case in RESEARCH §1.1
+is an ordinary error.
+
+## M4: Complete SQL
+
+- [ ] CTEs, window functions, compound queries, row values
+- [ ] Views, triggers, generated columns, upsert, `RETURNING`
+- [ ] `ALTER TABLE`, `VACUUM`, `ANALYZE`
+- [ ] JSON
+- [ ] The full planner, each rewrite with a switch for tests
+
+*Done when:* the Drizzle, Prisma and Kysely suites pass, and at least 99% of the
+applicable SQL Logic Test queries match.
+
+## M5: Sharing
+
+- [ ] A model of the locking protocol, checked with the WAL-reset bug as its
+      first case (RESEARCH §1.2)
+- [ ] The protocol on Linux, macOS and Windows
+- [ ] Tests with programs killed at random
+
+*Done when:* the model is fully explored; long runs end with no corruption and
+nothing committed lost; and SQLite is refused throughout. A system that fails
+ships without sharing.
+
+## M6: First release
+
+- [ ] Limits set from measurements
+- [ ] `backup()`; encryption, as experimental
+- [ ] User documentation
+- [ ] Benchmarks against SQLite
+- [ ] An outside security review
+- [ ] An opt-in driver in ES-Runtime, marked experimental
+
+*Done when* all of these hold. They are what "covers 90% of real use" means here,
+since nobody can measure that figure directly.
+
+1. The ES-Runtime database and durable-workers tests pass.
+2. The SQLite suites of Drizzle, Prisma and Kysely pass.
+3. Every **Must** in SPEC §4 is tested against SQLite.
+4. At least 99% of the applicable SQL Logic Test queries match, and each one that
+   does not is explained in a published list.
+5. No common workload takes more than twice SQLite's time, and none grows faster
+   than SQLite's with the size of the data.
+6. The fuzzers and the crash simulation have run for 30 days with no new finding.
+
+## M7: Default in ES-Runtime
+
+- [ ] Replace Turso behind `sqlite:` URLs
+
+*Done when:* a full release cycle of opt-in use has left no corruption and no
+wrong result open.
+
+## M8: Concurrent writes
+
+Depends on D14.
+
+- [ ] Read the `begin-concurrent` branch's own documentation
+- [ ] Add it to the model of M5
+- [ ] `BEGIN CONCURRENT`
+- [ ] Measure conflicts when many clients add rows to one table, and decide
+      whether to check by key
+
+*Done when:* random overlapping transactions always give a result that some
+one-at-a-time order would give, and transactions held open by the application
+get faster.
+
+## M9: Extensions
+
+In this order, each its own release:
+
+- [ ] FTS5
+- [ ] Vector search: exact first, then an index
+- [ ] R-Tree
+- [ ] Unicode case folding and collation
+- [ ] Change capture
+
+## When to stop
+
+If M2 cannot reach a clean crash simulation, or M4 cannot pass the ORM suites
+without steadily growing special cases, stop. ES-Runtime keeps Turso, with the
+tools of M0 watching it.
