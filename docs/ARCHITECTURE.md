@@ -77,8 +77,8 @@ These rules make the guarantees of SPEC §6.2 hold.
 - **The WAL's page size must equal the database's.** Page buffers are zeroed, and
   never shown beyond what was read into them.
 - **Limits are applied before allocating.**
-- **Files and locks** go through Rust's standard library and, on Unix, `rustix`,
-  whose functions here are safe to call.
+- **Files and locks** go through Rust's standard library and, on Linux, `rustix`
+  (D19), whose functions here are safe to call.
 
 ## 3. Storage
 

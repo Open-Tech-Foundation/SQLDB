@@ -130,6 +130,16 @@ whether its locks hold.
 *Accepted cost:* some network drives look local, and a host can be wrong about its
 own locks. Neither can be detected.
 
+## D19: `rustix`, for one lock on Linux
+2026-12-23. On Linux SQLite takes `fcntl` locks, and those of the standard library
+do not meet them: SQLDB would lock out itself only, and a SQLite tool could write
+at the same time. `rustix` has the call behind a safe function. `otf-sqldb-os` uses
+it for that alone, on Linux only; macOS and Windows need just the standard library.
+It brings `bitflags` and `linux-raw-sys`, and for other processors `errno` and
+`libc`. A host with its own storage does not get it.
+*Rejected:* only the standard library's lock, which leaves SQLite in; `libc` or
+`nix`, where we would write `unsafe` (D3) or take in more code.
+
 ---
 
 ## Open questions

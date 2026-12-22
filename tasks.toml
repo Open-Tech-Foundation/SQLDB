@@ -71,6 +71,11 @@ dir = "referee"
 
 # Random statements, SQLite against itself. For another engine:
 #   cd referee && cargo run --release -- diff turso
+# On every system, as the locks of each are different.
+[tasks."referee:locks"]
+run = "cargo test --test lock"
+dir = "referee"
+
 [tasks."referee:diff"]
 run = "cargo run --release --quiet -- diff sqlite --seconds 40"
 dir = "referee"

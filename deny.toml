@@ -1,5 +1,10 @@
 # cargo-deny: the supply-chain gate. Run as `tsr deny`.
 
+[graph]
+# Only `rustix` leads to it, for Windows, where nothing of ours uses `rustix`
+# (D19). So it is listed in the lock file and never built.
+exclude = ["windows-sys"]
+
 [advisories]
 version = 2
 yanked = "deny"
@@ -30,6 +35,12 @@ allow = [
     "otf-sqldb-sim",
     "otf-sqldb-storage",
     "otf-sqldb-syntax",
+    # For the lock on Linux (D19).
+    "rustix",
+    "bitflags",
+    "errno",
+    "libc",
+    "linux-raw-sys",
 ]
 
 [sources]

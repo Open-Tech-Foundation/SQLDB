@@ -47,6 +47,10 @@ writing, checkpointing and leaving WAL mode; the files did not change; and it wa
 still refused after one of the two processes was killed. Most refusals took about
 10 seconds. macOS and Windows are untested.
 
+An exclusive lock on the database alone, as SQLDB takes while it does not share,
+is enough: `referee/tests/lock.rs` holds the case, for files in both modes, and
+runs on all three systems.
+
 ### 1.5 A view can make `integrity_check` partial
 
 Found while comparing our check with SQLite's, on 3.46.1 and 3.55.0. The pragma

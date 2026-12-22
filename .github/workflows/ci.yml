@@ -100,6 +100,23 @@ jobs:
       - run: tsr referee:crash
       - run: tsr referee:read
 
+  # Whether SQLite is kept out depends on the system's own locks.
+  locks:
+    name: locks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: referee
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr referee:locks
+
   fuzz:
     name: fuzz
     runs-on: ubuntu-latest

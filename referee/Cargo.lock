@@ -1013,6 +1013,14 @@ name = "otf-sqldb-format"
 version = "0.0.0"
 
 [[package]]
+name = "otf-sqldb-os"
+version = "0.0.0"
+dependencies = [
+ "otf-sqldb-storage",
+ "rustix",
+]
+
+[[package]]
 name = "otf-sqldb-sim"
 version = "0.0.0"
 dependencies = [
@@ -1517,6 +1525,7 @@ version = "0.0.0"
 dependencies = [
  "md-5",
  "otf-sqldb-format",
+ "otf-sqldb-os",
  "otf-sqldb-sim",
  "otf-sqldb-storage",
  "rusqlite",

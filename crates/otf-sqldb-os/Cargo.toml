@@ -16,6 +16,10 @@ authors.workspace = true
 [dependencies]
 otf-sqldb-storage.workspace = true
 
+# The locks SQLite uses there, which the standard library does not have (D19).
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
+
 [dev-dependencies]
 otf-sqldb-sim = { path = "../otf-sqldb-sim" }
 

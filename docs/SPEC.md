@@ -84,8 +84,7 @@ answers, compatibility, speed, size.
 To look at live data with a SQLite tool, take a `backup()` and open the copy.
 
 **Network drives** are not supported for writing, as their locks often do not
-hold. `otf-sqldb-os` refuses to write on those it recognises, which is not all of
-them. A host with its own storage must make `lock` fail where locks do not hold.
+hold. `otf-sqldb-os` does not detect them yet. A host with its own storage must make `lock` fail where locks do not hold.
 
 ### 2.3 Types
 
@@ -229,8 +228,9 @@ whose sync failed, it can still be there when the database is opened again.
   A program that dies releases its locks.
 - SQLite tools stay locked out. Most wait about 10 seconds and then report
   "locking protocol".
-- A host must not open the database's files a second time while a connection is
-  open: on POSIX systems, closing any handle to a file drops its locks.
+- A host must not open the database's files itself while a connection is open: on
+  POSIX systems, closing any handle to a file drops its locks. Opening it again
+  through `otf-sqldb-os` is safe, and a busy error.
 - A program that ignores locks, or opens the file as `immutable`, cannot be kept
   out.
 

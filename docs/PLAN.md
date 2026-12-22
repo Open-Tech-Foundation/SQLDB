@@ -51,8 +51,8 @@ same as in SQLite, and the fuzzers run clean.
 - [x] B-tree changes, freelist, overflow
 - [x] WAL writing, recovery, checkpoints, group commit
 - [x] Rolling back a hot journal; switching a file to WAL
-- [ ] `otf-sqldb-os` with the exclusive lock, on Linux, macOS and
-  Windows, refusing network drives (D18)
+- [x] `otf-sqldb-os` with the exclusive lock, on Linux, macOS and Windows
+- [ ] `otf-sqldb-os` refusing to write on network drives (D18). Put off
 
 *Done when:* a power cut at every write of the workloads loses nothing committed,
 and SQLite's `integrity_check` passes on every resulting file.

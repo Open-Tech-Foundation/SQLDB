@@ -31,6 +31,9 @@ md-5 = "0.11"
 # The same version and features as ES-Runtime.
 turso_core = { version = "0.8.4", default-features = false, features = ["fs", "encryption", "json", "uuid", "time"] }
 
+[dev-dependencies]
+otf-sqldb-os = { path = "../crates/otf-sqldb-os" }
+
 [lints.rust]
 missing_docs = "deny"
 unsafe_code = "forbid"
