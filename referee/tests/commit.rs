@@ -28,8 +28,12 @@ fn write(path: &Path, files: &Files) {
 }
 
 fn read(path: &Path) -> Files {
-    let wal = std::fs::read(path.with_extension("db-wal")).unwrap();
-    [(DATABASE, std::fs::read(path).unwrap()), (WAL, wal)].into()
+    let database = (DATABASE, std::fs::read(path).unwrap());
+    let wal = std::fs::read(path.with_extension("db-wal"));
+    [database]
+        .into_iter()
+        .chain(wal.ok().map(|wal| (WAL, wal)))
+        .collect()
 }
 
 /// What SQLite recovers.
@@ -56,11 +60,11 @@ fn ours(files: &Files) -> Vec<Row> {
     scan(&mut reader.index(root), true, 3).unwrap()
 }
 
-fn cut_and_compare(page_size: usize) {
-    let folder = directory(&format!("commit-{page_size}"));
+fn cut_and_compare(page_size: usize, wal: bool) {
+    let folder = directory(&format!("commit-{page_size}-{wal}"));
     let path = folder.join("a.db");
-    // Still open, so with its WAL.
-    let connection = build(&path, page_size, 0, 100, true);
+    // Still open, so with its WAL. Without one, our first commit makes it.
+    let connection = build(&path, page_size, 0, 100, wal);
     let mut files = read(&path);
     drop(connection);
     let mut rng = Rng::new(page_size as u64);
@@ -164,8 +168,9 @@ fn cut_and_compare(page_size: usize) {
 #[test]
 fn sqlite_recovers_what_we_committed() {
     std::thread::scope(|scope| {
+        scope.spawn(|| cut_and_compare(4096, false));
         for page_size in [512, 1024, 4096, 16384, 65536] {
-            scope.spawn(move || cut_and_compare(page_size));
+            scope.spawn(move || cut_and_compare(page_size, page_size != 1024));
         }
     });
 }

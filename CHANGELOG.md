@@ -51,7 +51,9 @@ versioning: [SemVer](https://semver.org/).
   freelist.
 - `Database` in `otf-sqldb-storage`: snapshots for readers, one writer at a time,
   commits to the WAL that share syncs, transactions larger than memory,
-  checkpoints, and recovery when it is opened. For files in WAL mode so far.
+  checkpoints, and recovery when it is opened.
+- Undoing a transaction that SQLite left unfinished in a rollback journal, and
+  switching a file to WAL with the first commit.
 - `tsr referee:read` and `tsr referee:read:all`, which read whole databases with
   SQLDB and compare every table and index with SQLite.
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.

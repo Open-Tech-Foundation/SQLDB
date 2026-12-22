@@ -166,13 +166,11 @@ fn what_is_beside_no_database() {
     let database = Database::open(file.another(), options(|_| ())).unwrap();
     assert_eq!(rows(&database.read()), [(3, 4)]);
     assert!(database.close().unwrap());
-    // Nor is it with a journal, which may have the first page.
-    file.write(Role::Database, 0, &[0; 512]).unwrap();
-    file.write(Role::Journal, 0, &[1; 512]).unwrap();
-    assert!(Database::open(file.another(), options(|_| ())).is_err());
-    assert_eq!(file.size(Role::Journal).unwrap(), Some(512));
-    file.remove(Role::Journal).unwrap();
+    // Beside no database, a journal is a leftover too.
+    file.truncate(Role::Database, 0).unwrap();
+    file.write(Role::Journal, 0, &[0xd9; 512]).unwrap();
     let database = Database::open(file.another(), options(|_| ())).unwrap();
+    assert_eq!(file.size(Role::Journal).unwrap(), None);
     assert_eq!(rows(&database.read()), []);
 }
 
@@ -186,11 +184,6 @@ fn what_is_not_opened() {
     for (at, value, expected) in [
         (55, 2, "read-only: the file uses auto_vacuum"),
         (47, 1, "read-only: the file has an old"),
-        (
-            19,
-            1,
-            "storage does not support writing to a file in rollback",
-        ),
     ] {
         let mut before = [0];
         file.read(Role::Database, at, &mut before).unwrap();
@@ -564,6 +557,40 @@ fn bytes_after_the_last_page_are_cut_off() {
     commit(&database, 1, 1);
     assert!(database.close().unwrap());
     assert_eq!(file.size(Role::Database).unwrap(), Some(512));
+}
+
+#[test]
+fn the_first_commit_switches_a_file_to_wal() {
+    let file = MemoryStorage::new();
+    let database = Database::open(file.another(), options(|_| ())).unwrap();
+    commit(&database, 1, 1);
+    commit(&database, 2, 2);
+    assert!(database.close().unwrap());
+    file.write(Role::Database, 18, &[1, 1]).unwrap();
+    let mode = || {
+        let mut bytes = [0; 2];
+        file.read(Role::Database, 18, &mut bytes).unwrap();
+        bytes
+    };
+    // Neither reading does, nor what is undone.
+    let database = Database::open(file.another(), options(|_| ())).unwrap();
+    assert!(!database.read().header().wal);
+    let mut transaction = database.write(NOW).unwrap();
+    put(&mut transaction, 3, 3, 10);
+    drop(transaction);
+    assert!(database.close().unwrap());
+    assert_eq!((mode(), file.size(Role::Wal).unwrap()), ([1, 1], None));
+    // It is in the WAL first, with the rest of the commit.
+    let database = Database::open(file.another(), options(|_| ())).unwrap();
+    commit(&database, 3, 3);
+    assert!(database.read().header().wal);
+    assert_eq!(mode(), [1, 1]);
+    drop(database);
+    let reader = Reader::open(file.another()).unwrap().unwrap();
+    assert_eq!((rows(&reader).len(), reader.header().wal), (3, true));
+    let database = Database::open(file.another(), options(|_| ())).unwrap();
+    assert!(database.close().unwrap());
+    assert_eq!(mode(), [2, 2]);
 }
 
 /// Money moved between accounts: every snapshot has the same sum, whatever

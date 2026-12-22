@@ -12,6 +12,7 @@
 mod bytes;
 mod error;
 mod header;
+mod journal;
 mod order;
 mod page;
 mod pointer_map;
@@ -21,6 +22,7 @@ mod wal;
 
 pub use error::{Error, Result};
 pub use header::{Header, ReadOnly};
+pub use journal::{JournalHeader, SUPER_JOURNAL_TAIL, names_super_journal};
 pub use order::{Collation, KeyPart};
 pub use page::{
     Cell, Item, Kind, Page, PageNumber, Payload, Trunk, local, lock_byte_page, overflow, write_page,

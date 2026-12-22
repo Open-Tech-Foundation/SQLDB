@@ -13,6 +13,7 @@ mod changes;
 mod check;
 mod cursor;
 mod database;
+mod journal;
 mod log;
 mod memory;
 mod reader;

@@ -5,6 +5,7 @@ use otf_sqldb_format::{Error as FormatError, Header, PageNumber, lock_byte_page}
 use crate::cache::{Cache, PageRef};
 use crate::cursor::Cursor;
 use crate::database::Lease;
+use crate::journal::is_hot;
 use crate::log::{Log, Wal};
 use crate::{Error, Result, Role, Storage};
 
@@ -113,11 +114,10 @@ impl<S: Storage> Reader<S> {
             // A WAL or journal next to it is a leftover, and holds nothing.
             return Ok(None);
         }
-        let mut first = [0];
-        storage.read(Role::Journal, 0, &mut first)?;
-        // Finished with, a journal is removed, emptied or starts with zeros.
-        if first != [0] {
-            return Err(Error::Unsupported("rolling back a journal yet"));
+        if is_hot(&storage)? {
+            return Err(Error::Unsupported(
+                "reading a file with an unfinished transaction: open it for writing first",
+            ));
         }
         let log = Log::read(&storage)?;
         let mut bytes = [0; Header::SIZE];

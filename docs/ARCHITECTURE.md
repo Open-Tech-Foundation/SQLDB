@@ -123,7 +123,13 @@ These rules make the guarantees of SPEC §6.2 hold.
 5. The WAL restarts with a new header, with other salts, which is synced before
    the first old frame is overwritten. Otherwise a power cut could keep the old
    header and some old frames, which would pass for a newer state.
-6. A new database is one page, written and synced before there is a WAL. If a
+6. A file in rollback mode needs no step of its own to switch: the first commit
+   has page 1 with the new mode in the WAL. A WAL counts whatever mode the file
+   itself still says, in SQLite too.
+7. A hot journal is undone before anything else is read. It is synced first, as
+   the program may have died before that; then the pages are put back and synced;
+   and only then is the journal removed.
+8. A new database is one page, written and synced before there is a WAL. If a
    power cut leaves only zeros of it, it is made again.
 
 macOS uses `F_FULLFSYNC`. A failed sync is never retried: the system may have

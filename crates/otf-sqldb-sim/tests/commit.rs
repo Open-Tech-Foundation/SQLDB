@@ -410,3 +410,75 @@ fn power_cuts_with_group_commit() {
         }
     }
 }
+
+/// SQLite's transaction was cut short after it had changed the database. Undoing
+/// that is cut short as well, at every operation, and done again.
+#[test]
+fn power_cuts_while_undoing_a_journal() {
+    let sim = SimStorage::default();
+    let mut states = vec![State::new()];
+    workload(&sim, &mut states, 3, Durability::Full, 30);
+    let (database, before) = opened(&sim).unwrap();
+    assert!(database.close().unwrap());
+    let mut files = sim.log().image(sim.log().ops.len(), Loss::Nothing);
+    let sound = files[&FileId(0)].clone();
+    let pages = sound.len() / 1024;
+    assert!(pages > 10);
+    // Every page is changed, and one is added.
+    files.insert(FileId(0), vec![0xee; (pages + 1) * 1024]);
+    let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    for word in [pages as u32, 5, pages as u32, 512, 1024] {
+        journal.extend(word.to_be_bytes());
+    }
+    journal.resize(512, 0);
+    for (number, page) in (1_u32..).zip(sound.chunks(1024)) {
+        let bytes = [824, 624, 424, 224, 24].map(|at| u32::from(page[at]));
+        journal.extend(number.to_be_bytes());
+        journal.extend(page);
+        journal.extend((5 + bytes.iter().sum::<u32>()).to_be_bytes());
+    }
+    files.insert(FileId(2), journal);
+
+    // The program died, so the system still has what it did not sync.
+    let again = SimStorage::default();
+    for (role, id) in [(Role::Journal, 2), (Role::Database, 0)] {
+        again.write(role, 0, &files[&FileId(id)]).unwrap();
+    }
+    let given = again.log().ops.len();
+    let (database, found) = opened(&again).unwrap();
+    assert_eq!(found, before);
+    let mut transaction = database.write(WAIT).unwrap();
+    transaction.put_row(ROOT, 77, &record(1, 1)).unwrap();
+    transaction.commit().unwrap();
+    let committed = again.log().ops.len();
+    // Now the database file is newer than the journal, should that come back.
+    assert!(database.close().unwrap());
+    let log = again.log();
+    let mut disk = Disk::default();
+    let journal_synced = Op::Sync(FileId(2));
+    assert_eq!(log.ops[given], journal_synced, "before anything is written");
+    for (index, op) in log.ops.iter().enumerate() {
+        disk.apply(op);
+        if index < given || !log.ops[..=index].contains(&journal_synced) {
+            continue;
+        }
+        for seed in 0..8 {
+            let loss = match seed {
+                0 => Loss::Everything,
+                1 => Loss::AllButNewest,
+                2 => Loss::Nothing,
+                _ => Loss::Random(seed + index as u64 * 31),
+            };
+            let image = disk.image(loss);
+            if !image.contains_key(&FileId(0)) {
+                // Not even its name was written: nothing to undo.
+                continue;
+            }
+            let (_, mut found) =
+                opened(memory(&image)).unwrap_or_else(|why| panic!("{index} {loss:?}: {why}"));
+            let there = found.remove(&77).is_some();
+            assert!(there || index + 1 < committed, "{index} {loss:?}");
+            assert_eq!(found, before, "{index} {loss:?}");
+        }
+    }
+}

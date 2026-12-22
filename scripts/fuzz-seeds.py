@@ -86,5 +86,22 @@ with tempfile.TemporaryDirectory() as folder:
     seed("log", "whole", log)
     db.close()
 
+with tempfile.TemporaryDirectory() as folder:
+    path = pathlib.Path(folder) / "e.db"
+    db = sqlite3.connect(path, isolation_level=None)
+    db.execute(f"PRAGMA page_size = {SIZE}")
+    db.execute("CREATE TABLE t(a)")
+    for n in range(3):
+        db.execute("INSERT INTO t VALUES (?)", ("x" * 400,))
+    # So that it writes to the database before it commits.
+    db.execute("PRAGMA cache_size = 1")
+    db.execute("BEGIN")
+    db.execute("UPDATE t SET a = replace(a, 'x', 'yz')")
+    data = path.read_bytes()
+    journal = pathlib.Path(f"{path}-journal").read_bytes()
+    pages = min(7, len(data) // SIZE)
+    seed("journal", "whole", bytes([pages]) + data[: pages * SIZE] + journal)
+    db.close()
+
 seed("record", "types", bytes([8, 0, 1, 2, 8, 9, 17, 14, 255, 1, 2]) + b"hi!")
 seed("record", "real", bytes([2, 7, 64, 4, 0, 0, 0, 0, 0, 0]))

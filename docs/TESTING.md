@@ -44,6 +44,7 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 | `referee/tests/wal.rs` | The state read from a database with a WAL is the one SQLite recovers: at every page size, in both byte orders, with the WAL cut or changed anywhere, and with pages torn by a checkpoint |
 | `referee/tests/change.rs` | SQLite and SQLDB change a file in turns. SQLite's `integrity_check` passes each time, indexes included, and it reads the rows expected |
 | `referee/tests/commit.rs` | The power is cut during our commits on a file SQLite made. SQLite recovers the same state as we do, one that was committed, and goes on from there |
+| `referee/tests/journal.rs` | SQLite's unfinished transactions, with their journals whole, cut and damaged: undoing them gives the same bytes as SQLite does, at every page size |
 | `referee/tests/check.rs` | The structural check's verdict on a file is that of SQLite's `integrity_check`, both ways: on files with every kind of schema, page size and `auto_vacuum`, and after changing bytes, header numbers or whole pages |
 | `referee/consumers.sh` | The suites of ES-Runtime and its Drizzle, Prisma and Kysely adapters |
 

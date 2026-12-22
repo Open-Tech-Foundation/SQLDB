@@ -58,8 +58,9 @@ answers, compatibility, speed, size.
 | Holds virtual tables whose extension is absent | Yes, except those tables | Yes, except those tables and any table with a trigger that uses them |
 
 - New files are WAL, UTF-8, schema format 4, 4096-byte pages, no auto-vacuum.
-- **Switching a file to WAL** changes header bytes 18 and 19 and needs the
-  exclusive lock. If another program has the file open, it is a busy error.
+- **Switching a file to WAL** changes header bytes 18 and 19, as part of the first
+  commit, and needs the exclusive lock. If another program has the file open, it
+  is a busy error.
 - **A hot journal** is rolled back by the rules of the file format, under the
   exclusive lock. A journal that names a super-journal, from a transaction over
   several files, is refused.

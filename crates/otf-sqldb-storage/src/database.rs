@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use otf_sqldb_format::{Checksum, Error as FormatError, Frame, Header, PageNumber, WalHeader};
 
+use crate::journal::roll_back;
 use crate::log::{Log, Wal, read_header, to_u64};
 use crate::reader::{Files, View, page_offset};
 use crate::{Changes, Error, Lock, LockMode, Reader, Result, Role, Source, Storage};
@@ -360,7 +361,9 @@ impl Shared {
 
 impl<S: Storage> Database<S> {
     /// Opens a database, and makes a new one if there is none. What a program
-    /// that died left in the WAL is moved into the database file first.
+    /// that died left in the WAL is moved into the database file first, and a
+    /// transaction that SQLite left unfinished in a journal is undone. A file in
+    /// another journal mode gets into WAL mode with the first commit.
     ///
     /// # Errors
     ///
@@ -370,6 +373,10 @@ impl<S: Storage> Database<S> {
     pub fn open(storage: S, options: Options) -> Result<Self> {
         if !storage.lock(Lock::Whole, LockMode::Exclusive)? {
             return Err(Error::Busy);
+        }
+        // Next to an empty file it is a leftover.
+        if storage.size(Role::Database)?.is_some_and(|size| size > 0) {
+            roll_back(&storage)?;
         }
         if is_new(&storage)? {
             create(&storage, options.page_size)?;
@@ -381,11 +388,6 @@ impl<S: Storage> Database<S> {
         };
         if let Some(why) = reader.header().read_only() {
             return Err(Error::ReadOnly(why));
-        }
-        if !reader.header().wal {
-            return Err(Error::Unsupported(
-                "writing to a file in rollback-journal mode yet",
-            ));
         }
         let Some((files, header, pages, view)) = reader.into_parts() else {
             return Err(Error::Busy);
@@ -679,8 +681,7 @@ impl<S: Storage> Transaction<'_, S> {
 }
 
 /// Whether there is no database yet: no byte, or only zeros, which is what a
-/// power cut can leave of a first page. Unless what was there is in a journal or
-/// WAL.
+/// power cut can leave of a first page. Unless what was there is in the WAL.
 fn is_new(storage: &impl Storage) -> Result<bool> {
     let size = storage.size(Role::Database)?.unwrap_or(0);
     let Some(size) = usize::try_from(size).ok().filter(|size| *size <= 65536) else {
@@ -691,9 +692,7 @@ fn is_new(storage: &impl Storage) -> Result<bool> {
     }
     let mut bytes = vec![0; size];
     storage.read(Role::Database, 0, &mut bytes)?;
-    Ok(bytes.iter().all(|byte| *byte == 0)
-        && storage.size(Role::Journal)?.is_none_or(|size| size == 0)
-        && Log::read(storage)?.is_none())
+    Ok(bytes.iter().all(|byte| *byte == 0) && Log::read(storage)?.is_none())
 }
 
 fn create(storage: &impl Storage, page_size: u32) -> Result<()> {

@@ -159,7 +159,7 @@ impl Header {
     }
 
     /// Records in page 1 that a transaction changed the database: its size, the
-    /// freelist, and that the size can be trusted.
+    /// freelist, that the size can be trusted, and that it is in WAL mode.
     ///
     /// # Errors
     ///
@@ -177,7 +177,7 @@ impl Header {
         ] {
             put_u32(page, at, value).ok_or(short)?;
         }
-        Ok(())
+        put_u16(page, 18, 0x0202).ok_or(short)
     }
 
     /// The bytes of a page that hold database content: at least 480.
@@ -253,6 +253,8 @@ mod tests {
             first_trunk: 4,
             free_pages: 5,
             sqlite_version: SQLITE_VERSION,
+            wal: true,
+            write_version: 2,
             ..with(&[]).unwrap()
         };
         assert_eq!(header, expected);
