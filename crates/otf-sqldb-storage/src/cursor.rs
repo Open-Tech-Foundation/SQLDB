@@ -45,19 +45,19 @@ pub struct Cursor<'r, S> {
     loads: u32,
 }
 
-#[derive(Debug)]
-struct Level {
-    number: PageNumber,
-    bytes: PageRef,
-    index: usize,
+#[derive(Debug, Clone)]
+pub(crate) struct Level {
+    pub(crate) number: PageNumber,
+    pub(crate) bytes: PageRef,
+    pub(crate) index: usize,
 }
 
 impl Level {
-    fn page(&self) -> Result<Page<'_>> {
+    pub(crate) fn page(&self) -> Result<Page<'_>> {
         Page::parse(self.number, &self.bytes).map_err(|error| Error::Page(self.number.get(), error))
     }
 
-    fn cell(&self) -> Result<Cell<'_>> {
+    pub(crate) fn cell(&self) -> Result<Cell<'_>> {
         self.page()?
             .cell(self.index)
             .map_err(|error| Error::Page(self.number.get(), error))
@@ -154,14 +154,46 @@ impl<'r, S: Source> Cursor<'r, S> {
     ///
     /// As [`first`](Self::first), and for an index, which has no row numbers.
     pub fn seek_row(&mut self, rowid: i64) -> Result<bool> {
-        self.seek(|_, cell| match cell {
-            Cell::TableInterior { rowid: found, .. } | Cell::TableLeaf { rowid: found, .. } => {
-                Ok(found.cmp(&rowid))
-            }
-            Cell::IndexInterior { .. } | Cell::IndexLeaf { .. } => {
-                Err(Error::Unsupported("row numbers in an index"))
-            }
-        })
+        self.seek(by_row(rowid))
+    }
+
+    /// The path to the row with this number, and whether there is one. If not,
+    /// to where it belongs in its leaf.
+    pub(crate) fn place_row(&mut self, rowid: i64) -> Result<(bool, Vec<Level>)> {
+        self.place(by_row(rowid))
+    }
+
+    /// The same for the first index entry that is not before the key, and
+    /// whether it starts with it.
+    pub(crate) fn place_key(&mut self, key: &[KeyPart<'_>]) -> Result<(bool, Vec<Level>)> {
+        self.place(|cursor, cell| cursor.compare(cell, key))
+    }
+
+    fn place(
+        &mut self,
+        compare: impl Fn(&Self, Cell<'_>) -> Result<Ordering>,
+    ) -> Result<(bool, Vec<Level>)> {
+        self.restart(Direction::Forward);
+        self.find_leaf(&compare)?;
+        let leaf = self.path.clone();
+        self.leave_end()?;
+        let found = match self.path.last() {
+            Some(level) => compare(self, level.cell()?)?.is_eq(),
+            None => false,
+        };
+        let path = std::mem::take(&mut self.path);
+        Ok((found, if found { path } else { leaf }))
+    }
+
+    /// The path on to the last entry before the one it leads to, if that is
+    /// between two pages. If it is in a leaf, the same path.
+    pub(crate) fn before(&mut self, path: Vec<Level>) -> Result<Vec<Level>> {
+        self.restart(Direction::Backward);
+        self.path = path;
+        if let Some(child) = self.path.last().map(Level::child).transpose()?.flatten() {
+            self.descend(child)?;
+        }
+        Ok(std::mem::take(&mut self.path))
     }
 
     /// Moves to the first index entry that is not before the key. Returns
@@ -399,21 +431,8 @@ impl<'r, S: Source> Cursor<'r, S> {
     fn seek(&mut self, compare: impl Fn(&Self, Cell<'_>) -> Result<Ordering>) -> Result<bool> {
         self.restart(Direction::Forward);
         self.moving(|cursor| {
-            let mut next = Some(cursor.root);
-            while let Some(number) = next {
-                cursor.enter(number)?;
-                let index = cursor.search(&compare)?;
-                let Some(level) = cursor.path.last_mut() else {
-                    break;
-                };
-                level.index = index;
-                next = level.child()?;
-            }
-            // Everything in this leaf can be less, but not what comes next.
-            match cursor.path.last() {
-                Some(level) if level.index >= level.page()?.len() => cursor.climb(),
-                _ => Ok(()),
-            }
+            cursor.find_leaf(&compare)?;
+            cursor.leave_end()
         })?;
         match self.path.last() {
             Some(level) => {
@@ -424,6 +443,31 @@ impl<'r, S: Source> Cursor<'r, S> {
                 order.map(Ordering::is_eq)
             }
             None => Ok(false),
+        }
+    }
+
+    /// Goes down to the leaf where what is looked for belongs, and to the first
+    /// entry there that is not less, or past the last.
+    fn find_leaf(&mut self, compare: &impl Fn(&Self, Cell<'_>) -> Result<Ordering>) -> Result<()> {
+        let mut next = Some(self.root);
+        while let Some(number) = next {
+            self.enter(number)?;
+            let index = self.search(compare)?;
+            let Some(level) = self.path.last_mut() else {
+                break;
+            };
+            level.index = index;
+            next = level.child()?;
+        }
+        Ok(())
+    }
+
+    /// From past the last entry of a leaf, moves on to the next one. Everything
+    /// in the leaf can be less than what is looked for, but not that.
+    fn leave_end(&mut self) -> Result<()> {
+        match self.path.last() {
+            Some(level) if level.index >= level.page()?.len() => self.climb(),
+            _ => Ok(()),
         }
     }
 
@@ -495,11 +539,23 @@ impl<'r, S: Source> Cursor<'r, S> {
     }
 }
 
-fn payload(cell: Cell<'_>) -> Option<Payload<'_>> {
+pub(crate) fn payload(cell: Cell<'_>) -> Option<Payload<'_>> {
     match cell {
         Cell::TableLeaf { payload, .. }
         | Cell::IndexLeaf { payload }
         | Cell::IndexInterior { payload, .. } => Some(payload),
         Cell::TableInterior { .. } => None,
+    }
+}
+
+/// Compares the rows of a table with a row number.
+fn by_row<C>(rowid: i64) -> impl Fn(&C, Cell<'_>) -> Result<Ordering> {
+    move |_, cell| match cell {
+        Cell::TableInterior { rowid: found, .. } | Cell::TableLeaf { rowid: found, .. } => {
+            Ok(found.cmp(&rowid))
+        }
+        Cell::IndexInterior { .. } | Cell::IndexLeaf { .. } => {
+            Err(Error::Unsupported("row numbers in an index"))
+        }
     }
 }

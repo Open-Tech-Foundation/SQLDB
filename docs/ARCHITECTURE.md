@@ -89,7 +89,15 @@ These rules make the guarantees of SPEC §6.2 hold.
 - A B-tree page is checked in full the first time it is used as one, and that is
   remembered with it in the cache: type, cell count, cell bounds, overlaps,
   freeblock chain. Later reads rely on it, until the page is changed.
+- A page that changes is written anew as a whole, without gaps. One that is too
+  full, or less than a third full after a removal, shares its entries out with up
+  to two neighbours. The page above is then treated the same way.
 - Sequential inserts split pages unevenly to keep them full.
+- A root keeps its page number while its tree grows and shrinks.
+- What a page held is not written when it becomes free. A page taken from the
+  freelist starts as zeros.
+- A change that fails halfway leaves its transaction unusable, so a half-changed
+  tree cannot be committed.
 - The page cache is bounded and evicts by the S3-FIFO rules: a page must be used
   again soon after it was read to stay, so one full table scan does not empty it.
 - A page in memory is shared and never changed. A transaction copies those it

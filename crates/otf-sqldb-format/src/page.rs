@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::num::NonZeroU32;
 
-use crate::bytes::{split, u8_at, u16_at, u32_at};
+use crate::bytes::{put_u16, put_u32, split, u8_at, u16_at, u32_at};
 use crate::error::{Error, Result};
 use crate::varint;
 
@@ -9,6 +10,9 @@ pub type PageNumber = NonZeroU32;
 
 /// The largest row or index entry SQLite allows.
 const MAX_PAYLOAD: u64 = 0x7fff_ffff;
+
+/// The bytes a cell takes at least.
+const LEAST: usize = 4;
 
 /// What kind of B-tree page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +172,29 @@ impl<'a> Page<'a> {
         u8_at(self.bytes, self.start.saturating_add(7)).map_or(0, usize::from)
     }
 
+    /// One cell to be written again, here or in another page.
+    ///
+    /// # Errors
+    ///
+    /// As [`cell`](Self::cell).
+    pub fn item(&self, index: usize) -> Result<Item<'a>> {
+        let short = Error::Corrupt("a cell past the end of its page");
+        let at = self.pointer(index)?;
+        let (cell, size) = self.cell_at(at)?;
+        let whole = self.bytes.get(at..).ok_or(short)?;
+        let (whole, _) = split(whole, size).ok_or(short)?;
+        let (child, body) = match cell {
+            Cell::TableInterior { child, .. } | Cell::IndexInterior { child, .. } => {
+                (Some(child), split(whole, 4).ok_or(short)?.1)
+            }
+            Cell::TableLeaf { .. } | Cell::IndexLeaf { .. } => (None, whole),
+        };
+        Ok(Item {
+            child,
+            body: Cow::Borrowed(body),
+        })
+    }
+
     /// Checks the page in full: that every cell is whole, that none overlaps
     /// another or a free block, and that the free blocks are in order. The
     /// order of the keys is not looked at.
@@ -184,6 +211,8 @@ impl<'a> Page<'a> {
         for index in 0..self.len() {
             let at = self.pointer(index)?;
             let (_, size) = self.cell_at(at)?;
+            // Freed, a cell must have room for a free block.
+            let size = size.max(LEAST);
             used.push((at, at.saturating_add(size)));
         }
         self.free_blocks(&mut used)?;
@@ -249,7 +278,7 @@ impl<'a> Page<'a> {
         Ok(pointer)
     }
 
-    /// The cell at an offset, and the bytes it takes.
+    /// The cell at an offset, and the size of its content.
     fn cell_at(&self, at: usize) -> Result<(Cell<'a>, usize)> {
         let short = Error::Corrupt("a cell past the end of its page");
         let whole = self.bytes.get(at..).ok_or(short)?;
@@ -284,12 +313,10 @@ impl<'a> Page<'a> {
                 Cell::IndexLeaf { payload }
             }
         };
-        // Freed, a cell must have room for a free block.
-        let size = whole.len().saturating_sub(rest.len()).max(4);
-        if size > whole.len() {
+        if whole.len() < LEAST {
             return Err(short);
         }
-        Ok((cell, size))
+        Ok((cell, whole.len().saturating_sub(rest.len())))
     }
 
     /// Takes a payload of `size` bytes off `rest`, with its overflow page.
@@ -317,8 +344,167 @@ impl<'a> Page<'a> {
     }
 }
 
+impl Kind {
+    /// Whether pages of this kind have others below them.
+    #[must_use]
+    pub fn is_interior(self) -> bool {
+        matches!(self, Self::TableInterior | Self::IndexInterior)
+    }
+
+    /// The kind above pages of this kind.
+    #[must_use]
+    pub fn above(self) -> Self {
+        match self {
+            Self::TableInterior | Self::TableLeaf => Self::TableInterior,
+            Self::IndexInterior | Self::IndexLeaf => Self::IndexInterior,
+        }
+    }
+
+    /// The bytes that page `number` has for the [`Item::space`] of its cells.
+    #[must_use]
+    pub fn room(self, number: PageNumber, usable: usize) -> usize {
+        let file = if number.get() == 1 { 100 } else { 0 };
+        let header = if self.is_interior() { 12 } else { 8 };
+        usable.saturating_sub(file).saturating_sub(header)
+    }
+}
+
+/// A cell to be written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item<'a> {
+    /// The page below. Only in an interior page.
+    pub child: Option<PageNumber>,
+    /// Everything after that.
+    pub body: Cow<'a, [u8]>,
+}
+
+impl Item<'_> {
+    /// A cell of a table's interior page.
+    #[must_use]
+    pub fn separator(child: PageNumber, rowid: i64) -> Self {
+        let mut body = Vec::new();
+        varint::write(rowid.cast_unsigned(), &mut body);
+        Self {
+            child: Some(child),
+            body: Cow::Owned(body),
+        }
+    }
+
+    /// A cell with a record, given its size and the part kept in the page,
+    /// which is as long as [`local`] says, and the page with the rest. `rowid`
+    /// is for a row, and absent for an index entry.
+    #[must_use]
+    pub fn entry(
+        rowid: Option<i64>,
+        size: u32,
+        local: &[u8],
+        overflow: Option<PageNumber>,
+    ) -> Self {
+        let mut body = Vec::with_capacity(local.len().saturating_add(18));
+        varint::write(size.into(), &mut body);
+        if let Some(rowid) = rowid {
+            varint::write(rowid.cast_unsigned(), &mut body);
+        }
+        body.extend_from_slice(local);
+        if let Some(page) = overflow {
+            body.extend(page.get().to_be_bytes());
+        }
+        Self {
+            child: None,
+            body: Cow::Owned(body),
+        }
+    }
+
+    /// The bytes it takes in a page, with its pointer.
+    #[must_use]
+    pub fn space(&self) -> usize {
+        self.size().saturating_add(2)
+    }
+
+    fn size(&self) -> usize {
+        let child = if self.child.is_some() { 4 } else { 0 };
+        self.body.len().saturating_add(child).max(LEAST)
+    }
+
+    /// The row number in a cell of a table's leaf.
+    ///
+    /// # Errors
+    ///
+    /// When it has none.
+    pub fn rowid(&self) -> Result<i64> {
+        let mut rest = &self.body[..];
+        number(&mut rest)?;
+        Ok(number(&mut rest)?.cast_signed())
+    }
+
+    /// The same cell, keeping nothing borrowed.
+    #[must_use]
+    pub fn into_owned(self) -> Item<'static> {
+        Item {
+            child: self.child,
+            body: Cow::Owned(self.body.into_owned()),
+        }
+    }
+}
+
+/// Writes page `number` anew, without gaps. On page 1 the file's header is kept.
+///
+/// # Errors
+///
+/// When the cells do not fit or are not of this kind. The page is then as it
+/// was, or partly written.
+pub fn write_page(
+    number: PageNumber,
+    usable: &mut [u8],
+    kind: Kind,
+    items: &[Item<'_>],
+    right: Option<PageNumber>,
+) -> Result<()> {
+    let full = Error::Corrupt("more cells than fit in a page");
+    let interior = kind.is_interior();
+    if right.is_some() != interior || items.iter().any(|item| item.child.is_some() != interior) {
+        return Err(Error::Corrupt("cells of another kind of page"));
+    }
+    let space = items
+        .iter()
+        .fold(0_usize, |sum, item| sum.saturating_add(item.space()));
+    if space > kind.room(number, usable.len()) {
+        return Err(full);
+    }
+    let start = if number.get() == 1 { 100 } else { 0 };
+    let page = usable.get_mut(start..).ok_or(full)?;
+    page.fill(0);
+    let mut end = page.len();
+    let mut pointer = if interior { 12_usize } else { 8 };
+    for item in items {
+        end = end.checked_sub(item.size()).ok_or(full)?;
+        let mut at = end;
+        let child = item.child.map(|child| child.get().to_be_bytes());
+        for part in [child.as_ref().map_or(&[][..], |child| child), &item.body] {
+            let after = at.saturating_add(part.len());
+            page.get_mut(at..after).ok_or(full)?.copy_from_slice(part);
+            at = after;
+        }
+        put_u16(page, pointer, end.saturating_add(start)).ok_or(full)?;
+        pointer = pointer.saturating_add(2);
+    }
+    *page.first_mut().ok_or(full)? = match kind {
+        Kind::IndexInterior => 2,
+        Kind::TableInterior => 5,
+        Kind::IndexLeaf => 10,
+        Kind::TableLeaf => 13,
+    };
+    put_u16(page, 3, items.len()).ok_or(full)?;
+    put_u16(page, 5, end.saturating_add(start)).ok_or(full)?;
+    if let Some(right) = right {
+        put_u32(page, 8, right.get()).ok_or(full)?;
+    }
+    Ok(())
+}
+
 /// How many bytes of a payload stay in the page. The numbers are the format's.
-fn local(kind: Kind, usable: usize, size: usize) -> usize {
+#[must_use]
+pub fn local(kind: Kind, usable: usize, size: usize) -> usize {
     let part = |of: usize| {
         let scaled = usable.saturating_sub(12).saturating_mul(of);
         (scaled / 255).saturating_sub(23)
@@ -401,6 +587,35 @@ impl<'a> Trunk<'a> {
         Ok(Self { next, leaves })
     }
 
+    /// How many pages one should list at most. There is room for six more, which
+    /// old versions of SQLite do not accept.
+    #[must_use]
+    pub fn most(usable: usize) -> usize {
+        usable.checked_div(4).unwrap_or(0).saturating_sub(8)
+    }
+
+    /// Writes one with these leaves.
+    ///
+    /// # Errors
+    ///
+    /// When they do not fit.
+    pub fn write(usable: &mut [u8], next: Option<PageNumber>, leaves: &[PageNumber]) -> Result<()> {
+        let full = Error::Corrupt("a freelist page with too many entries");
+        usable.fill(0);
+        let count = u32::try_from(leaves.len()).map_err(|_| full)?;
+        let numbers = leaves.iter().map(|leaf| leaf.get());
+        let all = [next.map_or(0, PageNumber::get), count]
+            .into_iter()
+            .chain(numbers);
+        if leaves.len().saturating_add(2) > usable.len().checked_div(4).unwrap_or(0) {
+            return Err(full);
+        }
+        for (place, number) in usable.as_chunks_mut::<4>().0.iter_mut().zip(all) {
+            *place = number.to_be_bytes();
+        }
+        Ok(())
+    }
+
     /// The free pages it lists.
     pub fn leaves(&self) -> impl ExactSizeIterator<Item = Result<PageNumber>> + use<'a> {
         let (numbers, _) = self.leaves.as_chunks::<4>();
@@ -471,6 +686,87 @@ mod tests {
         assert_eq!(rowid(0), (1, &b"ab"[..], None));
         assert_eq!(rowid(1), (128, &b"c"[..], None));
         assert_eq!(page.cell(2), Err(Error::Corrupt("no such cell")));
+    }
+
+    #[test]
+    fn written_pages_read_the_same() {
+        let nine = PageNumber::new(9).unwrap();
+        let entry = |rowid, text: &'static [u8]| {
+            Item::entry(rowid, u32::try_from(text.len()).unwrap(), text, None)
+        };
+        let mut above = entry(None, b"middle");
+        above.child = Some(nine);
+        for (kind, items, right) in [
+            (
+                Kind::TableLeaf,
+                vec![entry(Some(-5), b"one"), entry(Some(3), b"")],
+                None,
+            ),
+            (
+                Kind::IndexLeaf,
+                vec![entry(None, b""), entry(None, b"b"), entry(None, b"long")],
+                None,
+            ),
+            (
+                Kind::TableInterior,
+                vec![Item::separator(nine, i64::MIN)],
+                Some(TWO),
+            ),
+            (Kind::IndexInterior, vec![above], Some(TWO)),
+            (Kind::TableLeaf, vec![], None),
+        ] {
+            for number in [ONE, TWO] {
+                let mut bytes = vec![0xee; 512];
+                write_page(number, &mut bytes, kind, &items, right).unwrap();
+                let page = Page::parse(number, &bytes).unwrap();
+                assert_eq!((page.check(), page.fragments()), (Ok(0), 0));
+                assert_eq!((page.kind(), page.right()), (kind, right));
+                let found: Vec<_> = (0..page.len()).map(|at| page.item(at).unwrap()).collect();
+                assert_eq!(found, items);
+                let kept = if number == ONE { 100 } else { 0 };
+                assert_eq!(bytes[..kept], vec![0xee; kept]);
+            }
+        }
+        let rowid = entry(Some(-5), b"one").rowid();
+        assert_eq!(rowid, Ok(-5));
+    }
+
+    #[test]
+    fn a_page_is_filled_to_the_last_byte() {
+        for number in [ONE, TWO] {
+            let room = Kind::IndexLeaf.room(number, 512);
+            let item = |space: usize| Item {
+                child: None,
+                body: vec![b'x'; space - 2].into(),
+            };
+            let mut bytes = vec![0; 512];
+            let mut write = |last| {
+                let items = [item(100), item(last)];
+                write_page(number, &mut bytes, Kind::IndexLeaf, &items, None)
+            };
+            assert_eq!(write(room - 100), Ok(()));
+            assert!(write(room - 99).is_err());
+        }
+        // 65536 is written as 0.
+        let mut bytes = vec![1; 65536];
+        write_page(TWO, &mut bytes, Kind::TableLeaf, &[], None).unwrap();
+        assert_eq!(bytes[..9], [13, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(write_page(TWO, &mut bytes, Kind::TableLeaf, &[], Some(TWO)).is_err());
+        let separator = [Item::separator(TWO, 1)];
+        assert!(write_page(TWO, &mut bytes, Kind::TableLeaf, &separator, None).is_err());
+    }
+
+    #[test]
+    fn written_trunks() {
+        let mut bytes = vec![7; 512];
+        let leaves: Vec<_> = (2..128).map(|n| PageNumber::new(n).unwrap()).collect();
+        Trunk::write(&mut bytes, Some(TWO), &leaves).unwrap();
+        let trunk = Trunk::parse(&bytes).unwrap();
+        assert_eq!(trunk.next, Some(TWO));
+        assert_eq!(trunk.leaves().collect::<Result<Vec<_>>>().unwrap(), leaves);
+        let more = [&leaves[..], &[TWO]].concat();
+        assert!(Trunk::write(&mut bytes, None, &more).is_err());
+        assert_eq!(Trunk::most(512), 120);
     }
 
     #[test]

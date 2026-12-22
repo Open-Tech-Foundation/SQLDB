@@ -21,6 +21,10 @@ pub enum Error {
     ReadOnly(ReadOnly),
     /// The database has as many pages as the format allows.
     Full,
+    /// The record is larger than the format allows.
+    TooLarge,
+    /// An earlier change failed halfway, so the transaction can only be undone.
+    Broken,
 }
 
 impl fmt::Display for Error {
@@ -37,6 +41,8 @@ impl fmt::Display for Error {
                 ReadOnly::SchemaFormat => "read-only: the file has an old schema format",
                 _ => "read-only: the file is for newer programs",
             }),
+            Self::TooLarge => f.write_str("a row or index entry larger than 2147483647 bytes"),
+            Self::Broken => f.write_str("a change failed halfway: undo the transaction"),
             Self::Full => f.write_str("the database has as many pages as it can"),
         }
     }
@@ -47,7 +53,11 @@ impl std::error::Error for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Page(_, error) => Some(error),
-            Self::Unsupported(_) | Self::ReadOnly(_) | Self::Full => None,
+            Self::Unsupported(_)
+            | Self::ReadOnly(_)
+            | Self::Full
+            | Self::TooLarge
+            | Self::Broken => None,
         }
     }
 }

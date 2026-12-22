@@ -2,7 +2,7 @@
 //!
 //! Every function takes bytes that may come from a damaged or hostile file.
 //! They give an [`Error`], never a panic, and allocate nothing that such bytes
-//! can make large. Reading only, so far: see the
+//! can make large. See the
 //! [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
 //!
 //! The format itself is described at <https://sqlite.org/fileformat2.html>.
@@ -22,7 +22,9 @@ mod wal;
 pub use error::{Error, Result};
 pub use header::{Header, ReadOnly};
 pub use order::{Collation, KeyPart};
-pub use page::{Cell, Kind, Page, PageNumber, Payload, Trunk, lock_byte_page, overflow};
+pub use page::{
+    Cell, Item, Kind, Page, PageNumber, Payload, Trunk, local, lock_byte_page, overflow, write_page,
+};
 pub use pointer_map::Owner;
-pub use record::{Record, Value, Values};
+pub use record::{Record, Value, Values, write_record};
 pub use wal::{Checksum, Frame, WalHeader};

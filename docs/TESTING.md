@@ -54,7 +54,8 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 - `referee/tests/findings` holds what was found in other engines, as scripts
   that SQLite must pass.
 
-**Fuzz targets** are in `fuzz/`, one for each parser. `tsr fuzz` starts them from
+**Fuzz targets** are in `fuzz/`: one for each parser, and `change`, which edits
+the database it is given. `tsr fuzz` starts them from
 pieces of a database SQLite makes.
 
 **Speed** is measured with a committed benchmark against SQLite on the same

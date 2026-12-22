@@ -24,6 +24,11 @@ pub struct Changes<'r, S> {
     pages: u32,
     /// Pages of `base` whose content was looked at.
     read: RefCell<PageSet>,
+    /// The freelist, as page 1 is to say it in the end.
+    pub(crate) first_trunk: Option<PageNumber>,
+    pub(crate) free_pages: u32,
+    /// Whether a change was left half done.
+    pub(crate) broken: bool,
 }
 
 impl<S: Storage> Reader<S> {
@@ -41,6 +46,9 @@ impl<S: Storage> Reader<S> {
             changed: BTreeMap::new(),
             pages: self.pages(),
             read: RefCell::default(),
+            first_trunk: PageNumber::new(self.header().first_trunk),
+            free_pages: self.header().free_pages,
+            broken: false,
         })
     }
 }
@@ -99,6 +107,17 @@ impl<'r, S: Storage> Changes<'r, S> {
         self.pages = next;
         self.renew(number)?;
         Ok(number)
+    }
+
+    /// Drops the changes to a page that is now free, so that they need not be
+    /// written. One that was added has to be, as the file ends after it.
+    pub(crate) fn forget(&mut self, number: PageNumber) -> Result<()> {
+        if number.get() > self.base.pages() {
+            self.renew(number)?;
+        } else {
+            self.changed.remove(&number);
+        }
+        Ok(())
     }
 
     /// The changed pages in rising order, with their reserved bytes.

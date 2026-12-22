@@ -50,6 +50,11 @@ with tempfile.TemporaryDirectory() as folder:
     db.commit()
     seed("tree", "whole", path.read_bytes())
     seed("check", "whole", path.read_bytes())
+    # Then changes: what to do, in which tree, with which row, how long.
+    grow = b"".join(bytes([n % 2, n, 7 * n % 256, 5 * n % 90]) for n in range(120))
+    shrink = b"".join(bytes([2, n, 7 * n % 256, 5 * n % 90]) for n in range(120))
+    seed("change", "grow", path.read_bytes() + grow)
+    seed("change", "both", path.read_bytes() + grow[:320] + shrink)
     db.close()
 
     path = pathlib.Path(folder) / "d.db"

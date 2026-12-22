@@ -58,6 +58,62 @@ impl<'a> Record<'a> {
     }
 }
 
+/// Makes a record of these values, each in as few bytes as it takes. Integers
+/// are written as schema format 4 allows, and NaN as `NULL`.
+#[must_use]
+pub fn write_record(values: &[Value<'_>]) -> Vec<u8> {
+    let (mut types, mut body) = (Vec::new(), Vec::new());
+    for value in values {
+        let kind = match value {
+            Value::Null => 0,
+            Value::Integer(0) => 8,
+            Value::Integer(1) => 9,
+            Value::Integer(value) => {
+                let bits = 65_u32.saturating_sub((value ^ (value >> 63)).leading_zeros());
+                let (kind, size) = match bits.div_ceil(8) {
+                    size @ 0..=4 => (size, size),
+                    5 | 6 => (5, 6),
+                    _ => (6, 8),
+                };
+                let bytes = value.to_be_bytes();
+                let skipped = 8_u32.saturating_sub(size);
+                let skipped = usize::try_from(skipped).unwrap_or_default();
+                body.extend(bytes.iter().skip(skipped));
+                u64::from(kind)
+            }
+            Value::Real(value) if value.is_nan() => 0,
+            Value::Real(value) => {
+                body.extend(value.to_be_bytes());
+                7
+            }
+            Value::Text(bytes) | Value::Blob(bytes) => {
+                body.extend_from_slice(bytes);
+                let first = if matches!(value, Value::Text(_)) {
+                    13
+                } else {
+                    12
+                };
+                (bytes.len() as u64).saturating_mul(2).saturating_add(first)
+            }
+        };
+        varint::write(kind, &mut types);
+    }
+    // The size of the types counts its own bytes.
+    let mut record = Vec::new();
+    let mut own = 1_u64;
+    loop {
+        record.clear();
+        varint::write((types.len() as u64).saturating_add(own), &mut record);
+        if record.len() as u64 == own {
+            break;
+        }
+        own = own.saturating_add(1);
+    }
+    record.append(&mut types);
+    record.append(&mut body);
+    record
+}
+
 /// The values of a [`Record`].
 #[derive(Debug, Clone)]
 pub struct Values<'a> {
@@ -138,6 +194,40 @@ mod tests {
 
     fn values(payload: &[u8]) -> Result<Vec<Value<'_>>> {
         Record::parse(payload)?.values().collect()
+    }
+
+    #[test]
+    fn written_records() {
+        let mut all = vec![
+            Value::Null,
+            Value::Real(-0.5),
+            Value::Text(b"t"),
+            Value::Blob(b""),
+        ];
+        for bit in 0..63 {
+            for value in [(1_i64 << bit) - 1, 1 << bit] {
+                all.extend([Value::Integer(value), Value::Integer(!value)]);
+            }
+        }
+        all.extend([Value::Integer(i64::MAX), Value::Integer(i64::MIN)]);
+        assert_eq!(values(&write_record(&all)).unwrap(), all);
+        for (value, bytes) in [
+            (Value::Integer(1), &[2, 9][..]),
+            (Value::Integer(-1), &[2, 1, 0xff]),
+            (Value::Integer(127), &[2, 1, 127]),
+            (Value::Integer(128), &[2, 2, 0, 128]),
+            (Value::Integer(-129), &[2, 2, 0xff, 0x7f]),
+            (Value::Integer(1 << 31), &[2, 5, 0, 0, 0x80, 0, 0, 0]),
+            (Value::Real(f64::NAN), &[2, 0]),
+            (Value::Text(b"ab"), &[2, 17, b'a', b'b']),
+        ] {
+            assert_eq!(write_record(&[value]), bytes);
+        }
+        // Where the size of the types takes one byte more by counting itself.
+        for count in [0, 125, 126, 127, 128, 16_381, 16_382, 16_383] {
+            let nulls = vec![Value::Null; count];
+            assert_eq!(values(&write_record(&nulls)).unwrap(), nulls, "{count}");
+        }
     }
 
     #[test]

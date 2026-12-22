@@ -1,14 +1,15 @@
 //! Storage for SQLDB: page cache, B-trees, write-ahead log, recovery and checkpoints.
 //!
 //! So far: the [`Storage`] trait a host implements, [`MemoryStorage`], and
-//! reading a database and its WAL through a [`Reader`] and its [`Cursor`]s, and checking it with
-//! [`Reader::check`], and changing it in memory
-//! through [`Changes`]. See the
+//! reading a database and its WAL through a [`Reader`] and its [`Cursor`]s,
+//! checking it with [`Reader::check`], and changing it in memory through
+//! [`Changes`]. See the
 //! [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
 
 #![forbid(unsafe_code)]
 
 mod cache;
+mod change_tree;
 mod changes;
 mod check;
 mod cursor;

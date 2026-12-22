@@ -1,5 +1,8 @@
-use crate::bytes::{u8_at, u16_at, u32_at};
+use crate::bytes::{put_u32, u8_at, u16_at, u32_at};
 use crate::error::{Error, Result};
+
+/// The version of SQLite whose behaviour is followed, as files say it.
+const SQLITE_VERSION: u32 = 3_055_000;
 
 /// The first 100 bytes of a database.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -120,6 +123,28 @@ impl Header {
         })
     }
 
+    /// Records in page 1 that a transaction changed the database: its size, the
+    /// freelist, and that the size can be trusted.
+    ///
+    /// # Errors
+    ///
+    /// When this is shorter than a header.
+    pub fn update(page: &mut [u8], pages: u32, first_trunk: u32, free_pages: u32) -> Result<()> {
+        let short = Error::NotADatabase("shorter than its header");
+        let counter = u32_at(page, 24).ok_or(short)?.wrapping_add(1);
+        for (at, value) in [
+            (24, counter),
+            (28, pages),
+            (32, first_trunk),
+            (36, free_pages),
+            (92, counter),
+            (96, SQLITE_VERSION),
+        ] {
+            put_u32(page, at, value).ok_or(short)?;
+        }
+        Ok(())
+    }
+
     /// The bytes of a page that hold database content: at least 480.
     #[must_use]
     pub fn usable(&self) -> u32 {
@@ -164,6 +189,27 @@ mod tests {
             bytes[*at] = *byte;
         }
         Header::parse(&bytes)
+    }
+
+    #[test]
+    fn an_updated_header() {
+        let mut bytes = valid();
+        Header::update(&mut bytes, 90, 4, 5).unwrap();
+        let header = Header::parse(&bytes).unwrap();
+        let expected = Header {
+            change_counter: 8,
+            pages: Some(90),
+            first_trunk: 4,
+            free_pages: 5,
+            sqlite_version: SQLITE_VERSION,
+            ..with(&[]).unwrap()
+        };
+        assert_eq!(header, expected);
+        assert!(Header::update(&mut bytes[..99], 1, 0, 0).is_err());
+        // The counter starts again after its last value.
+        bytes[24..28].fill(0xff);
+        Header::update(&mut bytes, 90, 0, 0).unwrap();
+        assert_eq!(Header::parse(&bytes).unwrap().change_counter, 0);
     }
 
     #[test]

@@ -46,6 +46,9 @@ versioning: [SemVer](https://semver.org/).
 - A page cache in `otf-sqldb-storage`, bounded, that a large scan does not empty,
   and `Changes`: a transaction's own copies of the pages it changes, with a
   record of those it read.
+- Changing tables and indexes in `otf-sqldb-storage`, in memory: adding, replacing
+  and removing entries, making and dropping trees, overflow chains and the
+  freelist.
 - `tsr referee:read` and `tsr referee:read:all`, which read whole databases with
   SQLDB and compare every table and index with SQLite.
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.

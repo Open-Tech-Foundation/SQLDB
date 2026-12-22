@@ -65,3 +65,10 @@ path = "fuzz_targets/check.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "change"
+path = "fuzz_targets/change.rs"
+test = false
+doc = false
+bench = false

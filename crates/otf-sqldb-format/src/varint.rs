@@ -18,6 +18,26 @@ pub fn read(bytes: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// Adds a number to `bytes`, in as few bytes as it takes.
+pub fn write(value: u64, bytes: &mut Vec<u8>) {
+    let low = |shift: u32| u8::try_from(value >> shift & 0x7f).unwrap_or_default();
+    if value >> 56 != 0 {
+        bytes.extend(
+            (0..8_u32)
+                .rev()
+                .map(|place| low(place.saturating_mul(7).saturating_add(8)) | 0x80),
+        );
+        bytes.extend(value.to_be_bytes().last());
+        return;
+    }
+    let more = (1..8_u32).rev().map(|place| place.saturating_mul(7));
+    bytes.extend(
+        more.filter(|shift| value >> shift != 0)
+            .map(|shift| low(shift) | 0x80),
+    );
+    bytes.push(low(0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,6 +60,23 @@ mod tests {
         // Bytes after the number are not its business.
         assert_eq!(read(&[0x05, 0xff]), Some((5, 1)));
         assert_eq!(read(&[0xff; 12]), Some((u64::MAX, 9)));
+    }
+
+    #[test]
+    fn written_numbers() {
+        let edges = (0..64).flat_map(|bit| [(1_u64 << bit) - 1, 1 << bit, (1 << bit) + 1]);
+        for value in edges.chain([u64::MAX, 0x0123_4567_89ab_cdef]) {
+            let mut bytes = Vec::new();
+            write(value, &mut bytes);
+            assert_eq!(read(&bytes), Some((value, bytes.len())), "{value}");
+            let bits = 64 - value.leading_zeros() as usize;
+            let expected = if bits > 56 {
+                9
+            } else {
+                bits.div_ceil(7).max(1)
+            };
+            assert_eq!(bytes.len(), expected, "{value}");
+        }
     }
 
     #[test]
