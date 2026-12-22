@@ -4,82 +4,18 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use otf_sqldb_format::{Collation, KeyPart, PageNumber, Record, Value};
+use otf_sqldb_format::{Collation, KeyPart, Value};
 use otf_sqldb_sim::Rng;
 use otf_sqldb_storage::{Cursor, MemoryStorage, Reader, Result, Role, Storage};
 use rusqlite::{Connection, params, types::Value as Sql};
 
 mod common;
-use common::{Row, TREES, build, columns, directory, select, sql, value};
+use common::{Row, TREES, build, columns, cursor, directory, entry, roots, scan, select, value};
 
-type Database = Reader<MemoryStorage>;
-
-fn open(bytes: &[u8]) -> Result<Database> {
+fn open(bytes: &[u8]) -> Result<Reader<MemoryStorage>> {
     let storage = MemoryStorage::new();
     storage.write(Role::Database, 0, bytes)?;
     Ok(Reader::open(storage)?.expect("an empty database"))
-}
-
-fn values(record: &[u8], columns: usize) -> Result<Row> {
-    let wrong = |error| otf_sqldb_storage::Error::Page(0, error);
-    let record = Record::parse(record).map_err(wrong)?;
-    record
-        .values()
-        .take(columns)
-        .map(|value| value.map(sql).map_err(wrong))
-        .collect()
-}
-
-/// The current entry as `TREES` selects it, or `None`.
-fn entry(cursor: &Cursor<'_, MemoryStorage>, columns: usize) -> Result<Option<Row>> {
-    let Some(record) = cursor.record()? else {
-        return Ok(None);
-    };
-    let mut row: Row = cursor.rowid()?.map(Sql::Integer).into_iter().collect();
-    row.extend(values(&record, columns)?);
-    Ok(Some(row))
-}
-
-fn scan(cursor: &mut Cursor<'_, MemoryStorage>, forward: bool, columns: usize) -> Result<Vec<Row>> {
-    let mut rows = Vec::new();
-    let mut on = if forward {
-        cursor.first()?
-    } else {
-        cursor.last()?
-    };
-    while on {
-        rows.push(entry(cursor, columns)?.unwrap());
-        on = if forward {
-            cursor.forward()?
-        } else {
-            cursor.backward()?
-        };
-    }
-    Ok(rows)
-}
-
-/// The root of each tree, from the schema as we read it.
-fn roots(database: &Database) -> Result<BTreeMap<String, PageNumber>> {
-    let mut roots = BTreeMap::new();
-    for row in scan(
-        &mut database.table(PageNumber::MIN),
-        true,
-        columns("schema"),
-    )? {
-        if let [_, _, Sql::Text(name), _, Sql::Integer(root), _] = &row[..] {
-            let root = u32::try_from(*root).ok().and_then(PageNumber::new);
-            roots.insert(name.clone(), root.unwrap_or(PageNumber::MAX));
-        }
-    }
-    Ok(roots)
-}
-
-fn cursor<'d>(database: &'d Database, tree: &str, root: PageNumber) -> Cursor<'d, MemoryStorage> {
-    if tree == "t" {
-        database.table(root)
-    } else {
-        database.index(root)
-    }
 }
 
 fn borrow(value: &Sql) -> Value<'_> {

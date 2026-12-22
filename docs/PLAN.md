@@ -37,7 +37,7 @@ findings reported.
 
 - [x] `otf-sqldb-format`: header, pages, cells, records, WAL frames, checksums
 - [x] B-tree cursors and overflow chains
-- [ ] WAL reading
+- [x] WAL reading
 - [ ] `integrity_check`
 - [ ] A fuzz target for each of these
 

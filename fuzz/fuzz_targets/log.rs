@@ -1,0 +1,88 @@
+//! Any bytes as a database and its WAL. What is read must be the same as after
+//! copying the WAL's committed pages into the database.
+//!
+//! The first byte says how many of the pages that follow are the database's. In
+//! the rest, each frame is 8 bytes, its page and the commit mark, and a page;
+//! salts and checksums are added here, or no input would get past them.
+#![no_main]
+
+use libfuzzer_sys::fuzz_target;
+use otf_sqldb_format::{Checksum, PageNumber};
+use otf_sqldb_storage::{MemoryStorage, Reader, Role, Storage};
+
+mod seal;
+use seal::seal;
+
+const SIZE: usize = 512;
+
+fuzz_target!(|bytes: &[u8]| {
+    let Some((&count, rest)) = bytes.split_first() else {
+        return;
+    };
+    let (database, rest) = rest.split_at(rest.len().min(usize::from(count % 8) * SIZE));
+
+    let mut wal = Vec::new();
+    for number in [0x377f_0682_u32, 3_007_000, 512, 0, 1, 2, 0, 0] {
+        wal.extend(number.to_be_bytes());
+    }
+    let mut sum = Checksum::default().over(false, &wal[..24]);
+    seal(&mut wal, 24, sum);
+    let mut copied = database.to_vec();
+    let mut waiting = Vec::new();
+    let mut pages = None;
+    for frame in rest.chunks_exact(8 + SIZE) {
+        let (start, page) = frame.split_at(8);
+        // Small numbers, or nothing would fit.
+        let (number, commit) = (start[3] % 32, start[7] % 32);
+        let start = [0, 0, 0, number, 0, 0, 0, commit];
+        let at = wal.len();
+        wal.extend(start);
+        wal.extend([0, 0, 0, 1, 0, 0, 0, 2]);
+        wal.extend([0; 8]);
+        wal.extend(page);
+        sum = sum.over(false, &start).over(false, page);
+        seal(&mut wal, at + 16, sum);
+        if number == 0 {
+            // Not a valid frame, and so the end.
+            break;
+        }
+        waiting.push((usize::from(number), page));
+        if commit > 0 {
+            for (number, page) in waiting.drain(..) {
+                copied.resize(copied.len().max(number * SIZE), 0);
+                copied[(number - 1) * SIZE..number * SIZE].copy_from_slice(page);
+            }
+            pages = Some(usize::from(commit));
+        }
+    }
+
+    // Only at the end: a page that a commit cut off and a later one brought back
+    // without writing it keeps its old content, here as in SQLite.
+    if let Some(pages) = pages {
+        copied.resize(pages * SIZE, 0);
+    }
+
+    let open = |database: &[u8], wal: &[u8]| {
+        let storage = MemoryStorage::new();
+        storage.write(Role::Database, 0, database).unwrap();
+        storage.write(Role::Wal, 0, wal).unwrap();
+        Reader::open(storage)
+    };
+    if database.is_empty() {
+        assert!(open(database, &wal).unwrap().is_none());
+        return;
+    }
+    let (Ok(Some(ours)), copied) = (open(database, &wal), open(&copied, &[])) else {
+        return;
+    };
+    let copied = copied.unwrap().unwrap();
+    assert_eq!(ours.header(), copied.header());
+    assert_eq!(ours.pages(), copied.pages());
+    for number in (1..=ours.pages()).filter_map(PageNumber::new) {
+        match ours.page(number) {
+            Ok(page) => assert_eq!(page, copied.page(number).unwrap()),
+            // Written neither to the WAL nor to the database.
+            Err(_) => assert!(number.get() as usize * SIZE > database.len()),
+        }
+    }
+});

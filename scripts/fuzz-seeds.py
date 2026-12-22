@@ -51,5 +51,22 @@ with tempfile.TemporaryDirectory() as folder:
     seed("tree", "whole", path.read_bytes())
     db.close()
 
+    path = pathlib.Path(folder) / "c.db"
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA page_size = {SIZE}")
+    db.execute("PRAGMA journal_mode = WAL")
+    db.execute("CREATE TABLE t(a)")
+    db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for n in range(3):
+        db.execute("INSERT INTO t VALUES (?)", ("x" * (n * 300),))
+        db.commit()
+    data = path.read_bytes()
+    wal = pathlib.Path(f"{path}-wal").read_bytes()
+    log = bytes([len(data) // SIZE]) + data
+    for at in range(32, len(wal), SIZE + 24):
+        log += wal[at : at + 8] + wal[at + 24 : at + 24 + SIZE]
+    seed("log", "whole", log)
+    db.close()
+
 seed("record", "types", bytes([8, 0, 1, 2, 8, 9, 17, 14, 255, 1, 2]) + b"hi!")
 seed("record", "real", bytes([2, 7, 64, 4, 0, 0, 0, 0, 0, 0]))

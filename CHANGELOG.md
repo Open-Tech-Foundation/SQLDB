@@ -36,6 +36,8 @@ versioning: [SemVer](https://semver.org/).
   names the broken rule.
 - SQLite's order of values and its three text collations, in `otf-sqldb-format`.
 - `Reader` and `Cursor` in `otf-sqldb-storage`: scan a table or index both ways,
-  and find a row number or key. A database with a WAL or an unfinished
-  transaction is refused for now.
+  and find a row number or key. A database with an unfinished transaction in a
+  rollback journal is refused for now.
+- `Reader` reads a database through its WAL, up to the last valid commit. What a
+  power cut left after it is ignored.
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.

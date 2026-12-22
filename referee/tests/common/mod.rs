@@ -2,9 +2,12 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use otf_sqldb_format::{PageNumber, Record};
 use otf_sqldb_sim::Rng;
+use otf_sqldb_storage::{Cursor, MemoryStorage, Reader, Result};
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 
@@ -23,7 +26,7 @@ pub fn select(connection: &Connection, sql: &str) -> Vec<Row> {
             })
             .collect()
     });
-    rows.unwrap().collect::<Result<_, _>>().unwrap()
+    rows.unwrap().collect::<rusqlite::Result<_>>().unwrap()
 }
 
 /// How SQLite orders each kind of tree: by row number, or by key.
@@ -140,5 +143,75 @@ pub fn columns(tree: &str) -> usize {
         "schema" => 5,
         "ta" => 2,
         _ => 3,
+    }
+}
+
+fn values(record: &[u8], columns: usize) -> Result<Row> {
+    let wrong = |error| otf_sqldb_storage::Error::Page(0, error);
+    let record = Record::parse(record).map_err(wrong)?;
+    record
+        .values()
+        .take(columns)
+        .map(|value| value.map(sql).map_err(wrong))
+        .collect()
+}
+
+/// The current entry as `TREES` selects it, or `None`.
+pub fn entry(cursor: &Cursor<'_, MemoryStorage>, columns: usize) -> Result<Option<Row>> {
+    let Some(record) = cursor.record()? else {
+        return Ok(None);
+    };
+    let mut row: Row = cursor.rowid()?.map(Sql::Integer).into_iter().collect();
+    row.extend(values(&record, columns)?);
+    Ok(Some(row))
+}
+
+pub fn scan(
+    cursor: &mut Cursor<'_, MemoryStorage>,
+    forward: bool,
+    columns: usize,
+) -> Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    let mut on = if forward {
+        cursor.first()?
+    } else {
+        cursor.last()?
+    };
+    while on {
+        rows.push(entry(cursor, columns)?.unwrap());
+        on = if forward {
+            cursor.forward()?
+        } else {
+            cursor.backward()?
+        };
+    }
+    Ok(rows)
+}
+
+/// The root of each tree, from the schema as we read it.
+pub fn roots(database: &Reader<MemoryStorage>) -> Result<BTreeMap<String, PageNumber>> {
+    let mut roots = BTreeMap::new();
+    for row in scan(
+        &mut database.table(PageNumber::MIN),
+        true,
+        columns("schema"),
+    )? {
+        if let [_, _, Sql::Text(name), _, Sql::Integer(root), _] = &row[..] {
+            let root = u32::try_from(*root).ok().and_then(PageNumber::new);
+            roots.insert(name.clone(), root.unwrap_or(PageNumber::MAX));
+        }
+    }
+    Ok(roots)
+}
+
+pub fn cursor<'d>(
+    database: &'d Reader<MemoryStorage>,
+    tree: &str,
+    root: PageNumber,
+) -> Cursor<'d, MemoryStorage> {
+    if tree == "t" {
+        database.table(root)
+    } else {
+        database.index(root)
     }
 }

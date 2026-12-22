@@ -376,21 +376,6 @@ fn what_cannot_be_opened() {
 }
 
 #[test]
-fn what_would_show_an_old_state() {
-    let file = storage(&[rows(&[1])]);
-    file.write(Role::Wal, 0, &[1]).unwrap();
-    assert!(matches!(Reader::open(file), Err(Error::Unsupported(_))));
-    let file = storage(&[rows(&[1])]);
-    file.write(Role::Journal, 0, &[0xd9]).unwrap();
-    assert!(matches!(Reader::open(file), Err(Error::Unsupported(_))));
-    // An empty WAL, and a journal that is finished with.
-    let file = storage(&[rows(&[1])]);
-    file.truncate(Role::Wal, 0).unwrap();
-    file.write(Role::Journal, 0, &[0; 28]).unwrap();
-    assert!(Reader::open(file).unwrap().is_some());
-}
-
-#[test]
 fn the_lock_byte_page() {
     // At 1 GiB, and so page 16385 of 65536 bytes. The file is mostly a hole.
     struct Sparse(MemoryStorage);

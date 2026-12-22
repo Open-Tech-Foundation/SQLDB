@@ -1,4 +1,5 @@
 use crate::bytes::{split, u32_at};
+use crate::error::{Error, Result};
 use crate::page::PageNumber;
 
 /// The running checksum of a WAL. Each frame's covers everything before it, so
@@ -58,10 +59,27 @@ impl WalHeader {
     /// Its size in bytes.
     pub const SIZE: usize = 32;
 
+    /// The only version of the format there has been.
+    const VERSION: u32 = 3_007_000;
+
     /// Reads the start of a WAL. `None` when it is not a valid one: a power cut
     /// can leave it so, and then the WAL holds nothing.
-    #[must_use]
-    pub fn parse(bytes: &[u8]) -> Option<Self> {
+    ///
+    /// # Errors
+    ///
+    /// When it is valid but of another version. Taking it for empty would show
+    /// an old state.
+    pub fn parse(bytes: &[u8]) -> Result<Option<Self>> {
+        match Self::sealed(bytes) {
+            Some((_, version)) if version != Self::VERSION => {
+                Err(Error::Unsupported("another version of the WAL"))
+            }
+            found => Ok(found.map(|(header, _)| header)),
+        }
+    }
+
+    /// The header, if its checksum is right, and the version it names.
+    fn sealed(bytes: &[u8]) -> Option<(Self, u32)> {
         let bytes = bytes.first_chunk::<{ Self::SIZE }>()?;
         let big_endian = match u32_at(bytes, 0)? {
             0x377f_0682 => false,
@@ -71,16 +89,16 @@ impl WalHeader {
         let checksum = Checksum::default().over(big_endian, bytes.get(..24)?);
         let page_size = u32_at(bytes, 8)?;
         let valid = checksum == Checksum(u32_at(bytes, 24)?, u32_at(bytes, 28)?)
-            && u32_at(bytes, 4)? == 3_007_000
             && (512..=65536).contains(&page_size)
             && page_size.is_power_of_two();
-        valid.then_some(Self {
+        let header = Self {
             big_endian,
             page_size,
             checkpoint: u32_at(bytes, 12)?,
             salts: (u32_at(bytes, 16)?, u32_at(bytes, 20)?),
             checksum,
-        })
+        };
+        valid.then_some((header, u32_at(bytes, 4)?))
     }
 
     /// Reads a frame: its header and page together. `previous` is the checksum
@@ -157,7 +175,9 @@ mod tests {
     #[test]
     fn frames_follow_one_another() {
         for magic in [0x377f_0682, 0x377f_0683] {
-            let wal = WalHeader::parse(&header(magic, 3_007_000, 512)).unwrap();
+            let wal = WalHeader::parse(&header(magic, 3_007_000, 512))
+                .unwrap()
+                .unwrap();
             assert_eq!((wal.page_size, wal.salts), (512, (11, 22)));
             let one = frame(&wal, wal.checksum, 3, 0);
             let first = wal.frame(wal.checksum, &one).unwrap();
@@ -177,9 +197,9 @@ mod tests {
         for at in 0..start.len() {
             let mut bytes = start.clone();
             bytes[at] ^= 0x10;
-            assert_eq!(WalHeader::parse(&bytes), None, "{at}");
+            assert_eq!(WalHeader::parse(&bytes), Ok(None), "{at}");
         }
-        let wal = WalHeader::parse(&start).unwrap();
+        let wal = WalHeader::parse(&start).unwrap().unwrap();
         let whole = frame(&wal, wal.checksum, 3, 3);
         for at in 0..whole.len() {
             let mut bytes = whole.clone();
@@ -195,18 +215,25 @@ mod tests {
 
     #[test]
     fn headers_that_are_whole_but_wrong() {
-        for (version, size) in [
-            (3_007_001, 512),
-            (3_007_000, 256),
-            (3_007_000, 1000),
-            (3_007_000, 131_072),
-        ] {
-            assert_eq!(WalHeader::parse(&header(0x377f_0682, version, size)), None);
+        for size in [256, 1000, 131_072] {
+            let bytes = header(0x377f_0682, 3_007_000, size);
+            assert_eq!(WalHeader::parse(&bytes), Ok(None));
         }
-        assert_eq!(WalHeader::parse(&header(0x377f_0684, 3_007_000, 512)), None);
+        let mut other = header(0x377f_0682, 3_007_001, 512);
+        assert!(matches!(
+            WalHeader::parse(&other),
+            Err(Error::Unsupported(_))
+        ));
+        // Torn, it says nothing about its version.
+        other[31] ^= 1;
+        assert_eq!(WalHeader::parse(&other), Ok(None));
+        assert_eq!(
+            WalHeader::parse(&header(0x377f_0684, 3_007_000, 512)),
+            Ok(None)
+        );
         assert_eq!(
             WalHeader::parse(&header(0x377f_0682, 3_007_000, 512)[..31]),
-            None
+            Ok(None)
         );
     }
 }

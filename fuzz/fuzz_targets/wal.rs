@@ -5,10 +5,8 @@
 use libfuzzer_sys::fuzz_target;
 use otf_sqldb_format::{Checksum, Frame, WalHeader};
 
-fn seal(bytes: &mut [u8], at: usize, sum: Checksum) {
-    bytes[at..at + 4].copy_from_slice(&sum.0.to_be_bytes());
-    bytes[at + 4..at + 8].copy_from_slice(&sum.1.to_be_bytes());
-}
+mod seal;
+use seal::seal;
 
 fuzz_target!(|bytes: &[u8]| {
     let _ = WalHeader::parse(bytes);
@@ -18,7 +16,7 @@ fuzz_target!(|bytes: &[u8]| {
     }
     let sum = Checksum::default().over(bytes[3] & 1 == 1, &bytes[..24]);
     seal(&mut bytes, 24, sum);
-    let Some(wal) = WalHeader::parse(&bytes) else {
+    let Ok(Some(wal)) = WalHeader::parse(&bytes) else {
         return;
     };
     let mut previous = wal.checksum;

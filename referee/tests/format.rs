@@ -28,7 +28,7 @@ impl Pages {
         let mut pages: BTreeMap<u32, Vec<u8>> = (1..)
             .zip(database.chunks(size).map(<[u8]>::to_vec))
             .collect();
-        if let Some(start) = WalHeader::parse(wal) {
+        if let Some(start) = WalHeader::parse(wal).unwrap() {
             assert_eq!(start.page_size, header.page_size);
             let (mut checksum, mut waiting) = (start.checksum, Vec::new());
             for bytes in wal[WalHeader::SIZE..].chunks(size + 24) {

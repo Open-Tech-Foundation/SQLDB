@@ -51,3 +51,10 @@ path = "fuzz_targets/tree.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "log"
+path = "fuzz_targets/log.rs"
+test = false
+doc = false
+bench = false
