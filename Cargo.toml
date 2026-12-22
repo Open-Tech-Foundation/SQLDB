@@ -4,7 +4,8 @@
 #
 #   format ← storage ← engine ← otf-sqldb      syntax ← engine
 #
-# otf-sqldb-os implements storage over real files.
+# otf-sqldb-os implements storage over real files. otf-sqldb-sim is for tests
+# only and is never published.
 [workspace]
 resolver = "3"
 members = [
@@ -14,6 +15,7 @@ members = [
     "crates/otf-sqldb-engine",
     "crates/otf-sqldb",
     "crates/otf-sqldb-os",
+    "crates/otf-sqldb-sim",
 ]
 
 [workspace.package]
@@ -26,8 +28,9 @@ license = "Apache-2.0"
 repository = "https://github.com/Open-Tech-Foundation/SQLDB"
 authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
 
-# A `[workspace.dependencies]` table joins when a crate first depends on
-# another. An outside dependency needs an entry in docs/DECISIONS.md first.
+# An outside dependency needs an entry in docs/DECISIONS.md first.
+[workspace.dependencies]
+otf-sqldb-storage = { version = "0.0.0", path = "crates/otf-sqldb-storage" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

@@ -27,6 +27,7 @@ allow = [
     "otf-sqldb-engine",
     "otf-sqldb-format",
     "otf-sqldb-os",
+    "otf-sqldb-sim",
     "otf-sqldb-storage",
     "otf-sqldb-syntax",
 ]

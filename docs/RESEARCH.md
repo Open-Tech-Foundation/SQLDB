@@ -104,7 +104,7 @@ need no WAL, so its pager and B-tree cannot read or write a SQLite file.
 
 | From edb | Use here |
 |---|---|
-| `IoBackend`: real file, memory and fault-injecting versions | The start of the shared crate. Needs locks, several files and Windows |
+| `IoBackend`: real file, memory and fault-injecting versions | The same three versions, of an interface of our own (D15) |
 | Group commit: the writer takes everything waiting and syncs once | The same idea, adapted to a WAL |
 | Snapshots kept alive by a count, checked with `loom` | The same, for WAL readers and checkpoints |
 | Seeded tests against a simple model; `validate()` for every structure | The same |

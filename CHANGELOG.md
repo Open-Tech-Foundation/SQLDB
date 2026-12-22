@@ -19,3 +19,8 @@ versioning: [SemVer](https://semver.org/).
   `tsr crates`, which checks that every crate forbids `unsafe` and inherits the
   lints.
 - The release configuration. Nothing is published while the version is 0.0.0.
+- `Storage`, the trait a host implements, with in-memory and file versions. File
+  locks are not built yet and say so.
+- `otf-sqldb-sim`, a test tool: a disk that loses, reorders and tears writes that
+  were not synced, planned faults, and a contract any `Storage` can be checked
+  against.

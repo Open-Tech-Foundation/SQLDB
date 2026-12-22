@@ -17,6 +17,17 @@ version = "0.0.0"
 [[package]]
 name = "otf-sqldb-os"
 version = "0.0.0"
+dependencies = [
+ "otf-sqldb-sim",
+ "otf-sqldb-storage",
+]
+
+[[package]]
+name = "otf-sqldb-sim"
+version = "0.0.0"
+dependencies = [
+ "otf-sqldb-storage",
+]
 
 [[package]]
 name = "otf-sqldb-storage"

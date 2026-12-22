@@ -80,7 +80,7 @@ it, which cannot be shown to be consistent; and no sharing at all, since servers
 overlap during a deploy.
 
 ## D14: Group commit first, then `BEGIN CONCURRENT` by page
-**Proposed,** 2026-12-22. Group commit removes the usual bottleneck, the disk
+2026-12-22. Group commit removes the usual bottleneck, the disk
 sync, with no change for applications. Overlapping transactions come after 0.1,
 finding conflicts by page. The file and WAL stay standard, recovery stays the
 same, it works between programs, and checking what was read makes it serializable.
@@ -88,11 +88,15 @@ same, it works between programs, and checking what was read makes it serializabl
 recovery path, a file SQLite cannot read, weaker isolation, and far more code.
 *Accepted cost:* clients adding rows to the end of one table can conflict.
 
-## D15: One small crate shared with edb
-**Proposed,** 2026-12-22. The storage interface, fault injection and crash
-simulator, used by both. edb's `IoBackend` is the starting point.
-*Rejected:* sharing the pager or B-tree. edb copies pages on write and has no WAL,
-so neither can read a SQLite file.
+## D15: One crash simulator, shared with edb
+2026-12-22. The crash simulator and fault injection are one crate,
+`otf-sqldb-sim`, used by both and never shipped. It models plain numbered files
+and knows nothing of either engine. A small adapter joins it to an engine, or it
+reads an `strace` of one, which runs unmodified over its real file code.
+*Rejected:* sharing the storage interface too, the first proposal. edb's has one
+file and no locks, ours is public API that hosts implement, and a change for one
+product would break the other. Sharing the pager or B-tree: edb copies pages on
+write and has no WAL, so neither can read a SQLite file.
 
 ## D16: The name
 2026-12-22. SQLDB, crates `otf-sqldb-*`. "SQLite" is someone else's name; we say

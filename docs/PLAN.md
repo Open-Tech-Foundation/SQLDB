@@ -22,8 +22,8 @@ pass. Tick a task in the same change that finishes it.
 ## M0: Referee
 
 - [x] Workspace, lints, `deny.toml`, CI, release tooling, as in the other repos
-- [ ] Settle D14 and D15
-- [ ] Storage trait, with file, memory and fault-injecting versions
+- [x] Settle D14 and D15
+- [x] Storage trait, with file, memory and fault-injecting versions
 - [ ] Crash simulator: loses, reorders and tears writes that were not synced
 - [ ] Differential harness: random schemas, data and queries, repeatable by seed
 - [ ] SQL Logic Test runner

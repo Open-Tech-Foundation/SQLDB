@@ -29,6 +29,7 @@ SQL text ─► parse ─► resolve ─► plan ─► compile ─► verify �
 | `otf-sqldb` | The public API, the in-memory database, the row writer hosts use | Forbidden |
 | `otf-sqldb-os` | `Storage` over real files, for Linux, macOS and Windows. Optional: a host may bring its own | Forbidden |
 | `otf-sqldb-fts` | FTS5, after the first release | Forbidden |
+| `otf-sqldb-sim` | Crash simulator and fault injection (D15). For tests; never published | Forbidden |
 
 Dependencies point one way: `format ← storage ← engine ← otf-sqldb`, and
 `syntax ← engine`. No crate depends on a host. The engine crates have no outside
@@ -52,6 +53,9 @@ pub trait Storage: Send + Sync {
 pub enum Role { Database, Wal, Journal }
 pub enum Lock { Whole, Writer, Checkpoint, Readers(u8) }
 ```
+
+Its rules, such as when a read may be short and what a sync covers, are in the
+trait's own documentation. `otf-sqldb-sim` checks any implementation against them.
 
 The clock, randomness and waiting come through a second small trait, so tests
 control them and every run can be repeated from a seed.

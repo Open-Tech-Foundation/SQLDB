@@ -13,5 +13,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[dependencies]
+otf-sqldb-storage.workspace = true
+
+[dev-dependencies]
+otf-sqldb-sim = { path = "../otf-sqldb-sim" }
+
 [lints]
 workspace = true

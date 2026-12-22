@@ -1,0 +1,22 @@
+[package]
+name = "otf-sqldb-sim"
+description = "Crash simulation and fault injection for storage engines. A test tool: never published, never shipped."
+# Shared with edb (D15). Only tests may depend on it.
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["storage"]
+# `SimStorage`, the adapter to SQLDB's storage trait, and its contract tests.
+storage = ["dep:otf-sqldb-storage"]
+
+[dependencies]
+otf-sqldb-storage = { workspace = true, optional = true }
+
+[lints]
+workspace = true

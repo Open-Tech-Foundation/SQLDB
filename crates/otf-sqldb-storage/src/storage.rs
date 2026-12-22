@@ -1,0 +1,115 @@
+use std::fmt;
+use std::io;
+
+/// The result of a storage operation.
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// Why a storage operation failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Error {
+    /// The host's file or lock operation failed.
+    Io(io::Error),
+    /// This storage cannot do what was asked. The text names it.
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "storage: {error}"),
+            Self::Unsupported(what) => write!(f, "storage does not support {what}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Unsupported(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+/// Which of a database's files an operation is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Role {
+    /// The database itself.
+    Database,
+    /// The write-ahead log.
+    Wal,
+    /// A rollback journal, which SQLDB reads and removes but never writes.
+    Journal,
+}
+
+impl Role {
+    /// Every role.
+    pub const ALL: [Self; 3] = [Self::Database, Self::Wal, Self::Journal];
+}
+
+/// What a lock protects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Lock {
+    /// The whole database, against programs that do not share it.
+    Whole,
+    /// The right to append to the WAL.
+    Writer,
+    /// The right to checkpoint.
+    Checkpoint,
+    /// One group of readers.
+    Readers(u8),
+}
+
+/// How a lock is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LockMode {
+    /// Not held.
+    Unlocked,
+    /// Held together with other shared holders.
+    Shared,
+    /// Held alone.
+    Exclusive,
+}
+
+/// One database, already opened by the host. There is no way to name another.
+///
+/// Implementations must keep these rules, which the engine relies on:
+///
+/// - A file that does not exist has no size, and reads as empty. The first
+///   `write` or `truncate` creates it.
+/// - A read is short only at the end of the file.
+/// - Writing past the end fills the gap with zeros.
+/// - Nothing is durable until [`sync`](Self::sync) returns, and until then a
+///   power cut may keep any part of it, in any order.
+pub trait Storage: Send + Sync {
+    /// Reads from byte `at` into the buffer. Returns how many bytes were read,
+    /// fewer than asked only at the end of the file.
+    fn read(&self, file: Role, at: u64, into: &mut [u8]) -> Result<usize>;
+
+    /// Writes all the bytes at byte `at`, creating or extending the file.
+    fn write(&self, file: Role, at: u64, bytes: &[u8]) -> Result<()>;
+
+    /// Makes the file's content, size and existence durable. After
+    /// [`remove`](Self::remove), makes its absence durable.
+    fn sync(&self, file: Role) -> Result<()>;
+
+    /// The size in bytes, or `None` if the file does not exist.
+    fn size(&self, file: Role) -> Result<Option<u64>>;
+
+    /// Sets the size, cutting the file or extending it with zeros.
+    fn truncate(&self, file: Role, size: u64) -> Result<()>;
+
+    /// Removes the file. Removing one that does not exist succeeds.
+    fn remove(&self, file: Role) -> Result<()>;
+
+    /// Changes how this handle holds a lock, without waiting. Returns `false`,
+    /// and leaves the lock as it was, if another holder is in the way.
+    fn lock(&self, lock: Lock, mode: LockMode) -> Result<bool>;
+}
