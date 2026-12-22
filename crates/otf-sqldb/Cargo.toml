@@ -1,0 +1,17 @@
+[package]
+name = "otf-sqldb"
+description = "Embedded SQL database for Rust, compatible with SQLite files: pure Rust, no unsafe, built for untrusted input."
+readme = "README.md"
+# Only what a dependent builds against: no tests or fixtures.
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
+keywords = ["sqlite", "sql", "database", "embedded"]
+categories = ["database-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

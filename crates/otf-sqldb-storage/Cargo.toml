@@ -1,0 +1,17 @@
+[package]
+name = "otf-sqldb-storage"
+description = "Storage for SQLDB: page cache, B-trees, write-ahead log, recovery and checkpoints."
+readme = "README.md"
+# Only what a dependent builds against: no tests or fixtures.
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
+keywords = ["sqlite", "database", "storage", "btree", "wal"]
+categories = ["database-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

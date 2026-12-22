@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Every command lives in tasks.toml and runs as `tsr <task>`. The jobs here
+# only set up what a task needs: toolchains, caches and system tools.
+#
+# This repository uses SHA-256 object IDs. actions/checkout handles them from
+# v6.0.3; older versions initialize a SHA-1 repository and cannot fetch.
+# Keep checkout at v6 or later.
+jobs:
+  # The three systems SQLDB supports: files and locks differ on each.
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr test
+      - run: tsr test:doc
+
+  lint:
+    name: fmt, clippy and crates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr fmt
+      - run: tsr clippy
+      - run: tsr crates
+      - run: tsr readmes
+
+  docs:
+    name: docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr docs:check
+      - run: tsr doc
+
+  msrv:
+    name: msrv (1.98.1)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: ./.github/actions/setup-tsr
+      # The task installs 1.98.1 itself, so it runs the same way locally.
+      - run: tsr msrv
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - uses: ./.github/actions/setup-tsr
+      - run: tsr deny

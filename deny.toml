@@ -1,0 +1,37 @@
+# cargo-deny: the supply-chain gate. Run as `tsr deny`.
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = []
+
+[licenses]
+# A licence is added here when a dependency first brings it, and only one
+# already on ES-Runtime's allowlist, so nothing we add can fail its gate.
+version = 2
+confidence-threshold = 0.9
+allow = ["Apache-2.0"]
+private = { ignore = false }
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Path dependencies between our own crates carry a version, so they are not
+# wildcards.
+allow-wildcard-paths = true
+# Every crate that may be in the graph. A new one needs an entry in
+# docs/DECISIONS.md first. SQLite and its bindings never belong here: the tools
+# that use them are in a workspace of their own (D11).
+allow = [
+    "otf-sqldb",
+    "otf-sqldb-engine",
+    "otf-sqldb-format",
+    "otf-sqldb-os",
+    "otf-sqldb-storage",
+    "otf-sqldb-syntax",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

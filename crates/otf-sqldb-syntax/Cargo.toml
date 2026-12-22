@@ -1,0 +1,17 @@
+[package]
+name = "otf-sqldb-syntax"
+description = "The SQL tokeniser, parser and syntax tree of SQLDB."
+readme = "README.md"
+# Only what a dependent builds against: no tests or fixtures.
+include = ["/src/**/*.rs", "/Cargo.toml", "/README.md", "/LICENSE", "/NOTICE"]
+keywords = ["sqlite", "sql", "parser", "database"]
+categories = ["database-implementations", "parser-implementations"]
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true

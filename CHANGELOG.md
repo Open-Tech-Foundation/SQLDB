@@ -12,3 +12,10 @@ versioning: [SemVer](https://semver.org/).
 - `tsr docs:check`, which verifies links, section numbers and decision numbers.
 - `tsr bench:commit`, which measures durable commits per second on SQLite, one by
   one and grouped.
+- The Rust workspace: six empty crates, lints that forbid `unsafe` and deny
+  panics, unchecked arithmetic and lossy casts, `tsr` tasks, and CI on Linux,
+  macOS and Windows.
+- `tsr deny`, which fails on any dependency not on the list in `deny.toml`, and
+  `tsr crates`, which checks that every crate forbids `unsafe` and inherits the
+  lints.
+- The release configuration. Nothing is published while the version is 0.0.0.

@@ -8,7 +8,7 @@ pass. Tick a task in the same change that finishes it.
 
 | Milestone | Result | Status |
 |---|---|---|
-| [M0](#m0-referee) | Referee: the test tools | Next |
+| [M0](#m0-referee) | Referee: the test tools | In progress |
 | [M1](#m1-read) | Reads SQLite files | — |
 | [M2](#m2-write) | Writes them, and survives power cuts | — |
 | [M3](#m3-core-sql) | Core SQL | — |
@@ -21,7 +21,7 @@ pass. Tick a task in the same change that finishes it.
 
 ## M0: Referee
 
-- [ ] Workspace, lints, `deny.toml`, CI, release tooling, as in the other repos
+- [x] Workspace, lints, `deny.toml`, CI, release tooling, as in the other repos
 - [ ] Settle D14 and D15
 - [ ] Storage trait, with file, memory and fault-injecting versions
 - [ ] Crash simulator: loses, reorders and tears writes that were not synced

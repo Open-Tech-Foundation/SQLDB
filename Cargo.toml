@@ -1,0 +1,50 @@
+# Virtual workspace root for SQLDB.
+#
+# Crates and dependency direction follow docs/ARCHITECTURE.md §1:
+#
+#   format ← storage ← engine ← otf-sqldb      syntax ← engine
+#
+# otf-sqldb-os implements storage over real files.
+[workspace]
+resolver = "3"
+members = [
+    "crates/otf-sqldb-format",
+    "crates/otf-sqldb-storage",
+    "crates/otf-sqldb-syntax",
+    "crates/otf-sqldb-engine",
+    "crates/otf-sqldb",
+    "crates/otf-sqldb-os",
+]
+
+[workspace.package]
+# `release` never publishes 0.0.0. The first release sets the real version.
+version = "0.0.0"
+edition = "2024"
+# The organisation's one Rust version, as in Fonts and 2D-Engine.
+rust-version = "1.98.1"
+license = "Apache-2.0"
+repository = "https://github.com/Open-Tech-Foundation/SQLDB"
+authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
+
+# A `[workspace.dependencies]` table joins when a crate first depends on
+# another. An outside dependency needs an entry in docs/DECISIONS.md first.
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+# Malformed input is an error, never a panic (docs/ARCHITECTURE.md §2). Tests
+# opt back in where clippy.toml allows it.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+# Sizes and numbers from a file use checked conversion.
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"

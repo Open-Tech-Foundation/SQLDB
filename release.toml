@@ -1,0 +1,97 @@
+adapters = ["crates.io"]
+tag_format = "{name}@{version}"
+provider = "github"
+default_branch = "main"
+changelog_strategy = "curated"
+changelog_scope = "root"
+github_release_notes = "curated-changelog"
+
+[hooks]
+
+# Changes here never reach a published crate's code (docs, tests, examples),
+# so on their own they need no release.
+[publish.ignore_paths]
+otf-sqldb = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-sqldb-engine = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-sqldb-format = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-sqldb-os = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-sqldb-storage = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+otf-sqldb-syntax = [
+    "**/*.md",
+    "**/tests/**",
+    "**/examples/**",
+]
+
+[[package]]
+name = "otf-sqldb"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-sqldb/Cargo.toml"
+
+[[package]]
+name = "otf-sqldb-engine"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-sqldb-engine/Cargo.toml"
+
+[[package]]
+name = "otf-sqldb-format"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-sqldb-format/Cargo.toml"
+
+[[package]]
+name = "otf-sqldb-os"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-sqldb-os/Cargo.toml"
+
+[[package]]
+name = "otf-sqldb-storage"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-sqldb-storage/Cargo.toml"
+
+[[package]]
+name = "otf-sqldb-syntax"
+adapter = "crates.io"
+mode = "publish"
+matrix = false
+command = ""
+artifacts = ""
+manifest = "crates/otf-sqldb-syntax/Cargo.toml"

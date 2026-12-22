@@ -8,8 +8,45 @@
 #   tsr ci                what a pull request must pass
 #   tsr <task> --dry-run  print the command, run nothing
 
-# The cargo tasks (fmt, clippy, test, doc, deny, fuzz) join with the workspace
-# in M0 of docs/PLAN.md.
+# Warnings are failures. The lint policy lives in the workspace manifest; this
+# makes it binding rather than advisory, locally exactly as in CI.
+[env]
+RUSTFLAGS = "-D warnings"
+
+[tasks.fmt]
+run = "cargo fmt --all --check"
+
+[tasks.clippy]
+run = "cargo clippy --workspace --all-targets"
+
+[tasks.test]
+run = "cargo test --workspace --lib --bins --tests --examples"
+
+[tasks."test:doc"]
+run = "cargo test --workspace --doc"
+
+# `missing_docs = "deny"` fails an undocumented public item; this also catches
+# broken intra-doc links.
+[tasks.doc]
+run = "cargo doc --workspace --no-deps"
+env = { RUSTDOCFLAGS = "-D warnings" }
+
+# The declared `rust-version` is a promise about consuming the library, so it
+# is checked without dev-dependencies.
+[tasks.msrv]
+run = "rustup toolchain install 1.98.1 --profile minimal && cargo +1.98.1 check --workspace"
+
+# Advisories, licences, sources, and the list of crates allowed to ship.
+[tasks.deny]
+run = "cargo deny check"
+
+# Every crate forbids `unsafe` and inherits the workspace lints.
+[tasks.crates]
+run = "./scripts/check-crates.sh"
+
+# Every published crate ships a README, so no crates.io page is blank.
+[tasks.readmes]
+run = "./scripts/check-package-readmes.sh"
 
 # Links, anchors, section numbers, and decision and milestone numbers.
 [tasks."docs:check"]
@@ -20,5 +57,12 @@ run = "python3 -I scripts/check-docs.py"
 [tasks."bench:commit"]
 run = "mkdir -p target/bench && python3 -I bench/group_commit.py target/bench"
 
+# What a pull request must pass, needing nothing beyond a Rust toolchain and
+# Python. `msrv` and `deny` need extra tools and run as their own CI jobs.
 [tasks.ci]
-deps = ["docs:check"]
+deps = ["docs:check", "fmt", "clippy", "crates", "readmes", "test", "test:doc", "doc"]
+
+# Run before every `cargo publish`: Cargo cannot see this SHA-256 repository,
+# so it neither refuses a dirty tree nor records the commit.
+[tasks."release:clean"]
+run = "./scripts/check-clean-tree.sh"
