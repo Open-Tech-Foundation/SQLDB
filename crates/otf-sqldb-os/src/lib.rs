@@ -10,7 +10,8 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use otf_sqldb_storage::{Error, Lock, LockMode, Result, Role, Storage};
 
@@ -29,7 +30,9 @@ pub struct FileStorage {
 #[derive(Debug)]
 struct Slot {
     path: PathBuf,
-    state: Mutex<State>,
+    /// Reading, writing and syncing share it: a sync takes long, and commits that
+    /// arrive meanwhile must be able to append, or none could share the next one.
+    state: RwLock<State>,
 }
 
 #[derive(Debug, Default)]
@@ -38,7 +41,7 @@ struct State {
     /// This storage has the lock on the file.
     locked: bool,
     /// The file was created or removed since its directory was last synced.
-    entry_changed: bool,
+    entry_changed: AtomicBool,
 }
 
 impl FileStorage {
@@ -51,7 +54,7 @@ impl FileStorage {
     /// When a file exists and cannot be opened for reading and writing.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let mut database = Slot::open(path.as_ref().to_path_buf())?;
-        database.create(&mut database.state())?;
+        database.create(&mut database.state_mut())?;
         // Through a link, the others are beside the file itself, or two programs
         // would lock one database and use different WALs.
         database.path = std::fs::canonicalize(&database.path)?;
@@ -66,7 +69,7 @@ impl FileStorage {
     }
 
     fn lock_whole(&self) -> Result<bool> {
-        let mut state = self.database.state();
+        let mut state = self.database.state_mut();
         if state.locked {
             return Ok(true);
         }
@@ -75,14 +78,14 @@ impl FileStorage {
         }
         state.locked = true;
         // Until now, others could change what is on the disk.
-        let checked = self.look_again(&state);
+        let checked = self.look_again(&mut state);
         if !matches!(checked, Ok(())) {
             state.unlock()?;
         }
         checked.map(|()| true)
     }
 
-    fn look_again(&self, database: &State) -> Result<()> {
+    fn look_again(&self, database: &mut State) -> Result<()> {
         if let Some(open) = &database.file
             && !open::is_at(&open.file, &self.database.path)?
         {
@@ -90,10 +93,13 @@ impl FileStorage {
             return Err(io::Error::other(message).into());
         }
         for slot in [&self.wal, &self.journal] {
-            let mut state = slot.state();
+            let mut state = slot.state_mut();
             state.close()?;
             state.file = open::open(&slot.path, false)?;
+            state.entry_changed = AtomicBool::new(true);
         }
+        // Another program may have created or removed each of them just now.
+        database.entry_changed = AtomicBool::new(true);
         Ok(())
     }
 
@@ -116,16 +122,30 @@ impl Slot {
     fn open(path: PathBuf) -> Result<Self> {
         let state = State {
             file: open::open(&path, false)?,
-            ..State::default()
+            locked: false,
+            entry_changed: AtomicBool::new(false),
         };
         Ok(Self {
             path,
-            state: Mutex::new(state),
+            state: RwLock::new(state),
         })
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> RwLockReadGuard<'_, State> {
+        self.state.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// To open or close the file, or change who has the lock.
+    fn state_mut(&self) -> RwLockWriteGuard<'_, State> {
+        self.state.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Does this with the file, which is created if it does not exist.
+    fn with_file<T>(&self, action: impl Fn(&File) -> io::Result<T>) -> Result<T> {
+        if let Some(open) = &self.state().file {
+            return Ok(action(&open.file)?);
+        }
+        Ok(action(&self.create(&mut self.state_mut())?.file)?)
     }
 
     fn create<'a>(&self, state: &'a mut State) -> Result<&'a Arc<Open>> {
@@ -133,7 +153,7 @@ impl Slot {
             Some(file) => file,
             None => {
                 let file = open::open(&self.path, true)?;
-                state.entry_changed = true;
+                state.entry_changed = AtomicBool::new(true);
                 file.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?
             }
         };
@@ -231,31 +251,31 @@ impl Storage for FileStorage {
     }
 
     fn write(&self, file: Role, at: u64, bytes: &[u8]) -> Result<()> {
-        let slot = self.slot(file);
-        let mut state = slot.state();
-        let file = slot.create(&mut state)?;
-        let mut done = 0;
-        while let Some(rest) = bytes.get(done..).filter(|rest| !rest.is_empty()) {
-            match write_at(&file.file, rest, advance(at, done)?) {
-                Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero).into()),
-                Ok(count) => done = done.saturating_add(count),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) => return Err(error.into()),
+        self.slot(file).with_file(|file| {
+            let mut done = 0;
+            while let Some(rest) = bytes.get(done..).filter(|rest| !rest.is_empty()) {
+                match write_at(file, rest, advance(at, done)?) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(count) => done = done.saturating_add(count),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Err(error),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn sync(&self, file: Role) -> Result<()> {
         let slot = self.slot(file);
-        let mut state = slot.state();
+        let state = slot.state();
         if let Some(file) = &state.file {
             // On macOS this is F_FULLFSYNC.
             file.file.sync_all()?;
         }
-        if state.entry_changed {
+        // Set only by those who hold the state alone, so not in between here.
+        if state.entry_changed.load(Ordering::Acquire) {
             sync_directory(&slot.path)?;
-            state.entry_changed = false;
+            state.entry_changed.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -269,19 +289,18 @@ impl Storage for FileStorage {
 
     fn truncate(&self, file: Role, size: u64) -> Result<()> {
         let slot = self.slot(file);
-        slot.create(&mut slot.state())?.file.set_len(size)?;
-        Ok(())
+        slot.with_file(|file| file.set_len(size))
     }
 
     fn remove(&self, file: Role) -> Result<()> {
         let slot = self.slot(file);
-        let mut state = slot.state();
+        let mut state = slot.state_mut();
         // Closed first: Windows keeps the name of an open file in use.
         if state.file.is_none() {
             return Ok(());
         }
         state.close()?;
-        state.entry_changed = true;
+        state.entry_changed = AtomicBool::new(true);
         std::fs::remove_file(&slot.path)?;
         Ok(())
     }
@@ -292,12 +311,44 @@ impl Storage for FileStorage {
             (_, LockMode::Unlocked) => {
                 // It never has another.
                 if lock == Lock::Whole {
-                    self.database.state().unlock()?;
+                    self.database.state_mut().unlock()?;
                 }
                 Ok(true)
             }
             // A shared one would not keep SQLite from writing to the WAL.
             _ => Err(Error::Unsupported("sharing a file between programs yet")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn a_sync_under_way_does_not_keep_others_from_the_file() {
+        let name = format!("otf-sqldb-syncing-{}.db", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let storage = FileStorage::open(&path).unwrap();
+        storage.write(Role::Wal, 0, b"one").unwrap();
+        // What `sync` holds all the while.
+        let syncing = storage.wal.state();
+        let (done, finished) = channel();
+        std::thread::scope(|scope| {
+            let storage = &storage;
+            scope.spawn(move || {
+                storage.write(Role::Wal, 3, b"two").unwrap();
+                let mut bytes = [0; 6];
+                storage.read(Role::Wal, 0, &mut bytes).unwrap();
+                done.send(bytes).unwrap();
+            });
+            let read = finished.recv_timeout(Duration::from_secs(10));
+            drop(syncing);
+            assert_eq!(read.as_ref().map(<[u8; 6]>::as_slice), Ok(&b"onetwo"[..]));
+        });
+        storage.remove(Role::Wal).unwrap();
+        storage.remove(Role::Database).unwrap();
     }
 }

@@ -57,6 +57,10 @@ run = "python3 -I scripts/check-docs.py"
 [tasks."bench:commit"]
 run = "mkdir -p target/bench && python3 -I bench/group_commit.py target/bench"
 
+# SQLDB's storage beside SQLite, on the disk this repository is on.
+[tasks."bench:storage"]
+run = "bench/storage.sh"
+
 # The referee: SQLite and the tools that compare other engines with it, in a
 # workspace of its own (docs/TESTING.md). Exit code 1 is a difference found.
 [tasks."referee:lint"]
@@ -96,6 +100,11 @@ dir = "referee"
 # Power cuts at every write. Needs strace.
 [tasks."referee:crash"]
 run = "cargo run --release --quiet -- crash sqlite --commits 100"
+dir = "referee"
+
+# SQLDB's own storage. The four seeds begin and cache differently (src/ours.rs).
+[tasks."referee:crash:sqldb"]
+run = "cargo run --release --quiet -- crash sqldb --commits 150 --seed 0 && cargo run --release --quiet -- crash sqldb --commits 150 --seed 1 && cargo run --release --quiet -- crash sqldb --commits 150 --seed 2 && cargo run --release --quiet -- crash sqldb --commits 150 --seed 3"
 dir = "referee"
 
 # Downloads the SQL Logic Test corpus, 110 MB, once.

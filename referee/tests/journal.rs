@@ -5,10 +5,11 @@ use otf_sqldb_format::{Header, PageNumber, Trunk};
 use otf_sqldb_sim::Rng;
 use otf_sqldb_storage::{Database, MemoryStorage, Options, Role, Storage};
 use rusqlite::Connection;
+use sqldb_referee::pool::Scratch;
 use std::path::Path;
 
 mod common;
-use common::{build, directory};
+use common::build;
 
 /// The database file and whether there is still a journal, after we open it.
 fn ours(database: &[u8], journal: &[u8]) -> (Vec<u8>, bool) {
@@ -84,8 +85,10 @@ fn free(database: &[u8], page_size: usize) -> Vec<usize> {
 }
 
 fn compare(page_size: usize) {
-    let folder = directory(&format!("journal-{page_size}"));
-    let folder = &folder;
+    // In memory if there is any for files: the bytes are the same, and SQLite
+    // syncs a lot.
+    let scratch = Scratch::new().unwrap();
+    let folder = &scratch.0;
     let changes = [
         ("FULL", "UPDATE t SET a = b, b = c"),
         ("OFF", "UPDATE t SET a = b, b = c"),

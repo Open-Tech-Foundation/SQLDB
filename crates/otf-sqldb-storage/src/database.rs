@@ -393,6 +393,13 @@ impl<S: Storage> Database<S> {
             return Err(Error::Busy);
         };
         let previous = read_header(&files.storage)?;
+        if !header.wal {
+            // What the last program committed may not be on the disk, nor that
+            // its journal is gone. Coming back, that would undo pages below the
+            // WAL. In this order, or the journal could go before the pages last.
+            files.storage.sync(Role::Database)?;
+            files.storage.sync(Role::Journal)?;
+        }
         if let Some(view) = view {
             // Writing it once more is what makes the sync count. If one failed
             // before, the system may show what the disk never got.

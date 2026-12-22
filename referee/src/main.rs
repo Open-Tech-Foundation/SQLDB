@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sqldb_referee::engine::Kind;
 use sqldb_referee::pool::unescape;
-use sqldb_referee::{crash, diff, generate, read, slt};
+use sqldb_referee::{crash, diff, generate, read, slt, speed};
 
 const USAGE: &str = "\
 referee diff <engine> [--seed N] [--cases N] [--seconds N] [--jobs N] [--report FILE]
@@ -22,7 +22,10 @@ referee read [--cases N] [--seed N] [--scripts DIR] [--files DIR] [--jobs N] [--
     Databases read by SQLDB: random ones, those the scripts of the corpus make,
     and copies of those found in each DIR, which are separated by commas.
 
-Engines: sqlite, turso, planted:<fault>
+referee speed --files DIR [--rounds N] [--millis N] [--rows N] [--report FILE]
+    Commits and rows per second beside SQLite. DIR must be on a real disk.
+
+Engines: sqlite, turso, planted:<fault>, and for crash also sqldb
 Exit code 1 means differences were found; 2, that the tool itself failed.";
 
 fn main() -> ExitCode {
@@ -107,10 +110,21 @@ fn run(arguments: &[String]) -> Result<bool, String> {
     if arguments.first().is_some_and(|command| command == "read") {
         return read_files(&Options(&arguments[1..]));
     }
+    if arguments.first().is_some_and(|command| command == "speed") {
+        let options = Options(&arguments[1..]);
+        let folder = PathBuf::from(options.text("--files")?.ok_or("--files is missing")?);
+        let length = Duration::from_millis(options.number("--millis", 1500)?);
+        let rows = u32::try_from(options.number("--rows", 100_000)?).map_err(|e| e.to_string())?;
+        let table = speed::measure(&folder, options.number("--rounds", 3)?, length, rows)?;
+        return options.report(&table).map(|()| true);
+    }
     let (Some(command), Some(engine)) = (arguments.first(), arguments.get(1)) else {
         return Err(USAGE.into());
     };
     let kind = Kind::parse(engine)?;
+    if kind == Kind::Sqldb && !command.starts_with("crash") {
+        return Err("SQLDB runs no SQL yet, so only `crash` can use it".into());
+    }
     let options = Options(&arguments[2..]);
     let number = |index: usize| {
         let text = arguments.get(index).ok_or("an argument is missing")?;

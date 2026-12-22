@@ -125,7 +125,9 @@ These rules make the guarantees of SPEC §6.2 hold.
    header and some old frames, which would pass for a newer state.
 6. A file in rollback mode needs no step of its own to switch: the first commit
    has page 1 with the new mode in the WAL. A WAL counts whatever mode the file
-   itself still says, in SQLite too.
+   itself still says, in SQLite too. Before that, the database is synced, and then
+   that its journal is gone, as the program before may have done neither: a
+   journal that came back after a power cut would undo pages below the WAL.
 7. A hot journal is undone before anything else is read. It is synced first, as
    the program may have died before that; then the pages are put back and synced;
    and only then is the journal removed.

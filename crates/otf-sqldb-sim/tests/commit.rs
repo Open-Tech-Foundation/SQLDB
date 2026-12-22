@@ -482,3 +482,66 @@ fn power_cuts_while_undoing_a_journal() {
         }
     }
 }
+
+/// Another program committed in rollback mode and synced none of it: neither the
+/// database nor that its journal is gone. If that came back after a commit of
+/// ours, it would undo pages below our WAL.
+#[test]
+fn what_another_program_did_not_sync_is_safe_before_we_write() {
+    let source = SimStorage::default();
+    let (database, _) = opened(&source).unwrap();
+    let mut transaction = database.write(WAIT).unwrap();
+    for id in 0..40 {
+        transaction.put_row(ROOT, id, &record(1, 100)).unwrap();
+    }
+    transaction.commit().unwrap();
+    assert!(database.close().unwrap());
+    let files = source.log().image(source.log().ops.len(), Loss::Nothing);
+    let mut content = files[&FileId(0)].clone();
+    content[18..20].fill(1);
+
+    for removed in [true, false] {
+        let sim = SimStorage::default();
+        // An older state, and the journal of the commit after it.
+        let mut old = content.clone();
+        old[1024..].fill(0xee);
+        let mut journal = vec![0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+        let pages = (content.len() / 1024) as u32;
+        for word in [1, 5, pages, 512, 1024] {
+            journal.extend(word.to_be_bytes());
+        }
+        journal.resize(512, 0);
+        journal.extend(2_u32.to_be_bytes());
+        journal.extend([0xee; 1024]);
+        journal.extend((5 + 5 * 0xee_u32).to_be_bytes());
+        for (role, bytes) in [(Role::Database, &old), (Role::Journal, &journal)] {
+            sim.write(role, 0, bytes).unwrap();
+            sim.sync(role).unwrap();
+        }
+        sim.write(Role::Database, 0, &content).unwrap();
+        if removed {
+            sim.remove(Role::Journal).unwrap();
+        } else {
+            sim.write(Role::Journal, 0, &[0; 28]).unwrap();
+        }
+
+        let (database, mut expected) = opened(&sim).unwrap();
+        // From here on, what was found is as good as committed.
+        let start = sim.log().ops.len();
+        let mut transaction = database.write(WAIT).unwrap();
+        transaction.put_row(ROOT, 99, &record(1, 1)).unwrap();
+        transaction.commit().unwrap();
+        let committed = sim.log().ops.len();
+        assert!(database.close().unwrap());
+        let last = expected.clone();
+        expected.insert(99, (1, 1));
+        for at in start..=sim.log().ops.len() {
+            for loss in [Loss::Everything, Loss::AllButNewest, Loss::Nothing] {
+                let image = sim.log().image(at, loss);
+                let (_, found) = opened(memory(&image)).unwrap();
+                let sound = found == expected || at < committed && found == last;
+                assert!(sound, "{removed} {at} {loss:?}");
+            }
+        }
+    }
+}

@@ -78,6 +78,24 @@ With each transaction held open for 5 ms by the application, 8 clients managed
 120 transactions a second. Group commit does not help there; overlapping write
 transactions do.
 
+SQLDB's storage beside SQLite 3.55.0 as bundled in the referee, with
+`bench/storage.sh` on an NVMe disk, 2026-12-23. The machine was busy (load 15 to 26
+on 12 cores), so only the ratios mean much. Each figure is the middle of five
+runs, the engines taking turns. SQLDB has no SQL yet, and SQLite also runs a
+prepared statement per row.
+
+| Per second | SQLite | SQLDB | Ratio |
+|---|---:|---:|---:|
+| Commits of one row, 1 client | 125 | 130 | 1.0 |
+| Commits of one row, 8 clients | 79 | 503 | 6.4 |
+| Commits of one row, 32 clients | 39 | 1,768 | 45 |
+| 100,000 rows in one commit, in order | 662,508 | 249,111 | 0.4 |
+| 100,000 rows in one commit, random order | 231,439 | 34,889 | 0.2 |
+
+Large transactions are slower. A change rewrites its whole page, and one larger
+than the cache moves all changed pages to the WAL each time it is full, which
+random order makes frequent: with 15,000 rows, which fit, its ratio was 0.4.
+
 ## 3. Concurrent writes
 
 | | By page (SQLite's `begin-concurrent` branch) | By row (Turso) |

@@ -20,6 +20,8 @@ versioning: [SemVer](https://semver.org/).
   lints.
 - The release configuration. Nothing is published while the version is 0.0.0.
 - `Storage`, the trait a host implements, with in-memory and file versions.
+- `tsr referee:crash:sqldb`, power cuts at every write of SQLDB on real files, and
+  `tsr bench:storage`, its speed beside SQLite.
 - The exclusive lock on real files, on Linux, macOS and Windows, which keeps out
   SQLite and other programs. On Linux it needs `rustix`.
 - `otf-sqldb-sim`, a test tool: a disk that loses, reorders and tears writes that

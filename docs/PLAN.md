@@ -10,7 +10,7 @@ pass. Tick a task in the same change that finishes it.
 |---|---|---|
 | [M0](#m0-referee) | Referee: the test tools | Done |
 | [M1](#m1-read) | Reads SQLite files | Done |
-| [M2](#m2-write) | Writes them, and survives power cuts | In progress |
+| [M2](#m2-write) | Writes them, and survives power cuts | Done, but for network drives |
 | [M3](#m3-core-sql) | Core SQL | — |
 | [M4](#m4-complete-sql) | All SQL in the spec; the ORMs pass | — |
 | [M5](#m5-sharing) | Several programs on one file | — |

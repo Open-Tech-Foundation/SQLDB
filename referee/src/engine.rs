@@ -152,6 +152,8 @@ pub enum Kind {
     Sqlite,
     /// Turso.
     Turso,
+    /// SQLDB. It runs no SQL yet, so only `crash` can use it.
+    Sqldb,
     /// SQLite with a fault added on purpose.
     Planted(crate::planted::Fault),
 }
@@ -166,6 +168,7 @@ impl Kind {
         match name {
             "sqlite" => Ok(Self::Sqlite),
             "turso" => Ok(Self::Turso),
+            "sqldb" => Ok(Self::Sqldb),
             _ => name
                 .strip_prefix("planted:")
                 .and_then(crate::planted::Fault::parse)
@@ -180,6 +183,7 @@ impl Kind {
         match self {
             Self::Sqlite => "sqlite".into(),
             Self::Turso => "turso".into(),
+            Self::Sqldb => "sqldb".into(),
             Self::Planted(fault) => format!("planted:{}", fault.name()),
         }
     }
@@ -193,6 +197,11 @@ impl Kind {
         match self {
             Self::Sqlite => Ok(Box::new(Sqlite::open(path)?)),
             Self::Turso => Ok(Box::new(Turso::open(path)?)),
+            Self::Sqldb => Err(Failure {
+                class: Class::Unsupported,
+                message: "SQLDB runs no SQL yet".into(),
+                running: false,
+            }),
             Self::Planted(fault) => Ok(Box::new(fault.open(path)?)),
         }
     }

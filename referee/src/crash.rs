@@ -15,6 +15,7 @@ use otf_sqldb_sim::{Cut, Failed, Files, Rng, power_cuts};
 
 use crate::diff::outline;
 use crate::engine::{Engine, Failure, Kind, Sqlite, Value};
+use crate::ours;
 use crate::pool::{Scratch, myself};
 
 /// The transactions of a workload. The first makes the tables.
@@ -86,21 +87,29 @@ fn run(engine: &mut dyn Engine, sql: &str) -> Result<(), String> {
 ///
 /// When a statement fails.
 pub fn work(kind: Kind, path: &Path, seed: u64, commits: u64) -> Result<(), String> {
+    let mut out = std::io::stdout();
+    let mut number = 0;
+    // In one write, so that the trace has it on one line.
+    let mut acknowledge = || {
+        number += 1;
+        let ack = format!("ack {number}\n");
+        out.write_all(ack.as_bytes()).map_err(|e| e.to_string())?;
+        out.flush().map_err(|error| error.to_string())
+    };
+    if kind == Kind::Sqldb {
+        return ours::work(path, seed, &workload(seed, commits), acknowledge);
+    }
     let mut engine = kind.open(path).map_err(|failure| failure.message)?;
     run(&mut *engine, "PRAGMA journal_mode = WAL")?;
     run(&mut *engine, "PRAGMA synchronous = FULL")?;
     let mut rng = Rng::new(seed ^ 1);
-    let mut out = std::io::stdout();
-    for (index, transaction) in workload(seed, commits).iter().enumerate() {
+    for transaction in workload(seed, commits) {
         run(&mut *engine, "BEGIN IMMEDIATE")?;
         for sql in transaction {
-            run(&mut *engine, sql)?;
+            run(&mut *engine, &sql)?;
         }
         run(&mut *engine, "COMMIT")?;
-        // In one write, so that the trace has it on one line.
-        let ack = format!("ack {}\n", index + 1);
-        out.write_all(ack.as_bytes()).map_err(|e| e.to_string())?;
-        out.flush().map_err(|error| error.to_string())?;
+        acknowledge()?;
         // Checkpoints are where a WAL engine can lose data.
         let mode = ["PASSIVE", "FULL", "RESTART", "TRUNCATE"][rng.index(4)];
         if rng.percent(25) {
@@ -211,17 +220,26 @@ fn survives(
     if kind == Kind::Turso {
         readers.push(("Turso", kind));
     }
+    if kind == Kind::Sqldb {
+        readers.push(("SQLDB", kind));
+    }
     for (name, reader) in readers {
         restore(&cut.files, trace, room).map_err(|error| error.to_string())?;
+        let path = room.0.join("a.db");
         let says = |failure: Failure| format!("{name} cannot read it: {}", failure.message);
-        let mut engine = reader.open(&room.0.join("a.db")).map_err(says)?;
-        let found = contents(&mut *engine).map_err(says)?;
-        let check = engine.run("PRAGMA integrity_check").map_err(says)?;
-        if check != [[Value::Text(b"ok".into())]] {
-            let first = check.first().and_then(|row| row.first());
-            let first = first.map(ToString::to_string).unwrap_or_default();
-            return Err(format!("{name} finds damage: {first}"));
-        }
+        let found = if reader == Kind::Sqldb {
+            ours::contents(&path).map_err(|why| format!("{name} cannot read it: {why}"))?
+        } else {
+            let mut engine = reader.open(&path).map_err(says)?;
+            let found = contents(&mut *engine).map_err(says)?;
+            let check = engine.run("PRAGMA integrity_check").map_err(says)?;
+            if check != [[Value::Text(b"ok".into())]] {
+                let first = check.first().and_then(|row| row.first());
+                let first = first.map(ToString::to_string).unwrap_or_default();
+                return Err(format!("{name} finds damage: {first}"));
+            }
+            found
+        };
         match states.iter().position(|state| *state == found) {
             None => return Err(format!("{name} reads a state that never was")),
             Some(state) if state < mark => {
