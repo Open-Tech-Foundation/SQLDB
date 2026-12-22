@@ -41,6 +41,7 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 | `referee/tests/format.rs` | Reads files SQLite wrote with `otf-sqldb-format` alone: every row and index entry in order, and every page accounted for. Then changes single bytes: where SQLite's `integrity_check` finds nothing wrong, reading must succeed and agree |
 | `referee/tests/cursor.rs` | The same for cursors: scans both ways, and seeks to row numbers and keys, at the place SQLite counts to. Also that any two values compare as in SQLite |
 | `referee/tests/wal.rs` | The state read from a database with a WAL is the one SQLite recovers: at every page size, in both byte orders, with the WAL cut or changed anywhere, and with pages torn by a checkpoint |
+| `referee/tests/check.rs` | The structural check's verdict on a file is that of SQLite's `integrity_check`, both ways: on files with every kind of schema, page size and `auto_vacuum`, and after changing bytes, header numbers or whole pages |
 | `referee/consumers.sh` | The suites of ES-Runtime and its Drizzle, Prisma and Kysely adapters |
 
 - `planted:<fault>` is SQLite with a fault added on purpose, such as a dropped

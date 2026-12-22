@@ -40,4 +40,7 @@ versioning: [SemVer](https://semver.org/).
   rollback journal is refused for now.
 - `Reader` reads a database through its WAL, up to the last valid commit. What a
   power cut left after it is ignored.
+- `Reader::check`, the part of `integrity_check` that needs no SQL: it finds
+  damaged, lost and doubly used pages, rows out of order, and a wrong freelist or
+  pointer map.
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.

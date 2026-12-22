@@ -10,7 +10,7 @@ use crate::{Error, Reader, Result, Storage};
 
 /// As in SQLite. A tree of real pages is never this deep: each level has at
 /// least twice the pages of the one above.
-const DEPTH: usize = 20;
+pub(crate) const DEPTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tree {

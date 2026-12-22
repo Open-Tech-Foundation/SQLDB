@@ -38,8 +38,8 @@ findings reported.
 - [x] `otf-sqldb-format`: header, pages, cells, records, WAL frames, checksums
 - [x] B-tree cursors and overflow chains
 - [x] WAL reading
-- [ ] `integrity_check`
-- [ ] A fuzz target for each of these
+- [x] `integrity_check` of the structure: pages, trees, overflow, freelist
+- [x] A fuzz target for each of these
 
 *Done when:* every table of a large set of real and generated files reads the
 same as in SQLite, and the fuzzers run clean.
@@ -63,6 +63,8 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints
 - [ ] Joins, aggregates, sorting, subqueries
 - [ ] Core and date functions; schema pragmas
+- [ ] The rest of `integrity_check`, which needs the schema's SQL
+  (ARCHITECTURE §3.4)
 
 *Done when:* the ES-Runtime database tests pass, and every case in RESEARCH §1.1
 is an ordinary error.

@@ -128,6 +128,12 @@ uses the reserved bytes the file format sets aside.
 unreferenced pages, `NOT NULL`, `CHECK`, `UNIQUE` and `STRICT` types. It must
 find whatever SQLite's finds.
 
+The structure is checked in the storage crate, without SQL: pages, the order of
+row numbers, depths, overflow chains, the freelist, the pointer map and
+unreferenced pages. Each page is visited once, from a list instead of by
+recursion. What the schema's SQL demands is checked by the engine: the order of
+index entries, index against table, and constraints.
+
 ## 4. Concurrency
 
 ### 4.1 Within one program

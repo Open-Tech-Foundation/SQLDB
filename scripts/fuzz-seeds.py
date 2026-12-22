@@ -49,6 +49,19 @@ with tempfile.TemporaryDirectory() as folder:
     db.execute("INSERT INTO t VALUES (99, ?)", ("y" * 700,))
     db.commit()
     seed("tree", "whole", path.read_bytes())
+    seed("check", "whole", path.read_bytes())
+    db.close()
+
+    path = pathlib.Path(folder) / "d.db"
+    db = sqlite3.connect(path)
+    db.execute(f"PRAGMA page_size = {SIZE}")
+    db.execute("PRAGMA auto_vacuum = INCREMENTAL")
+    db.execute("CREATE TABLE t(a)")
+    db.execute("INSERT INTO t VALUES (?)", ("x" * 1200,))
+    db.execute("INSERT INTO t VALUES (?)", ("y" * 1200,))
+    db.execute("DELETE FROM t WHERE rowid = 1")
+    db.commit()
+    seed("check", "mapped", path.read_bytes())
     db.close()
 
     path = pathlib.Path(folder) / "c.db"

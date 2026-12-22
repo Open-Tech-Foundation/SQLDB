@@ -161,14 +161,25 @@ impl<'a> Page<'a> {
         self.cell_at(self.pointer(index)?).map(|(cell, _)| cell)
     }
 
+    /// How many bytes between its cells and free blocks the page says are of no
+    /// use, being too few for a free block.
+    #[must_use]
+    pub fn fragments(&self) -> usize {
+        u8_at(self.bytes, self.start.saturating_add(7)).map_or(0, usize::from)
+    }
+
     /// Checks the page in full: that every cell is whole, that none overlaps
     /// another or a free block, and that the free blocks are in order. The
     /// order of the keys is not looked at.
     ///
+    /// Gives how many bytes of the content belong to none of them. That should
+    /// be the number of [`fragments`](Self::fragments), but a page can be read
+    /// all the same if it is not.
+    ///
     /// # Errors
     ///
     /// Names the first rule the page breaks.
-    pub fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<usize> {
         let mut used = Vec::with_capacity(self.len());
         for index in 0..self.len() {
             let at = self.pointer(index)?;
@@ -178,16 +189,17 @@ impl<'a> Page<'a> {
         self.free_blocks(&mut used)?;
         used.sort_unstable();
         let mut end = self.content;
+        let mut stray = 0_usize;
         for (from, to) in used {
             if from < end {
                 return Err(Error::Corrupt("overlapping content in a page"));
             }
+            stray = stray.saturating_add(from.saturating_sub(end));
             end = to;
         }
-        if end > self.bytes.len() {
-            return Err(Error::Corrupt("content past the end of a page"));
-        }
-        Ok(())
+        let after = self.bytes.len().checked_sub(end);
+        let after = after.ok_or(Error::Corrupt("content past the end of a page"))?;
+        Ok(stray.saturating_add(after))
     }
 
     /// Adds the free blocks to `used`. They are in rising order, and two of
@@ -435,7 +447,7 @@ mod tests {
     }
 
     fn check(bytes: &[u8]) -> Result<()> {
-        Page::parse(TWO, bytes)?.check()
+        Page::parse(TWO, bytes)?.check().map(drop)
     }
 
     #[track_caller]
@@ -459,6 +471,22 @@ mod tests {
         assert_eq!(rowid(0), (1, &b"ab"[..], None));
         assert_eq!(rowid(1), (128, &b"c"[..], None));
         assert_eq!(page.cell(2), Err(Error::Corrupt("no such cell")));
+    }
+
+    #[test]
+    fn stray_bytes() {
+        // Before, between and after two cells, and a free block.
+        let mut bytes = page(
+            13,
+            &[(400, &[2, 1, b'a', b'b']), (410, &[2, 2, b'c', b'd'])],
+        );
+        bytes[1..3].copy_from_slice(&420_u16.to_be_bytes());
+        bytes[5..7].copy_from_slice(&398_u16.to_be_bytes());
+        bytes[7] = 14;
+        bytes[420..424].copy_from_slice(&[0, 0, 0, 90]);
+        let page = Page::parse(TWO, &bytes).unwrap();
+        assert_eq!(page.check(), Ok(2 + 6 + 6 + 2));
+        assert_eq!(page.fragments(), 14);
     }
 
     #[test]

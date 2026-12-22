@@ -47,6 +47,17 @@ writing, checkpointing and leaving WAL mode; the files did not change; and it wa
 still refused after one of the two processes was killed. Most refusals took about
 10 seconds. macOS and Windows are untested.
 
+### 1.5 A view can make `integrity_check` partial
+
+Found while comparing our check with SQLite's, on 3.46.1 and 3.55.0. The pragma
+hands its checker a list of root pages in which a leading 0 means "only these
+tables". A view's root page is 0. When the order of the schema's hash table puts
+a view first, the checker skips the freelist, unused pages and the pointer map,
+and answers `ok` for a file where they are damaged. Dropping the view brings the
+report back. SQLDB always checks the whole file;
+`a_view_does_not_make_the_check_partial` in `referee/tests/check.rs` holds the
+case.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using
