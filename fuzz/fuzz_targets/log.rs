@@ -81,8 +81,12 @@ fuzz_target!(|bytes: &[u8]| {
     for number in (1..=ours.pages()).filter_map(PageNumber::new) {
         match ours.page(number) {
             Ok(page) => assert_eq!(page, copied.page(number).unwrap()),
-            // Written neither to the WAL nor to the database.
-            Err(_) => assert!(number.get() as usize * SIZE > database.len()),
+            // Written neither to the WAL nor, whole, to the database, whose
+            // pages have another size if nothing in the WAL was committed.
+            Err(_) => {
+                let size = ours.header().page_size as usize;
+                assert!(number.get() as usize * size > database.len());
+            }
         }
     }
 });

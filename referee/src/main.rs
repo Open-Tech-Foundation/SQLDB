@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sqldb_referee::engine::Kind;
 use sqldb_referee::pool::unescape;
-use sqldb_referee::{crash, diff, generate, slt};
+use sqldb_referee::{crash, diff, generate, read, slt};
 
 const USAGE: &str = "\
 referee diff <engine> [--seed N] [--cases N] [--seconds N] [--jobs N] [--report FILE]
@@ -17,6 +17,10 @@ referee slt <engine> --scripts DIR [--every N] [--silence N] [--jobs N] [--repor
 
 referee crash <engine> [--seed N] [--commits N] [--random N] [--jobs N] [--report FILE]
     Records a workload's writes with strace and cuts the power at each of them.
+
+referee read [--cases N] [--seed N] [--scripts DIR] [--files DIR] [--jobs N] [--report FILE]
+    Databases read by SQLDB: random ones, those the scripts of the corpus make,
+    and copies of those found in each DIR, which are separated by commas.
 
 Engines: sqlite, turso, planted:<fault>
 Exit code 1 means differences were found; 2, that the tool itself failed.";
@@ -73,7 +77,36 @@ fn jobs() -> u64 {
     std::thread::available_parallelism().map_or(4, |count| count.get() as u64)
 }
 
+fn read_files(options: &Options<'_>) -> Result<bool, String> {
+    let first = options.number("--seed", 0)?;
+    let cases = options.number("--cases", 1000)?;
+    let mut sources: Vec<_> = (first..first.saturating_add(cases))
+        .map(read::Source::Generated)
+        .collect();
+    if let Some(root) = options.text("--scripts")? {
+        let every = usize::try_from(options.number("--every", 1)?).unwrap_or(1);
+        let scripts = slt::scripts(&PathBuf::from(root), every)?;
+        sources.extend(scripts.into_iter().map(read::Source::Script));
+    }
+    for root in options.text("--files")?.unwrap_or_default().split(',') {
+        if !root.is_empty() {
+            let files = read::files(&PathBuf::from(root))?;
+            sources.extend(files.into_iter().map(read::Source::File));
+        }
+    }
+    let jobs = usize::try_from(options.number("--jobs", jobs())?).unwrap_or(1);
+    let summary = read::many(&sources, jobs)?;
+    options.report(&read::summarize(&summary))?;
+    if summary.files.is_empty() && summary.findings.is_empty() {
+        return Err("nothing was compared".into());
+    }
+    Ok(summary.findings.is_empty())
+}
+
 fn run(arguments: &[String]) -> Result<bool, String> {
+    if arguments.first().is_some_and(|command| command == "read") {
+        return read_files(&Options(&arguments[1..]));
+    }
     let (Some(command), Some(engine)) = (arguments.first(), arguments.get(1)) else {
         return Err(USAGE.into());
     };

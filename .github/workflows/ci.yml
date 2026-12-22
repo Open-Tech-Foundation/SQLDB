@@ -98,6 +98,7 @@ jobs:
       - run: tsr referee:test
       - run: tsr referee:diff
       - run: tsr referee:crash
+      - run: tsr referee:read
 
   fuzz:
     name: fuzz

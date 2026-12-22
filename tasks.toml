@@ -75,6 +75,19 @@ dir = "referee"
 run = "cargo run --release --quiet -- diff sqlite --seconds 40"
 dir = "referee"
 
+# Random databases of every kind, read by SQLDB and compared with SQLite.
+[tasks."referee:read"]
+run = "cargo run --release --quiet -- read --cases 4000"
+dir = "referee"
+
+# The same, with the databases that the SQL Logic Test corpus makes and those of
+# the ES-Runtime, Drizzle, Prisma and Kysely suites. `tsr consumers` must have
+# run once.
+[tasks."referee:read:all"]
+deps = ["slt:fetch"]
+run = "./orm-files.sh ../target/referee/orm && cargo run --release --quiet -- read --cases 6000 --scripts ../target/slt/corpus/test --files ../target/referee/orm/files,../target/referee/consumers/tmp --report ../target/referee/read.md"
+dir = "referee"
+
 # Power cuts at every write. Needs strace.
 [tasks."referee:crash"]
 run = "cargo run --release --quiet -- crash sqlite --commits 100"

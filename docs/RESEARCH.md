@@ -125,6 +125,8 @@ features ES-Runtime uses (`tsr turso:diff`, `turso:slt:all`, `turso:crash`):
 | `FULL JOIN` | A `WHERE` that is not true for a filled-in row lets it through |
 | `INSERT OR FAIL` | Keeps the earlier rows after a type error in a `STRICT` table |
 | Files | `ADD COLUMN … DEFAULT -9223372036854775808` reads back as a real; reals stored as text lose digits; a `REAL` column can be left holding text, which SQLite's `integrity_check` reports |
+| Names in the file | The `name` column of the schema is in lower case, whatever the SQL says. SQLite goes by the SQL, and so must we |
+| Row numbers in the file | An `INTEGER PRIMARY KEY` is stored twice, as the row number and in its column, which SQLite leaves empty and ignores |
 | Foreign keys | A wrongly declared key is not reported. Keys are checked row by row, so another error is reported than SQLite's |
 
 | Valid, but refused | |

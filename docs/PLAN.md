@@ -9,7 +9,7 @@ pass. Tick a task in the same change that finishes it.
 | Milestone | Result | Status |
 |---|---|---|
 | [M0](#m0-referee) | Referee: the test tools | Done |
-| [M1](#m1-read) | Reads SQLite files | In progress |
+| [M1](#m1-read) | Reads SQLite files | Done |
 | [M2](#m2-write) | Writes them, and survives power cuts | — |
 | [M3](#m3-core-sql) | Core SQL | — |
 | [M4](#m4-complete-sql) | All SQL in the spec; the ORMs pass | — |
@@ -40,6 +40,7 @@ findings reported.
 - [x] WAL reading
 - [x] `integrity_check` of the structure: pages, trees, overflow, freelist
 - [x] A fuzz target for each of these
+- [x] A referee that reads whole databases, from many sources
 
 *Done when:* every table of a large set of real and generated files reads the
 same as in SQLite, and the fuzzers run clean.
