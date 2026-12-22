@@ -96,6 +96,37 @@ its documentation, its source (0.8.4) and our own use:
 | Tests against SQLite as the referee found "dozens, if not hundreds of bugs" | The referee comes first (M0) |
 | Formal models found more than ten bugs in SQLite itself | Locking is modelled before it is written (ARCHITECTURE §4.2) |
 
+**What the referee found** in `turso_core` 0.8.4, on 2026-12-22, with the
+features ES-Runtime uses (`tsr turso:diff`, `turso:slt:all`, `turso:crash`):
+
+- *Power cuts:* none lost or damaged anything: six workloads, 400 commits,
+  about 19,900 cuts.
+- *SQL Logic Test:* 5,935,783 of 5,939,879 records match (99.93 %). Of the 4,096
+  others, 3,304 are features it says it lacks, 34 are wrong answers and the rest
+  are valid SQL refused. SQLite matches all of them.
+- *Random statements:* about 50 kinds of difference in 2,142 cases; many share a
+  cause. The smallest form of the main ones is in
+  `referee/tests/findings/turso.test`; `tsr turso:findings` shows which remain.
+
+| Wrong without an error | |
+|---|---|
+| `HAVING` | Takes a name for the alias, not the column: `SELECT -a AS a … HAVING a <= -19` |
+| `FULL JOIN` | A `WHERE` that is not true for a filled-in row lets it through |
+| `INSERT OR FAIL` | Keeps the earlier rows after a type error in a `STRICT` table |
+| Files | `ADD COLUMN … DEFAULT -9223372036854775808` reads back as a real; reals stored as text lose digits; a `REAL` column can be left holding text, which SQLite's `integrity_check` reports |
+| Foreign keys | A wrongly declared key is not reported. Keys are checked row by row, so another error is reported than SQLite's |
+
+| Valid, but refused | |
+|---|---|
+| `SELECT DISTINCT count(…)` | "Corrupt database", from its query compiler |
+| `FULL JOIN` | When the joined column has an index |
+| `INSERT OR IGNORE` | A NULL in the primary key of a `STRICT` table |
+| `STRICT` tables | A `CHECK` that compares two types |
+| `UPDATE` | Of any column, when a foreign key names a missing table |
+
+ES-Runtime's own suites pass on it: 109 database and durable-worker tests, and
+the SQLite suites of the Drizzle, Prisma and Kysely adapters.
+
 ## 5. edb
 
 Our own embedded database, with structured requests instead of SQL. It stays a
@@ -112,7 +143,9 @@ need no WAL, so its pager and B-tree cannot read or write a SQLite file.
 
 **What edb gains.** Its crash tests make a chosen write or sync fail, but keep
 every earlier write, even those never synced. A real power cut can lose or
-reorder them. The simulator of M0 covers that and should run on edb too.
+reorder them. The simulator of M0 covers that. On 2026-12-22 it found nothing:
+four workloads, 240 commits, 68,925 power cuts, and each time edb opened, passed
+its own check and held every acknowledged commit (`tsr edb:crash`).
 
 ## 6. Sources
 

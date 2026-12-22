@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod crash;
 mod disk;
 mod fault;
 mod rng;
@@ -21,6 +22,7 @@ pub mod contract;
 #[cfg(feature = "storage")]
 mod storage;
 
+pub use crash::{Cut, Failed, power_cuts};
 pub use disk::{Disk, FileId, Files, Log, Loss, Op, SECTOR};
 pub use fault::{Fault, Faults, Kind, Repeat};
 pub use rng::Rng;

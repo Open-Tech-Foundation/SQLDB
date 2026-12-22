@@ -24,3 +24,10 @@ versioning: [SemVer](https://semver.org/).
 - `otf-sqldb-sim`, a test tool: a disk that loses, reorders and tears writes that
   were not synced, planned faults, and a contract any `Storage` can be checked
   against.
+- The referee, in a workspace of its own: tools that compare an engine with
+  SQLite on random statements (`tsr referee:diff`) and the SQL Logic Test corpus
+  (`tsr referee:slt`), and that cut the power at every write of an unmodified
+  engine (`tsr referee:crash`).
+- Runners for edb (`tsr edb:crash`) and for the ES-Runtime, Drizzle, Prisma and
+  Kysely suites (`tsr consumers`), and the first findings in Turso
+  (`tsr turso:findings`).

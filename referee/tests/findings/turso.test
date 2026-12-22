@@ -1,0 +1,151 @@
+# Differences the referee found in Turso 0.8.4, in their smallest form. The answers
+# are SQLite's. Run on Turso with: tsr turso:findings
+
+# HAVING uses the column, not the alias of the same name.
+statement ok
+CREATE TABLE a1(a INTEGER)
+
+statement ok
+INSERT INTO a1 VALUES (22), (5)
+
+query I nosort
+SELECT -a AS a FROM a1 GROUP BY a HAVING a <= -19
+----
+
+# A STRICT type error undoes the whole statement, even with OR FAIL.
+statement ok
+CREATE TABLE a2(a INTEGER) STRICT
+
+statement error
+INSERT OR FAIL INTO a2 VALUES (1), ('x')
+
+query I nosort
+SELECT count(*) FROM a2
+----
+0
+
+# WHERE after FULL JOIN.
+statement ok
+CREATE TABLE a3(x, y)
+
+statement ok
+CREATE TABLE b3(x)
+
+statement ok
+INSERT INTO b3 VALUES (1)
+
+query I nosort
+SELECT b3.x FROM a3 FULL JOIN b3 ON a3.x = b3.x WHERE b3.x = a3.y
+----
+
+# FULL JOIN on an indexed column.
+statement ok
+CREATE INDEX i3 ON b3(x)
+
+query I nosort
+SELECT b3.x FROM a3 FULL JOIN b3 ON a3.x = b3.x
+----
+1
+
+# DISTINCT on an aggregate.
+query I nosort
+SELECT DISTINCT count(1) FROM a1
+----
+2
+
+# OR IGNORE and a NULL in a STRICT primary key.
+statement ok
+CREATE TABLE a4(a TEXT PRIMARY KEY) STRICT
+
+statement ok
+INSERT OR IGNORE INTO a4 VALUES (NULL)
+
+# The smallest integer as a default.
+statement ok
+CREATE TABLE a5(a)
+
+statement ok
+INSERT INTO a5 VALUES (1)
+
+statement ok
+ALTER TABLE a5 ADD b DEFAULT -9223372036854775808
+
+query T nosort
+SELECT typeof(b) FROM a5
+----
+integer
+
+# All 17 digits of a real stored in a TEXT column.
+statement ok
+CREATE TABLE a6(a TEXT)
+
+statement ok
+INSERT INTO a6 VALUES (2024 / 4.5)
+
+query T nosort
+SELECT a FROM a6
+----
+449.77777777777777
+
+# A foreign key to a column that is not unique.
+statement ok
+CREATE TABLE p7(a)
+
+statement ok
+CREATE TABLE a7(a REFERENCES p7(a))
+
+statement ok
+PRAGMA foreign_keys = ON
+
+statement error
+UPDATE p7 SET a = 1
+
+# A foreign key to a missing table matters only when the key changes.
+statement ok
+CREATE TABLE a8(a, b REFERENCES missing)
+
+statement ok
+UPDATE a8 SET a = 1
+
+# Renaming a table while a view is broken.
+statement ok
+CREATE TABLE a9(a)
+
+statement ok
+CREATE VIEW v9 AS SELECT no_such_column
+
+statement error
+ALTER TABLE a9 RENAME TO b9
+
+statement ok
+DROP VIEW v9
+
+# CHECK between types in a STRICT table.
+statement ok
+CREATE TABLE a10(a TEXT CHECK (a <> 7)) STRICT
+
+# Text that is a number up to a zero byte, in a REAL column.
+statement ok
+CREATE TABLE a11(a REAL, b, c)
+
+statement ok
+INSERT INTO a11 VALUES (0.0, 9, x'00')
+
+statement ok
+UPDATE a11 SET a = b || c
+
+query T nosort
+SELECT typeof(a) FROM a11
+----
+real
+
+# IN with a table, and a join in parentheses.
+query I nosort
+SELECT 5 IN a1
+----
+1
+
+query I nosort
+SELECT count(*) FROM (a1 CROSS JOIN a5)
+----
+2

@@ -1,0 +1,55 @@
+# A small script of our own, for the planted faults.
+statement ok
+CREATE TABLE t(a INTEGER, b TEXT NOT NULL)
+
+statement ok
+INSERT INTO t VALUES (3, 'x'), (1, 'y'), (2, 'z'), (1, '')
+
+statement error
+INSERT INTO t VALUES (1, NULL)
+
+query IT nosort
+SELECT a, b FROM t ORDER BY a DESC, b
+----
+3
+x
+2
+z
+1
+(empty)
+1
+y
+
+query IR rowsort label-1
+SELECT a, avg(a) FROM t GROUP BY a
+----
+1
+1.000
+2
+2.000
+3
+3.000
+
+query I valuesort
+SELECT a FROM t
+----
+4 values hashing to 205fa1999c3e4a2194c920f89a53afd9
+
+skipif sqlite
+statement ok
+this is not SQL
+
+# Two in one record.
+statement ok
+INSERT INTO t VALUES (9223372036854775807, 'big');
+INSERT INTO t VALUES (9223372036854775807, 'big')
+
+# An error in a running query was recorded as no rows.
+query I nosort
+SELECT sum(a) FROM t
+----
+
+query R nosort
+SELECT total(a) FROM t
+----
+18446744073709550000.000

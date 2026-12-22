@@ -1,0 +1,154 @@
+//! The command line of the referee. `tasks.toml` holds the runs that matter.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use sqldb_referee::engine::Kind;
+use sqldb_referee::pool::unescape;
+use sqldb_referee::{crash, diff, generate, slt};
+
+const USAGE: &str = "\
+referee diff <engine> [--seed N] [--cases N] [--seconds N] [--jobs N] [--report FILE]
+    Random statements, compared with SQLite. --only runs the one case of --seed.
+
+referee slt <engine> --scripts DIR [--every N] [--silence N] [--jobs N] [--report FILE]
+    The SQL Logic Test corpus: one of every N scripts.
+
+referee crash <engine> [--seed N] [--commits N] [--random N] [--jobs N] [--report FILE]
+    Records a workload's writes with strace and cuts the power at each of them.
+
+Engines: sqlite, turso, planted:<fault>
+Exit code 1 means differences were found; 2, that the tool itself failed.";
+
+fn main() -> ExitCode {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    match run(&arguments) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(error) => {
+            eprintln!("referee: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// The options after the engine.
+struct Options<'a>(&'a [String]);
+
+impl Options<'_> {
+    fn text(&self, name: &str) -> Result<Option<&str>, String> {
+        let Some(at) = self.0.iter().position(|argument| argument == name) else {
+            return Ok(None);
+        };
+        let value = self.0.get(at + 1).ok_or(format!("{name} needs a value"))?;
+        Ok(Some(value))
+    }
+
+    fn number(&self, name: &str, default: u64) -> Result<u64, String> {
+        match self.text(name)? {
+            None => Ok(default),
+            Some(text) => text.parse().map_err(|_| format!("{name}: not a number")),
+        }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|argument| argument == name)
+    }
+
+    fn report(&self, text: &str) -> Result<(), String> {
+        println!("{text}");
+        if let Some(path) = self.text("--report")? {
+            let path = PathBuf::from(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            std::fs::write(&path, text).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn jobs() -> u64 {
+    std::thread::available_parallelism().map_or(4, |count| count.get() as u64)
+}
+
+fn run(arguments: &[String]) -> Result<bool, String> {
+    let (Some(command), Some(engine)) = (arguments.first(), arguments.get(1)) else {
+        return Err(USAGE.into());
+    };
+    let kind = Kind::parse(engine)?;
+    let options = Options(&arguments[2..]);
+    let number = |index: usize| {
+        let text = arguments.get(index).ok_or("an argument is missing")?;
+        text.parse::<u64>().map_err(|error| error.to_string())
+    };
+    match command.as_str() {
+        "diff" if options.has("--only") => {
+            diff::one(kind, generate::case(options.number("--seed", 0)?))
+        }
+        "diff" => {
+            let plan = diff::Plan {
+                kind,
+                first: options.number("--seed", 0)?,
+                cases: options.number("--cases", u64::MAX / 2)?,
+                seconds: options.number("--seconds", 40)?,
+                jobs: options.number("--jobs", jobs())?,
+            };
+            let summary = diff::many(plan)?;
+            options.report(&diff::summarize(plan, &summary))?;
+            if summary.compared == 0 && summary.groups.is_empty() {
+                return Err("nothing was compared".into());
+            }
+            Ok(summary.groups.is_empty())
+        }
+        "diff-worker" => {
+            diff::work(kind, number(2)?, number(3)?, number(4)?, number(5)?).map(|()| true)
+        }
+        "diff-case" => {
+            let text = arguments.get(2).ok_or("no statements")?;
+            let statements = unescape(text).split('\0').map(str::to_owned).collect();
+            let scratch = sqldb_referee::pool::Scratch::new().map_err(|error| error.to_string())?;
+            diff::run(kind, statements, &scratch).map(|_| true)
+        }
+        "slt" => {
+            let root = options.text("--scripts")?.ok_or("--scripts is missing")?;
+            let every = usize::try_from(options.number("--every", 1)?).unwrap_or(1);
+            let scripts = slt::scripts(&PathBuf::from(root), every)?;
+            let silence = Duration::from_secs(options.number("--silence", 60)?);
+            let jobs = options.number("--jobs", jobs())?;
+            let summary = slt::many(kind, &scripts, jobs, silence)?;
+            options.report(&slt::summarize(kind, &summary))?;
+            if summary.passed == 0 && summary.groups.is_empty() {
+                return Err("nothing was compared".into());
+            }
+            Ok(summary.groups.is_empty())
+        }
+        "slt-worker" => {
+            let path = arguments.get(2).ok_or("no script")?;
+            let skip = arguments.get(3).map_or("", String::as_str);
+            let skip = skip
+                .split(',')
+                .filter_map(|line| line.parse().ok())
+                .collect();
+            slt::work(kind, &PathBuf::from(path), &skip).map(|()| true)
+        }
+        "crash" => {
+            let plan = crash::Plan {
+                kind,
+                seed: options.number("--seed", 1)?,
+                commits: options.number("--commits", 40)?,
+                random: options.number("--random", 6)?,
+                jobs: usize::try_from(options.number("--jobs", jobs())?).unwrap_or(1),
+            };
+            let summary = crash::simulate(plan)?;
+            options.report(&crash::summarize(plan, &summary))?;
+            Ok(summary.groups.is_empty())
+        }
+        "crash-worker" => {
+            let path = arguments.get(2).ok_or("no database")?;
+            crash::work(kind, &PathBuf::from(path), number(3)?, number(4)?).map(|()| true)
+        }
+        _ => Err(USAGE.into()),
+    }
+}

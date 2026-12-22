@@ -8,6 +8,8 @@
 //! skipped: a missed write would make every later result worthless.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 
 use crate::{FileId, Log, Op};
 
@@ -35,6 +37,42 @@ pub struct Trace {
     pub log: Log,
     /// The name of each file, without the directory.
     pub names: BTreeMap<FileId, String>,
+}
+
+/// Runs a program under `strace` and reads the trace. `directory` is where the
+/// program keeps its files; `ignore` is as in [`parse`]. The trace itself is
+/// written to `scratch`, which must be another directory.
+///
+/// # Errors
+///
+/// When `strace` or the program fails, or the trace cannot be understood.
+pub fn record(
+    program: &Path,
+    arguments: &[&str],
+    directory: &Path,
+    scratch: &Path,
+    ignore: &[&str],
+) -> Result<Trace, String> {
+    let text = |error: std::io::Error| error.to_string();
+    let directory = directory.canonicalize().map_err(text)?;
+    let output = scratch.join("strace.txt");
+    let ran = Command::new("strace")
+        .args(STRACE)
+        .arg(CALLS)
+        .arg("-o")
+        .arg(&output)
+        .arg(program)
+        .args(arguments)
+        .output()
+        .map_err(|error| format!("cannot run strace: {error}"))?;
+    if !ran.status.success() {
+        let why = String::from_utf8_lossy(&ran.stderr);
+        return Err(format!("the traced program failed: {}: {why}", ran.status));
+    }
+    let trace = std::fs::read_to_string(&output).map_err(text)?;
+    std::fs::remove_file(&output).map_err(text)?;
+    let directory = directory.to_str().ok_or("the directory is not UTF-8")?;
+    parse(&trace, directory, ignore)
 }
 
 /// Reads a trace. `directory` is the absolute path of the program's directory,

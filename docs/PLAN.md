@@ -8,7 +8,7 @@ pass. Tick a task in the same change that finishes it.
 
 | Milestone | Result | Status |
 |---|---|---|
-| [M0](#m0-referee) | Referee: the test tools | In progress |
+| [M0](#m0-referee) | Referee: the test tools | Done |
 | [M1](#m1-read) | Reads SQLite files | — |
 | [M2](#m2-write) | Writes them, and survives power cuts | — |
 | [M3](#m3-core-sql) | Core SQL | — |
@@ -24,10 +24,10 @@ pass. Tick a task in the same change that finishes it.
 - [x] Workspace, lints, `deny.toml`, CI, release tooling, as in the other repos
 - [x] Settle D14 and D15
 - [x] Storage trait, with file, memory and fault-injecting versions
-- [ ] Crash simulator: loses, reorders and tears writes that were not synced
-- [ ] Differential harness: random schemas, data and queries, repeatable by seed
-- [ ] SQL Logic Test runner
-- [ ] Runners for the ES-Runtime, Drizzle, Prisma and Kysely suites
+- [x] Crash simulator: loses, reorders and tears writes that were not synced
+- [x] Differential harness: random schemas, data and queries, repeatable by seed
+- [x] SQL Logic Test runner
+- [x] Runners for the ES-Runtime, Drizzle, Prisma and Kysely suites
 
 *Done when:* SQLite compared with itself shows no difference; faults planted on
 purpose are caught; and the tools have run once against Turso and edb, with the

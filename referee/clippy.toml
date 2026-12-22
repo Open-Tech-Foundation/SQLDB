@@ -1,0 +1,2 @@
+# As in the main workspace.
+allow-unwrap-in-tests = true

@@ -1,0 +1,42 @@
+# The referee: SQLite, and the tools that compare other engines with it.
+#
+# A workspace of its own, so that SQLite is never in the graph of a crate that
+# ships (D11). Nothing here is published.
+[workspace]
+members = ["."]
+# Needs edb checked out beside this repository, so it stands alone.
+exclude = ["edb"]
+
+[package]
+name = "sqldb-referee"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.98.1"
+license = "Apache-2.0"
+
+[[bin]]
+name = "referee"
+path = "src/main.rs"
+
+[dependencies]
+otf-sqldb-sim = { path = "../crates/otf-sqldb-sim" }
+# SQLite itself, compiled in, so every machine compares with the same version.
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
+# The SQL Logic Test corpus records long results as MD5.
+md-5 = "0.11"
+# The same version and features as ES-Runtime.
+turso_core = { version = "0.8.4", default-features = false, features = ["fs", "encryption", "json", "uuid", "time"] }
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[profile.dev]
+# The tools run millions of statements, and a debug SQLite is slow.
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

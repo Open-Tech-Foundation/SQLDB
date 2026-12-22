@@ -57,8 +57,82 @@ run = "python3 -I scripts/check-docs.py"
 [tasks."bench:commit"]
 run = "mkdir -p target/bench && python3 -I bench/group_commit.py target/bench"
 
+# The referee: SQLite and the tools that compare other engines with it, in a
+# workspace of its own (docs/TESTING.md). Exit code 1 is a difference found.
+[tasks."referee:lint"]
+run = "cargo fmt --check && cargo clippy --all-targets"
+dir = "referee"
+
+# Every tool finds nothing in SQLite and catches the faults planted on purpose.
+# Needs strace.
+[tasks."referee:test"]
+run = "cargo test"
+dir = "referee"
+
+# Random statements, SQLite against itself. For another engine:
+#   cd referee && cargo run --release -- diff turso
+[tasks."referee:diff"]
+run = "cargo run --release --quiet -- diff sqlite --seconds 40"
+dir = "referee"
+
+# Power cuts at every write. Needs strace.
+[tasks."referee:crash"]
+run = "cargo run --release --quiet -- crash sqlite --commits 100"
+dir = "referee"
+
+# Downloads the SQL Logic Test corpus, 110 MB, once.
+[tasks."slt:fetch"]
+run = "./scripts/fetch-slt.sh"
+
+# A fifth of the corpus, about 1.2 million records.
+[tasks."referee:slt"]
+deps = ["slt:fetch"]
+run = "cargo run --release --quiet -- slt sqlite --scripts ../target/slt/corpus/test --every 5"
+dir = "referee"
+
+# All of it.
+[tasks."referee:slt:all"]
+deps = ["slt:fetch"]
+run = "cargo run --release --quiet -- slt sqlite --scripts ../target/slt/corpus/test"
+dir = "referee"
+
+# The same three for Turso, which has known differences, so these exit with 1.
+# Reports go to target/referee.
+[tasks."turso:diff"]
+run = "cargo run --release --quiet -- diff turso --seconds 40 --report ../target/referee/turso-diff.md"
+dir = "referee"
+
+[tasks."turso:crash"]
+run = "cargo run --release --quiet -- crash turso --commits 100 --report ../target/referee/turso-crash.md"
+dir = "referee"
+
+[tasks."turso:slt"]
+deps = ["slt:fetch"]
+run = "cargo run --release --quiet -- slt turso --scripts ../target/slt/corpus/test --every 5 --report ../target/referee/turso-slt.md"
+dir = "referee"
+
+[tasks."turso:slt:all"]
+deps = ["slt:fetch"]
+run = "cargo run --release --quiet -- slt turso --scripts ../target/slt/corpus/test --report ../target/referee/turso-slt.md"
+dir = "referee"
+
+# What was found, each in its smallest form: which are still there?
+[tasks."turso:findings"]
+run = "cargo run --release --quiet -- slt turso --scripts tests/findings"
+dir = "referee"
+
+# Power cuts for edb. Needs strace, and edb beside this repository.
+[tasks."edb:crash"]
+run = "./referee/edb.sh"
+
+# ES-Runtime's database and durable-workers tests, and the Drizzle, Prisma and
+# Kysely suites. Needs ES-Runtime, built, beside this repository.
+[tasks.consumers]
+run = "./referee/consumers.sh"
+
 # What a pull request must pass, needing nothing beyond a Rust toolchain and
-# Python. `msrv` and `deny` need extra tools and run as their own CI jobs.
+# Python. `msrv`, `deny` and the referee need extra tools or take longer, and run
+# as their own CI jobs.
 [tasks.ci]
 deps = ["docs:check", "fmt", "clippy", "crates", "readmes", "test", "test:doc", "doc"]
 

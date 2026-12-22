@@ -26,5 +26,28 @@ workspace and never ships.
   differences are listed in SPEC §2.4 and nowhere else.
 - Memory-limit tests run under an operating-system limit as well.
 
+## The referee's tools
+
+`referee/` is the separate workspace. Each engine runs in a process of its own,
+so one that hangs or aborts is a finding too. Exit code 1 means a difference was
+found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
+
+| Tool | How it judges |
+|---|---|
+| `referee diff` | Random statements from a seed run on the engine and on **two** SQLites, one of which returns unordered rows in reverse. Where the two disagree, the answer is not defined and is not compared. Order counts only under `ORDER BY`; reals must agree to 15 digits. Afterwards each engine reads the other's file. A finding is reduced to the fewest statements and words that still show it |
+| `referee slt` | The SQL Logic Test corpus, by the rules of the original runner. `tsr slt:fetch` downloads it at a pinned commit and hash |
+| `referee crash` | Runs the engine unmodified under `strace` (so on Linux only) and replays its writes on the simulated disk, with a power cut at every one. SQLite then opens what is left |
+| `referee/edb.sh` | The same for edb, which opens and checks its own files |
+| `referee/consumers.sh` | The suites of ES-Runtime and its Drizzle, Prisma and Kysely adapters |
+
+- `planted:<fault>` is SQLite with a fault added on purpose, such as a dropped
+  row or a missing sync. The referee's own tests require each to be caught, and
+  SQLite itself to come out clean.
+- The simulator loses unsynced writes in units of 512 bytes. It assumes that
+  syncing a file also makes its name durable, so it does not find a missing
+  sync of a directory.
+- `referee/tests/findings` holds what was found in other engines, as scripts
+  that SQLite must pass.
+
 **Speed** is measured with a committed benchmark against SQLite on the same
 machine. The release target is in [PLAN.md](PLAN.md#m6-first-release).

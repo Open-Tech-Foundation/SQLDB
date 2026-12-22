@@ -1,0 +1,19 @@
+# Power cuts for edb, our other database (D15). It has no SQL and no use for
+# SQLite, so it only shares the simulator. Needs edb beside this repository.
+[workspace]
+
+[package]
+name = "sqldb-referee-edb"
+version = "0.0.0"
+publish = false
+edition = "2024"
+rust-version = "1.98.1"
+license = "Apache-2.0"
+
+[dependencies]
+otf-edb = { path = "../../../edb/crates/edb" }
+otf-sqldb-sim = { path = "../../crates/otf-sqldb-sim", default-features = false }
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
