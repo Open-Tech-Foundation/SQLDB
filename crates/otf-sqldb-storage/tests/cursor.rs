@@ -7,7 +7,7 @@
 )]
 
 use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value};
-use otf_sqldb_storage::{Cursor, Error, MemoryStorage, Reader, Result, Role, Storage};
+use otf_sqldb_storage::{Cursor, Error, MemoryStorage, Reader, Result, Role, Source, Storage};
 
 mod common;
 use common::*;
@@ -17,7 +17,7 @@ fn open(pages: &[Vec<u8>]) -> Reader<MemoryStorage> {
 }
 
 /// The values from the current entry to the end.
-fn rest(cursor: &mut Cursor<'_, MemoryStorage>, forward: bool) -> Result<Vec<u8>> {
+fn rest(cursor: &mut Cursor<'_, Reader<MemoryStorage>>, forward: bool) -> Result<Vec<u8>> {
     let mut found = Vec::new();
     while let Some(record) = cursor.record()? {
         found.push(*record.last().unwrap());
@@ -31,12 +31,12 @@ fn rest(cursor: &mut Cursor<'_, MemoryStorage>, forward: bool) -> Result<Vec<u8>
     Ok(found)
 }
 
-fn ascending(cursor: &mut Cursor<'_, MemoryStorage>) -> Result<Vec<u8>> {
+fn ascending(cursor: &mut Cursor<'_, Reader<MemoryStorage>>) -> Result<Vec<u8>> {
     cursor.first()?;
     rest(cursor, true)
 }
 
-fn descending(cursor: &mut Cursor<'_, MemoryStorage>) -> Result<Vec<u8>> {
+fn descending(cursor: &mut Cursor<'_, Reader<MemoryStorage>>) -> Result<Vec<u8>> {
     cursor.last()?;
     rest(cursor, false)
 }

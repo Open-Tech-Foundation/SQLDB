@@ -8,7 +8,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use otf_sqldb_format::{Checksum, PageNumber};
-use otf_sqldb_storage::{MemoryStorage, Reader, Role, Storage};
+use otf_sqldb_storage::{MemoryStorage, Reader, Role, Source, Storage};
 
 mod seal;
 use seal::seal;

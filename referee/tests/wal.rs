@@ -6,7 +6,7 @@ use std::path::Path;
 
 use otf_sqldb_format::{Checksum, WalHeader};
 use otf_sqldb_sim::Rng;
-use otf_sqldb_storage::{MemoryStorage, Reader, Result, Role, Storage};
+use otf_sqldb_storage::{MemoryStorage, Reader, Result, Role, Source, Storage};
 use rusqlite::Connection;
 
 mod common;

@@ -42,7 +42,7 @@ fuzz_target!(|bytes: &[u8]| {
     }
 });
 
-fn walk(cursor: &mut Cursor<'_, MemoryStorage>) -> Vec<Vec<u8>> {
+fn walk(cursor: &mut Cursor<'_, Reader<MemoryStorage>>) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
     let mut on = cursor.first().unwrap();
     while on {

@@ -1,19 +1,19 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::sync::Arc;
 
 use otf_sqldb_format::{
     Cell, Error as FormatError, KeyPart, Kind, Page, PageNumber, Payload, Record, overflow,
 };
 
-use crate::{Error, Reader, Result, Storage};
+use crate::cache::PageRef;
+use crate::{Error, Result, Source};
 
 /// As in SQLite. A tree of real pages is never this deep: each level has at
 /// least twice the pages of the one above.
 pub(crate) const DEPTH: usize = 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Tree {
+enum Tree {
     Table,
     Index,
 }
@@ -33,7 +33,7 @@ enum Direction {
 /// loads each page once, one that loads more than there are is in a loop.
 #[derive(Debug)]
 pub struct Cursor<'r, S> {
-    reader: &'r Reader<S>,
+    source: &'r S,
     root: PageNumber,
     tree: Tree,
     /// From the root to the current entry. Above the last level, `index` is
@@ -48,7 +48,7 @@ pub struct Cursor<'r, S> {
 #[derive(Debug)]
 struct Level {
     number: PageNumber,
-    bytes: Arc<[u8]>,
+    bytes: PageRef,
     index: usize,
 }
 
@@ -80,10 +80,21 @@ impl Level {
     }
 }
 
-impl<'r, S: Storage> Cursor<'r, S> {
-    pub(crate) fn new(reader: &'r Reader<S>, root: PageNumber, tree: Tree) -> Self {
+impl<'r, S: Source> Cursor<'r, S> {
+    /// A cursor on the table whose tree starts at `root`. Page 1 is that of the
+    /// schema.
+    pub fn on_table(source: &'r S, root: PageNumber) -> Self {
+        Self::new(source, root, Tree::Table)
+    }
+
+    /// A cursor on the index, or the `WITHOUT ROWID` table, at `root`.
+    pub fn on_index(source: &'r S, root: PageNumber) -> Self {
+        Self::new(source, root, Tree::Index)
+    }
+
+    fn new(source: &'r S, root: PageNumber, tree: Tree) -> Self {
         Self {
-            reader,
+            source,
             root,
             tree,
             path: Vec::new(),
@@ -237,17 +248,19 @@ impl<'r, S: Storage> Cursor<'r, S> {
         if self.path.len() >= DEPTH {
             return Err(corrupt("a tree that is too deep"));
         }
-        if self.loads >= self.reader.pages() {
+        if self.loads >= self.source.pages() {
             return Err(corrupt("a tree that uses a page twice"));
         }
         self.loads = self.loads.saturating_add(1);
         let level = Level {
             number,
-            bytes: self.reader.page(number)?,
+            bytes: self.source.page(number)?,
             index: 0,
         };
         let page = level.page()?;
-        page.check()
+        level
+            .bytes
+            .check_once(|| page.check().map(drop))
             .map_err(|error| Error::Page(number.get(), error))?;
         let tree = match page.kind() {
             Kind::TableInterior | Kind::TableLeaf => Tree::Table,
@@ -455,7 +468,7 @@ impl<'r, S: Storage> Cursor<'r, S> {
         let corrupt =
             |number: PageNumber, what| Error::Page(number.get(), FormatError::Corrupt(what));
         let database =
-            u64::from(self.reader.pages()).saturating_mul(u64::from(self.reader.header().usable()));
+            u64::from(self.source.pages()).saturating_mul(u64::from(self.source.usable()));
         let size = usize::try_from(payload.size)
             .ok()
             .filter(|_| u64::from(payload.size) <= database)
@@ -469,7 +482,7 @@ impl<'r, S: Storage> Cursor<'r, S> {
             if left == 0 {
                 return Err(corrupt(at, "an overflow chain that is too long"));
             }
-            let page = self.reader.page(number)?;
+            let page = self.source.page(number)?;
             let (after, part) =
                 overflow(&page).map_err(|error| Error::Page(number.get(), error))?;
             bytes.extend_from_slice(part.get(..left).unwrap_or(part));

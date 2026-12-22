@@ -117,6 +117,19 @@ write and has no WAL, so neither can read a SQLite file.
 Kept although it is loose: a column in neither `GROUP BY` nor an aggregate, since
 applications rely on SQLite's documented `min()` and `max()` form.
 
+## D18: The host answers for its locks, network drives included
+2026-12-22. File locks often do not hold on network drives, and writing without
+them damages a database. The engine sees only the `Storage` trait, no path or
+file, so it cannot tell where the bytes are. The trait therefore requires locks
+that hold and syncs that last, and an implementation that cannot promise them
+must fail. The engine writes only under a lock it was given. `otf-sqldb-os`, which
+has the file, refuses to write on the network file systems it recognises.
+*Rejected:* a refusal in the engine, the first proposal, which it cannot carry
+out; asking the host "is this a network drive?", as the question that matters is
+whether its locks hold.
+*Accepted cost:* some network drives look local, and a host can be wrong about its
+own locks. Neither can be detected.
+
 ---
 
 ## Open questions
@@ -127,5 +140,4 @@ Each has a recommendation, and becomes a decision above when settled.
 |---|---|---|---|
 | Q1 | `NULL` in primary keys: SQLite would still accept it in tables where we refuse it | Write `NOT NULL` into the stored table definition, so both agree. Drop the idea if an ORM's schema comparison objects | M3 |
 | Q2 | Sorting data larger than the memory limit needs a temporary file | Leave out of 0.1, with a clear error. Later, one encrypted scratch file from the host, which keeps D2 | M4 |
-| Q3 | Files on network drives | Refuse to write | M2 |
 | Q4 | Encryption in 0.1 | Include it as experimental, until an outside review | M6 |

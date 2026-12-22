@@ -1,14 +1,14 @@
-use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 
 use otf_sqldb_format::{
     Cell, Error as FormatError, Kind, Owner, Page, PageNumber, Payload, Record, Trunk, Value,
     lock_byte_page, overflow,
 };
 
+use crate::cache::PageRef;
 use crate::cursor::DEPTH;
-use crate::{Error, Reader, Result, Storage};
+use crate::set::PageSet;
+use crate::{Error, Reader, Result, Source, Storage};
 
 /// Damage that [`Reader::check`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +42,7 @@ impl<S: Storage> Reader<S> {
             reader: self,
             limit,
             problems: Vec::new(),
-            used: Pages::default(),
+            used: PageSet::default(),
             map: None,
         };
         if limit > 0
@@ -63,36 +63,6 @@ enum Stop {
 
 type Step<T = ()> = std::result::Result<T, Stop>;
 
-/// A set of pages. It takes memory only for those that were added, as a file
-/// can claim to have any number.
-#[derive(Default)]
-struct Pages(BTreeMap<u32, [u64; 16]>);
-
-impl Pages {
-    fn place(page: PageNumber) -> (u32, usize, u64) {
-        let page = page.get();
-        let word = usize::try_from((page >> 6) & 15).unwrap_or_default();
-        (page >> 10, word, 1 << (page & 63))
-    }
-
-    /// Adds a page. `false` if it was there already.
-    fn add(&mut self, page: PageNumber) -> bool {
-        let (block, word, bit) = Self::place(page);
-        let Some(word) = self.0.entry(block).or_default().get_mut(word) else {
-            return false;
-        };
-        let new = *word & bit == 0;
-        *word |= bit;
-        new
-    }
-
-    fn has(&self, page: PageNumber) -> bool {
-        let (block, word, bit) = Self::place(page);
-        let word = self.0.get(&block).and_then(|words| words.get(word));
-        word.is_some_and(|word| word & bit != 0)
-    }
-}
-
 /// A page of a tree, still to be checked.
 struct Visit {
     number: PageNumber,
@@ -108,9 +78,9 @@ struct Check<'r, S> {
     reader: &'r Reader<S>,
     limit: usize,
     problems: Vec<Problem>,
-    used: Pages,
+    used: PageSet,
     /// The page of the pointer map read last.
-    map: Option<(PageNumber, Arc<[u8]>)>,
+    map: Option<(PageNumber, PageRef)>,
 }
 
 impl<S: Storage> Check<'_, S> {
@@ -214,12 +184,12 @@ impl<S: Storage> Check<'_, S> {
             return Ok(());
         };
         let bytes = match &self.map {
-            Some((last, bytes)) if *last == map => Arc::clone(bytes),
+            Some((last, bytes)) if *last == map => bytes.clone(),
             _ => {
                 let Some(bytes) = self.sound(self.reader.page(map))? else {
                     return Ok(());
                 };
-                self.map = Some((map, Arc::clone(&bytes)));
+                self.map = Some((map, bytes.clone()));
                 bytes
             }
         };

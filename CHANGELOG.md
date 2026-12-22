@@ -43,6 +43,9 @@ versioning: [SemVer](https://semver.org/).
 - `Reader::check`, the part of `integrity_check` that needs no SQL: it finds
   damaged, lost and doubly used pages, rows out of order, and a wrong freelist or
   pointer map.
+- A page cache in `otf-sqldb-storage`, bounded, that a large scan does not empty,
+  and `Changes`: a transaction's own copies of the pages it changes, with a
+  record of those it read.
 - `tsr referee:read` and `tsr referee:read:all`, which read whole databases with
   SQLDB and compare every table and index with SQLite.
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.

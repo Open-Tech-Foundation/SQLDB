@@ -86,11 +86,14 @@ These rules make the guarantees of SPEC §6.2 hold.
 
 - Table and index B-trees, overflow chains and the freelist, exactly as the file
   format defines them, including the payload thresholds that decide what spills.
-- A page is checked in full when it enters the cache, once: type, cell count,
-  cell bounds, overlaps, freeblock chain. Later reads can rely on it.
+- A B-tree page is checked in full the first time it is used as one, and that is
+  remembered with it in the cache: type, cell count, cell bounds, overlaps,
+  freeblock chain. Later reads rely on it, until the page is changed.
 - Sequential inserts split pages unevenly to keep them full.
-- The page cache is bounded and evicts with a scan-resistant policy, so one full
-  table scan does not empty it.
+- The page cache is bounded and evicts by the S3-FIFO rules: a page must be used
+  again soon after it was read to stay, so one full table scan does not empty it.
+- A page in memory is shared and never changed. A transaction copies those it
+  changes, so nobody else sees a half-done change and undoing one is dropping it.
 - Page 1 and the lock-byte page (at 1 GiB) have their special cases tested by
   name.
 

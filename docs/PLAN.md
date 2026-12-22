@@ -10,7 +10,7 @@ pass. Tick a task in the same change that finishes it.
 |---|---|---|
 | [M0](#m0-referee) | Referee: the test tools | Done |
 | [M1](#m1-read) | Reads SQLite files | Done |
-| [M2](#m2-write) | Writes them, and survives power cuts | — |
+| [M2](#m2-write) | Writes them, and survives power cuts | In progress |
 | [M3](#m3-core-sql) | Core SQL | — |
 | [M4](#m4-complete-sql) | All SQL in the spec; the ORMs pass | — |
 | [M5](#m5-sharing) | Several programs on one file | — |
@@ -47,11 +47,12 @@ same as in SQLite, and the fuzzers run clean.
 
 ## M2: Write
 
-- [ ] Page cache and private page sets, recording the pages read (for M8)
+- [x] Page cache and private page sets, recording the pages read (for M8)
 - [ ] B-tree changes, freelist, overflow
 - [ ] WAL writing, recovery, checkpoints, group commit
 - [ ] Rolling back a hot journal; switching a file to WAL
-- [ ] `otf-sqldb-os` with the exclusive lock, on Linux, macOS and Windows
+- [ ] `otf-sqldb-os` with the exclusive lock, on Linux, macOS and
+  Windows, refusing network drives (D18)
 
 *Done when:* a power cut at every write of the workloads loses nothing committed,
 and SQLite's `integrity_check` passes on every resulting file.

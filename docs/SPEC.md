@@ -81,7 +81,10 @@ answers, compatibility, speed, size.
 | Two programs using SQLDB | Work together, when both ask for sharing (§5.4) |
 
 To look at live data with a SQLite tool, take a `backup()` and open the copy.
-Network filesystems are not supported.
+
+**Network drives** are not supported for writing, as their locks often do not
+hold. `otf-sqldb-os` refuses to write on those it recognises, which is not all of
+them. A host with its own storage must make `lock` fail where locks do not hold.
 
 ### 2.3 Types
 

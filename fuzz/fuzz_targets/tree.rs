@@ -3,7 +3,7 @@
 
 use libfuzzer_sys::fuzz_target;
 use otf_sqldb_format::{Collation, KeyPart, PageNumber, Record, Value};
-use otf_sqldb_storage::{Cursor, MemoryStorage, Reader, Result, Role, Storage};
+use otf_sqldb_storage::{Cursor, MemoryStorage, Reader, Result, Role, Source, Storage};
 
 type Entries = Vec<(Option<i64>, Vec<u8>)>;
 
@@ -20,7 +20,7 @@ fuzz_target!(|bytes: &[u8]| {
 });
 
 /// All entries, if the whole tree can be read. This must end for any bytes.
-fn walk(cursor: &mut Cursor<'_, MemoryStorage>, forward: bool) -> Result<Entries> {
+fn walk(cursor: &mut Cursor<'_, Reader<MemoryStorage>>, forward: bool) -> Result<Entries> {
     let mut found = Vec::new();
     let mut on = if forward {
         cursor.first()?
@@ -41,7 +41,7 @@ fn walk(cursor: &mut Cursor<'_, MemoryStorage>, forward: bool) -> Result<Entries
     Ok(found)
 }
 
-fn both(cursor: &mut Cursor<'_, MemoryStorage>) -> Entries {
+fn both(cursor: &mut Cursor<'_, Reader<MemoryStorage>>) -> Entries {
     let there = walk(cursor, true);
     let back = walk(cursor, false);
     match (there, back) {
@@ -58,14 +58,14 @@ fn both(cursor: &mut Cursor<'_, MemoryStorage>) -> Entries {
     }
 }
 
-fn table(mut cursor: Cursor<'_, MemoryStorage>) {
+fn table(mut cursor: Cursor<'_, Reader<MemoryStorage>>) {
     for (row, _) in both(&mut cursor).iter().take(20) {
         let _ = cursor.seek_row(row.unwrap());
     }
     let _ = cursor.seek_row(i64::MAX);
 }
 
-fn index(mut cursor: Cursor<'_, MemoryStorage>) {
+fn index(mut cursor: Cursor<'_, Reader<MemoryStorage>>) {
     for (_, record) in both(&mut cursor).iter().take(20) {
         let Some(Ok(value)) = Record::parse(record)
             .ok()

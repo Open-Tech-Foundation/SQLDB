@@ -7,7 +7,7 @@
 )]
 
 use otf_sqldb_format::{Checksum, PageNumber};
-use otf_sqldb_storage::{Error, MemoryStorage, Reader, Result, Role, Storage};
+use otf_sqldb_storage::{Error, MemoryStorage, Reader, Result, Role, Source, Storage};
 
 const SIZE: usize = 512;
 

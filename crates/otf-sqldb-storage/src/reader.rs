@@ -1,8 +1,7 @@
-use std::sync::Arc;
-
 use otf_sqldb_format::{Error as FormatError, Header, PageNumber, lock_byte_page};
 
-use crate::cursor::{Cursor, Tree};
+use crate::cache::{Cache, PageRef};
+use crate::cursor::Cursor;
 use crate::log::Log;
 use crate::{Error, Result, Role, Storage};
 
@@ -16,7 +15,28 @@ pub struct Reader<S> {
     header: Header,
     pages: u32,
     log: Option<Log>,
+    cache: Cache,
 }
+
+/// Where cursors read pages from: a [`Reader`], or the
+/// [`Changes`](crate::Changes) over one.
+pub trait Source {
+    /// The bytes of a page that hold database content.
+    fn usable(&self) -> u32;
+
+    /// The size of the database in pages.
+    fn pages(&self) -> u32;
+
+    /// Reads a page. Its B-tree structure is not checked.
+    ///
+    /// # Errors
+    ///
+    /// When there is no such page, or it cannot be read.
+    fn page(&self, number: PageNumber) -> Result<PageRef>;
+}
+
+/// The memory for pages when none is given, as in SQLite.
+const CACHE: usize = 2 * 1024 * 1024;
 
 /// Where the newest version of a page is. `at` is where the database has it.
 fn locate(log: Option<&Log>, number: PageNumber, at: u64) -> (Role, u64) {
@@ -32,6 +52,15 @@ impl<S: Storage> Reader<S> {
     ///
     /// When it is not a database, is not supported, or needs recovery first.
     pub fn open(storage: S) -> Result<Option<Self>> {
+        Self::with_cache(storage, CACHE)
+    }
+
+    /// The same, keeping about `cache` bytes of pages in memory.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn with_cache(storage: S, cache: usize) -> Result<Option<Self>> {
         let size = storage.size(Role::Database)?.unwrap_or(0);
         if size == 0 {
             // A WAL or journal next to it is a leftover, and holds nothing.
@@ -66,7 +95,9 @@ impl<S: Storage> Reader<S> {
         if pages > held {
             return Err(whole(FormatError::Corrupt("the file is cut short")));
         }
+        let size = usize::try_from(header.page_size).unwrap_or(usize::MAX);
         Ok(Some(Self {
+            cache: Cache::new(cache.checked_div(size).unwrap_or(0)),
             storage,
             header,
             pages,
@@ -79,17 +110,31 @@ impl<S: Storage> Reader<S> {
         &self.header
     }
 
-    /// The size of the database in pages.
-    pub fn pages(&self) -> u32 {
+    /// A cursor on the table whose tree starts at `root`. Page 1 is that of the
+    /// schema.
+    pub fn table(&self, root: PageNumber) -> Cursor<'_, Self> {
+        Cursor::on_table(self, root)
+    }
+
+    /// A cursor on the index, or the `WITHOUT ROWID` table, at `root`.
+    pub fn index(&self, root: PageNumber) -> Cursor<'_, Self> {
+        Cursor::on_index(self, root)
+    }
+}
+
+impl<S: Storage> Source for Reader<S> {
+    fn usable(&self) -> u32 {
+        self.header.usable()
+    }
+
+    fn pages(&self) -> u32 {
         self.pages
     }
 
-    /// Reads a page, without its reserved bytes.
-    ///
-    /// # Errors
-    ///
-    /// When there is no such page, or it cannot be read.
-    pub fn page(&self, number: PageNumber) -> Result<Arc<[u8]>> {
+    fn page(&self, number: PageNumber) -> Result<PageRef> {
+        if let Some(page) = self.cache.get(number) {
+            return Ok(page);
+        }
         let wrong = |what| Error::Page(number.get(), FormatError::Corrupt(what));
         if number.get() > self.pages {
             return Err(wrong("a page past the end of the database"));
@@ -100,24 +145,14 @@ impl<S: Storage> Reader<S> {
         }
         let before = u64::from(number.get()).saturating_sub(1);
         let at = before.saturating_mul(u64::from(size));
-        let length = usize::try_from(self.header.usable())
-            .map_err(|_| wrong("impossible size of a page"))?;
-        let mut bytes = vec![0; length];
+        let length = |bytes| usize::try_from(bytes).map_err(|_| wrong("impossible size of a page"));
+        let usable = length(self.header.usable())?;
+        let mut bytes = vec![0; length(size)?];
         let (file, at) = locate(self.log.as_ref(), number, at);
-        if self.storage.read(file, at, &mut bytes)? < length {
+        // Only the reserved bytes may be missing, and then count as zeros.
+        if self.storage.read(file, at, &mut bytes)? < usable {
             return Err(wrong("the page is cut short"));
         }
-        Ok(bytes.into())
-    }
-
-    /// A cursor on the table whose tree starts at `root`. Page 1 is that of the
-    /// schema.
-    pub fn table(&self, root: PageNumber) -> Cursor<'_, S> {
-        Cursor::new(self, root, Tree::Table)
-    }
-
-    /// A cursor on the index, or the `WITHOUT ROWID` table, at `root`.
-    pub fn index(&self, root: PageNumber) -> Cursor<'_, S> {
-        Cursor::new(self, root, Tree::Index)
+        Ok(self.cache.add(number, PageRef::new(bytes, usable)))
     }
 }

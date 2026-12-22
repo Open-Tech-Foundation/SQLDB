@@ -1,6 +1,8 @@
 use std::fmt;
 use std::io;
 
+use otf_sqldb_format::ReadOnly;
+
 /// The result of a storage operation.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -15,6 +17,10 @@ pub enum Error {
     /// A page cannot be used: it is damaged, or needs what is not supported.
     /// Page 1 also stands for the file as a whole.
     Page(u32, otf_sqldb_format::Error),
+    /// The database is of a kind that can be read but not written.
+    ReadOnly(ReadOnly),
+    /// The database has as many pages as the format allows.
+    Full,
 }
 
 impl fmt::Display for Error {
@@ -23,6 +29,15 @@ impl fmt::Display for Error {
             Self::Io(error) => write!(f, "storage: {error}"),
             Self::Unsupported(what) => write!(f, "storage does not support {what}"),
             Self::Page(number, error) => write!(f, "page {number}: {error}"),
+            Self::ReadOnly(why) => f.write_str(match why {
+                ReadOnly::AutoVacuum => {
+                    "read-only: the file uses auto_vacuum; turn it off with SQLite's \
+                     PRAGMA auto_vacuum = NONE and VACUUM"
+                }
+                ReadOnly::SchemaFormat => "read-only: the file has an old schema format",
+                _ => "read-only: the file is for newer programs",
+            }),
+            Self::Full => f.write_str("the database has as many pages as it can"),
         }
     }
 }
@@ -32,7 +47,7 @@ impl std::error::Error for Error {
         match self {
             Self::Io(error) => Some(error),
             Self::Page(_, error) => Some(error),
-            Self::Unsupported(_) => None,
+            Self::Unsupported(_) | Self::ReadOnly(_) | Self::Full => None,
         }
     }
 }
@@ -91,6 +106,10 @@ pub enum LockMode {
 ///   `write` or `truncate` creates it.
 /// - A read is short only at the end of the file.
 /// - Writing past the end fills the gap with zeros.
+/// - A lock keeps out every other handle on the database, in this and in other
+///   programs. Where that cannot be promised, as on many network drives, `lock`
+///   must fail. The engine cannot tell, writes only under a lock, and a lock
+///   that does not hold can damage the database.
 /// - Nothing is durable until [`sync`](Self::sync) returns, and until then a
 ///   power cut may keep any part of it, in any order.
 pub trait Storage: Send + Sync {

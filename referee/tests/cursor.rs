@@ -43,7 +43,7 @@ fn binary(value: &Sql, descending: bool) -> [KeyPart<'_>; 1] {
 /// Both seeks, compared with how many entries SQLite counts before the key and
 /// before the first one after it.
 fn seeks(
-    cursor: &mut Cursor<'_, MemoryStorage>,
+    cursor: &mut Cursor<'_, Reader<MemoryStorage>>,
     all: &[Row],
     key: &[KeyPart<'_>],
     ranks: (i64, i64),

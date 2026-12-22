@@ -397,7 +397,7 @@ fn table(connection: &Connection, name: &str, without_rowid: bool, strict: bool)
     })
 }
 
-type Memory<'r> = Cursor<'r, MemoryStorage>;
+type Memory<'r> = Cursor<'r, Reader<MemoryStorage>>;
 
 /// Every entry of a tree, with its row number if it has one. Reads it both ways.
 fn scan(cursor: &mut Memory<'_>) -> Outcome<Vec<(Option<i64>, Row)>> {
@@ -459,7 +459,12 @@ fn same(what: &str, ours: &[Row], theirs: &[Row]) -> Outcome<()> {
 
 fn compare(connection: &Connection, storage: MemoryStorage) -> Outcome<Count> {
     let mut count = Count::default();
-    let Some(reader) = Reader::open(storage).map_err(|error| format!("we: {error}"))? else {
+    // Of every size, from one page to all of the file.
+    let size = storage.size(Role::Database).ok().flatten().unwrap_or(0);
+    let cache = [0, 40_000, 1 << 24][usize::try_from(size / 512 % 3).unwrap_or(0)];
+    let Some(reader) =
+        Reader::with_cache(storage, cache).map_err(|error| format!("we: {error}"))?
+    else {
         let rows = select(connection, "SELECT 1 FROM sqlite_schema")?;
         return if rows.is_empty() {
             Ok(count)

@@ -157,7 +157,7 @@ fn values(record: &[u8], columns: usize) -> Result<Row> {
 }
 
 /// The current entry as `TREES` selects it, or `None`.
-pub fn entry(cursor: &Cursor<'_, MemoryStorage>, columns: usize) -> Result<Option<Row>> {
+pub fn entry(cursor: &Cursor<'_, Reader<MemoryStorage>>, columns: usize) -> Result<Option<Row>> {
     let Some(record) = cursor.record()? else {
         return Ok(None);
     };
@@ -167,7 +167,7 @@ pub fn entry(cursor: &Cursor<'_, MemoryStorage>, columns: usize) -> Result<Optio
 }
 
 pub fn scan(
-    cursor: &mut Cursor<'_, MemoryStorage>,
+    cursor: &mut Cursor<'_, Reader<MemoryStorage>>,
     forward: bool,
     columns: usize,
 ) -> Result<Vec<Row>> {
@@ -208,7 +208,7 @@ pub fn cursor<'d>(
     database: &'d Reader<MemoryStorage>,
     tree: &str,
     root: PageNumber,
-) -> Cursor<'d, MemoryStorage> {
+) -> Cursor<'d, Reader<MemoryStorage>> {
     if tree == "t" {
         database.table(root)
     } else {
