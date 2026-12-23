@@ -133,6 +133,9 @@ Each of these is an error that names it.
 **Must** is part of version 0.1. **Later** is reserved: it gets a clear error until
 it is built.
 
+A NUL character anywhere in the text of a statement is an error. SQLite takes it for
+the end of the text and ignores the rest. Values bound to parameters may hold one.
+
 ### 4.1 Statements
 
 | Area | Must | Later |

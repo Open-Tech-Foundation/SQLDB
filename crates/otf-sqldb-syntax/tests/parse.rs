@@ -328,6 +328,19 @@ fn errors_say_what_and_where_but_no_values() {
 }
 
 #[test]
+fn a_nul_character_does_not_end_the_text() {
+    for sql in [
+        "SELECT 1 \0 garbage",
+        "SELECT 'a\0b'",
+        "SELECT \"a\0b\"",
+        "SELECT 1 /* \0 */",
+        "SELECT 1 -- \0",
+    ] {
+        assert_eq!(refuse(sql).kind, ErrorKind::Unrecognized, "{sql:?}");
+    }
+}
+
+#[test]
 fn an_old_schema_may_hold_what_is_refused_now() {
     let sql = "CREATE TABLE t (a, FOREIGN KEY (a COLLATE x DESC) REFERENCES u (b ASC))";
     assert!(matches!(refuse(sql).kind, ErrorKind::Syntax(_)));
