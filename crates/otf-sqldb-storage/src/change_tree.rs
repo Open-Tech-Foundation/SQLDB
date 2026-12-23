@@ -129,7 +129,8 @@ fn is_sparse(space: usize, usable: usize) -> bool {
 
 impl<S: Storage> Changes<S> {
     /// Does something that would leave a tree half changed if it failed. If it
-    /// does, nothing more can be done but to drop the transaction.
+    /// does, nothing more can be done but to go back to a savepoint, or to drop
+    /// the transaction.
     fn whole<T>(&mut self, act: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.sound()?;
         self.broken = true;
@@ -139,8 +140,8 @@ impl<S: Storage> Changes<S> {
         Ok(done)
     }
 
-    fn sound(&self) -> Result<()> {
-        if self.broken {
+    pub(crate) fn sound(&self) -> Result<()> {
+        if self.broken || self.lost {
             Err(Error::Broken)
         } else {
             Ok(())

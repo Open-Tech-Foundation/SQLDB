@@ -9,6 +9,7 @@ use crate::cursor::Cursor;
 use crate::database::{Shared, Tail};
 use crate::log::to_u64;
 use crate::reader::in_pages;
+use crate::savepoint::Layer;
 use crate::set::PageSet;
 use crate::{Error, Reader, Result, Role, Source, Storage};
 
@@ -26,9 +27,9 @@ const LAST_PAGE: u32 = u32::MAX - 1;
 #[derive(Debug)]
 pub struct Changes<S> {
     base: Reader<S>,
-    changed: BTreeMap<PageNumber, PageRef>,
+    pub(crate) changed: BTreeMap<PageNumber, PageRef>,
     /// The size of the database in pages, with those added.
-    pages: u32,
+    pub(crate) pages: u32,
     /// Pages of `base` whose content was looked at.
     read: RefCell<PageSet>,
     /// The freelist, as page 1 is to say it in the end.
@@ -36,24 +37,29 @@ pub struct Changes<S> {
     pub(crate) free_pages: u32,
     /// Whether a change was left half done.
     pub(crate) broken: bool,
-    spill: Option<Spill>,
+    /// Whether changes got lost on their way to the WAL, so that no savepoint
+    /// helps.
+    pub(crate) lost: bool,
+    pub(crate) spill: Option<Spill>,
+    /// The savepoints, the latest last.
+    pub(crate) layers: Vec<Layer>,
 }
 
 /// Where the changes of a transaction go when there are too many, and in the
 /// end.
 #[derive(Debug)]
-struct Spill {
+pub(crate) struct Spill {
     shared: Arc<Shared>,
     /// How many changed pages to keep in memory.
     limit: usize,
     /// After the last frame written. `None` before the first.
-    tail: Option<Tail>,
+    pub(crate) tail: Option<Tail>,
     /// Before the first frame written.
-    start: Option<Tail>,
+    pub(crate) start: Option<Tail>,
     /// Whether any was written over, so that the checksums are wrong.
-    overwritten: bool,
+    pub(crate) overwritten: bool,
     /// Where the newest version of each page that was written is.
-    written: BTreeMap<PageNumber, u64>,
+    pub(crate) written: BTreeMap<PageNumber, u64>,
     /// Pages that were written, or read back.
     cache: Cache,
 }
@@ -125,7 +131,9 @@ impl<S: Storage> Reader<S> {
             first_trunk: PageNumber::new(self.header().first_trunk),
             free_pages: self.header().free_pages,
             broken: false,
+            lost: false,
             spill: None,
+            layers: Vec::new(),
         })
     }
 }
@@ -138,6 +146,7 @@ impl<S: Storage> Changes<S> {
     ///
     /// When there is no such page, or it cannot be read.
     pub fn change(&mut self, number: PageNumber) -> Result<&mut [u8]> {
+        self.remember(number);
         let page = match self.changed.remove(&number) {
             Some(page) => page,
             None => self.page(number)?,
@@ -152,6 +161,7 @@ impl<S: Storage> Changes<S> {
         mut page: PageRef,
         edit: impl FnOnce(&mut [u8]) -> otf_sqldb_format::Result<()>,
     ) -> Result<()> {
+        self.remember(number);
         // The other holder, so that it need not be copied.
         self.changed.remove(&number);
         page.edit(edit)
@@ -178,6 +188,7 @@ impl<S: Storage> Changes<S> {
         }
         let size = |bytes| usize::try_from(bytes).map_err(|_| wrong("impossible size of a page"));
         let page = PageRef::new(vec![0; size(header.page_size)?], size(header.usable())?);
+        self.remember(number);
         self.changed.remove(&number);
         Ok(self.changed.entry(number).or_insert(page).change())
     }
@@ -207,6 +218,7 @@ impl<S: Storage> Changes<S> {
         if number.get() > self.base.pages() {
             self.renew(number)?;
         } else {
+            self.remember(number);
             self.changed.remove(&number);
         }
         Ok(())
@@ -231,10 +243,21 @@ impl<S: Storage> Changes<S> {
         self.changed.is_empty() && written.is_none_or(BTreeMap::is_empty)
     }
 
-    /// Moves the changed pages to the WAL if there are too many.
+    /// Moves the changed pages to the WAL if there are too many. After a
+    /// savepoint only when there are far too many: it could not write over the
+    /// frames from before, and one is set for each statement.
     pub(crate) fn spill_if_large(&mut self) -> Result<()> {
+        self.spill_over(if self.layers.is_empty() { 1 } else { 2 })
+    }
+
+    /// Moves them if they take more than `times` as much as they may.
+    pub(crate) fn spill_over(&mut self, times: usize) -> Result<()> {
         match &self.spill {
-            Some(spill) if self.changed.len() > spill.limit => self.append(None),
+            Some(spill) if self.changed.len() > spill.limit.saturating_mul(times) => {
+                let done = self.append(None);
+                self.lost |= done.is_err();
+                done
+            }
             _ => Ok(()),
         }
     }
@@ -243,6 +266,7 @@ impl<S: Storage> Changes<S> {
     /// and where each page is.
     pub(crate) fn finish(&mut self) -> Result<(Tail, BTreeMap<PageNumber, u64>)> {
         let unready = Error::Unsupported("committing outside a transaction");
+        self.layers.clear();
         let before = match &self.spill {
             Some(spill) => match &spill.tail {
                 Some(tail) => tail.clone(),
@@ -272,8 +296,16 @@ impl<S: Storage> Changes<S> {
     ///
     /// A page that this transaction wrote before is written over its old frame,
     /// or the WAL would grow without end. Until the commit, no one reads these
-    /// frames, so their checksums can wait for it.
+    /// frames, so their checksums can wait for it. But a savepoint needs those
+    /// from before it.
     fn append(&mut self, commit: Option<u32>) -> Result<()> {
+        if !self.layers.is_empty() {
+            for number in self.changed.keys().copied().collect::<Vec<_>>() {
+                self.remember(number);
+            }
+        }
+        let layer = self.layers.last().and_then(|layer| layer.tail.as_ref());
+        let floor = layer.map_or(0, |tail| tail.at);
         let Some(spill) = &mut self.spill else {
             return Ok(());
         };
@@ -287,9 +319,10 @@ impl<S: Storage> Changes<S> {
         // The commit is marked on the last frame of all, so on a new one.
         let last = changed.last_key_value().map(|(number, _)| *number);
         let last = last.filter(|_| commit.is_some());
-        let (old, new): (Vec<_>, Vec<_>) = changed
-            .iter()
-            .partition(|(number, _)| Some(**number) != last && spill.written.contains_key(number));
+        let (old, new): (Vec<_>, Vec<_>) = changed.iter().partition(|(number, _)| {
+            let written = spill.written.get(number);
+            Some(**number) != last && written.is_some_and(|at| *at >= floor)
+        });
         for (number, page) in old {
             if let Some(at) = spill.written.get(number) {
                 storage.write(Role::Wal, *at, page.whole())?;

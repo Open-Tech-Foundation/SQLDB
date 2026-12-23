@@ -92,3 +92,6 @@ versioning: [SemVer](https://semver.org/).
 - `tsr referee:read` and `tsr referee:read:all`, which read whole databases with
   SQLDB and compare every table and index with SQLite.
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.
+- `Changes::savepoint`, `roll_back` and `release`: a transaction can undo a part of
+  what it did, also after a change that failed halfway.
+

@@ -45,6 +45,38 @@ pub struct Cursor<'r, S> {
     loads: u32,
 }
 
+/// A [`Cursor`] without its database, so that this can be changed meanwhile. The
+/// place is only good in a tree that did not change.
+#[derive(Debug)]
+pub struct Resting {
+    root: PageNumber,
+    tree: Tree,
+    path: Vec<Level>,
+    direction: Direction,
+    loads: u32,
+}
+
+impl Resting {
+    /// Puts it back where it was.
+    pub fn on<S: Source>(self, source: &S) -> Cursor<'_, S> {
+        let Self {
+            root,
+            tree,
+            path,
+            direction,
+            loads,
+        } = self;
+        Cursor {
+            source,
+            root,
+            tree,
+            path,
+            direction,
+            loads,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Level {
     pub(crate) number: PageNumber,
@@ -100,6 +132,26 @@ impl<'r, S: Source> Cursor<'r, S> {
             path: Vec::new(),
             direction: Direction::Forward,
             loads: 0,
+        }
+    }
+
+    /// Lets go of the database.
+    #[must_use]
+    pub fn rest(self) -> Resting {
+        let Self {
+            root,
+            tree,
+            path,
+            direction,
+            loads,
+            ..
+        } = self;
+        Resting {
+            root,
+            tree,
+            path,
+            direction,
+            loads,
         }
     }
 

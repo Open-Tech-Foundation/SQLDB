@@ -17,14 +17,16 @@ mod journal;
 mod log;
 mod memory;
 mod reader;
+mod savepoint;
 mod set;
 mod storage;
 
 pub use cache::PageRef;
 pub use changes::Changes;
 pub use check::Problem;
-pub use cursor::Cursor;
+pub use cursor::{Cursor, Resting};
 pub use database::{Database, Durability, Options, Transaction};
 pub use memory::MemoryStorage;
 pub use reader::{Reader, Source};
+pub use savepoint::Savepoint;
 pub use storage::{Error, Lock, LockMode, Result, Role, Storage};

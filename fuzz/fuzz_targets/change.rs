@@ -31,8 +31,27 @@ fuzz_target!(|bytes: &[u8]| {
         }
     }
     let steps = bytes.get(reader.pages() as usize * size..).unwrap_or(&[]);
+    let mut points = Vec::new();
     for step in steps.chunks_exact(4).take(200) {
         let [what, tree, n, long] = *step else { return };
+        if what & 0x38 == 0x38 {
+            match points.get(usize::from(tree)).cloned() {
+                None => match changes.savepoint() {
+                    Ok(point) => points.push((point, rows.clone())),
+                    Err(error) => assert!(!sound, "{error}"),
+                },
+                Some((point, before)) if n < 128 => {
+                    changes.roll_back(point).unwrap();
+                    rows = before;
+                    points.truncate(usize::from(tree) + 1);
+                }
+                Some((point, _)) => {
+                    changes.release(point).unwrap();
+                    points.truncate(usize::from(tree));
+                }
+            }
+            continue;
+        }
         let numbered = PageNumber::new(u32::from(tree) + 1).unwrap();
         // Also trees that are none, in a file that is damaged anyway.
         let (root, table) = match trees.get(usize::from(tree) % trees.len().max(1)) {

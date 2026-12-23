@@ -10,13 +10,14 @@
     clippy::arithmetic_side_effects
 )]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use otf_sqldb_format::{PageNumber, Record, Value, WalHeader, write_record};
 use otf_sqldb_storage::{
     Cursor, Database, Durability, Error, Lock, LockMode, MemoryStorage, Options, Reader, Result,
-    Role, Source, Storage, Transaction,
+    Role, Savepoint, Source, Storage, Transaction,
 };
 
 mod common;
@@ -688,4 +689,115 @@ fn a_large_transaction_writes_over_its_own_frames() {
     drop(database);
     let database = Database::open(file.another(), options(|_| ())).unwrap();
     assert_eq!(rows(&database.read()), found);
+}
+
+/// What a table holds, row by row, and a way back to it.
+type Marked = (Savepoint, BTreeMap<i64, i64>);
+
+#[test]
+fn savepoints_against_a_model() {
+    for seed in 1..=40_u64 {
+        let mut next = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = move |below: u64| {
+            next ^= next << 13;
+            next ^= next >> 7;
+            next ^= next << 17;
+            (next >> 8) % below
+        };
+        let file = MemoryStorage::new();
+        // From one that spills all the time to one that never does.
+        let cache = [2, 6, 40, 4000][seed as usize % 4] * 512;
+        let small = options(|options| options.cache = cache);
+        let database = Database::open(file.another(), small).unwrap();
+        let mut committed = BTreeMap::new();
+        for _ in 0..4 {
+            let mut transaction = database.write(NOW).unwrap();
+            let mut model = committed.clone();
+            let mut points: Vec<Marked> = Vec::new();
+            for step in 0..300 {
+                let row = random(150) as i64;
+                match random(12) {
+                    0 | 1 if points.len() < 6 => {
+                        points.push((transaction.savepoint().unwrap(), model.clone()));
+                    }
+                    2 if !points.is_empty() => {
+                        let at = random(points.len() as u64) as usize;
+                        transaction.roll_back(points[at].0).unwrap();
+                        model.clone_from(&points[at].1);
+                        points.truncate(at + 1);
+                    }
+                    3 if !points.is_empty() => {
+                        let at = random(points.len() as u64) as usize;
+                        transaction.release(points[at].0).unwrap();
+                        points.truncate(at);
+                    }
+                    4 | 5 => {
+                        transaction.remove_row(PageNumber::MIN, row).unwrap();
+                        model.remove(&row);
+                    }
+                    _ => {
+                        let size = if random(9) == 0 { 1500 } else { 70 };
+                        put(&mut transaction, row, step, size);
+                        model.insert(row, step);
+                    }
+                }
+                if step % 37 == 0 {
+                    let found: BTreeMap<_, _> = rows(&*transaction).into_iter().collect();
+                    assert_eq!(found, model, "{seed} {step}");
+                }
+            }
+            if random(4) == 0 {
+                continue;
+            }
+            transaction.commit().unwrap();
+            committed = model;
+            let reader = database.read();
+            assert_eq!(
+                rows(&reader).into_iter().collect::<BTreeMap<_, _>>(),
+                committed
+            );
+            assert_eq!(reader.check(3).unwrap(), [], "{seed}");
+        }
+        // As after a crash: only the WAL tells.
+        drop(database);
+        let database = Database::open(file.another(), options(|_| ())).unwrap();
+        let found: BTreeMap<_, _> = rows(&database.read()).into_iter().collect();
+        assert_eq!(found, committed, "{seed}");
+        assert_eq!(database.read().check(3).unwrap(), []);
+    }
+}
+
+#[test]
+fn savepoints_that_are_gone() {
+    let database = Database::open(MemoryStorage::new(), options(|_| ())).unwrap();
+    let mut transaction = database.write(NOW).unwrap();
+    let first = transaction.savepoint().unwrap();
+    let second = transaction.savepoint().unwrap();
+    transaction.roll_back(first).unwrap();
+    assert!(transaction.roll_back(second).is_err());
+    assert!(transaction.release(second).is_err());
+    transaction.release(first).unwrap();
+    assert!(transaction.roll_back(first).is_err());
+    put(&mut transaction, 1, 1, 10);
+    transaction.commit().unwrap();
+    assert_eq!(rows(&database.read()), [(1, 1)]);
+}
+
+/// A statement at a time, each with a savepoint, as the engine does.
+#[test]
+fn a_savepoint_for_each_change_does_not_grow_the_wal() {
+    let file = MemoryStorage::new();
+    let small = options(|options| options.cache = 8 * 512);
+    let database = Database::open(file.another(), small).unwrap();
+    commit(&database, 1, 1);
+    let mut transaction = database.write(NOW).unwrap();
+    for step in 0..4000 {
+        let point = transaction.savepoint().unwrap();
+        put(&mut transaction, step * 77 % 401, step, 60);
+        transaction.release(point).unwrap();
+    }
+    transaction.commit().unwrap();
+    let frames = file.size(Role::Wal).unwrap().unwrap() / (512 + 24);
+    let pages = u64::from(database.read().pages());
+    assert!(frames <= 3 * pages, "{frames} frames, {pages} pages");
 }

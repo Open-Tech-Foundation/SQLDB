@@ -100,12 +100,15 @@ These rules make the guarantees of SPEC §6.2 hold.
 - A root keeps its page number while its tree grows and shrinks.
 - What a page held is not written when it becomes free. A page taken from the
   freelist starts as zeros.
-- A change that fails halfway leaves its transaction unusable, so a half-changed
-  tree cannot be committed.
+- A change that fails halfway leaves its transaction unusable until it goes back to
+  a savepoint, so a half-changed tree cannot be committed.
 - The page cache is bounded and evicts by the S3-FIFO rules: a page must be used
   again soon after it was read to stay, so one full table scan does not empty it.
 - A page in memory is shared and never changed. A transaction copies those it
   changes, so nobody else sees a half-done change and undoing one is dropping it.
+- A savepoint (`savepoint.rs`) remembers what each page was before it first changed
+  after that. Going back restores those and the end of the WAL. Frames from before
+  the latest savepoint are not written over while it is there.
 - Page 1 and the lock-byte page (at 1 GiB) have their special cases tested by
   name.
 

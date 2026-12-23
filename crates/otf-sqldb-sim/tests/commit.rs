@@ -137,16 +137,37 @@ fn workload(
                 1 + rng.index(5)
             };
             for _ in 0..many {
-                let row = i64::try_from(rng.below(60)).unwrap();
-                if rng.percent(30) {
-                    transaction.remove_row(ROOT, row)?;
-                    next.remove(&row);
-                } else {
-                    let value = i64::try_from(step).unwrap();
-                    let large = if rng.percent(10) { 5000 } else { 200 };
-                    let size = rng.index(large);
-                    transaction.put_row(ROOT, row, &record(value, size))?;
-                    next.insert(row, (value, size));
+                // As a statement does: whatever fails after this is undone.
+                let point = rng.percent(50).then(|| transaction.savepoint());
+                let point = point.transpose()?;
+                let before = point.map(|_| next.clone());
+                let mut change = |next: &mut State| -> Result<(), Error> {
+                    for _ in 0..1 + rng.index(3) {
+                        let row = i64::try_from(rng.below(60)).unwrap();
+                        if rng.percent(30) {
+                            transaction.remove_row(ROOT, row)?;
+                            next.remove(&row);
+                        } else {
+                            let value = i64::try_from(step).unwrap();
+                            let large = if rng.percent(10) { 5000 } else { 200 };
+                            let size = rng.index(large);
+                            transaction.put_row(ROOT, row, &record(value, size))?;
+                            next.insert(row, (value, size));
+                        }
+                    }
+                    Ok(())
+                };
+                let changed = change(&mut next);
+                let Some((point, before)) = point.zip(before) else {
+                    changed?;
+                    continue;
+                };
+                if changed.is_err() || rng.percent(30) {
+                    transaction.roll_back(point)?;
+                    next = before;
+                }
+                if rng.percent(70) {
+                    transaction.release(point)?;
                 }
             }
             if rng.percent(15) {
@@ -302,7 +323,7 @@ fn power_cuts_during_recovery() {
 fn failures_at_every_operation() {
     let count = |kind| {
         let sim = SimStorage::default();
-        workload(&sim, &mut vec![State::new()], 5, Durability::Full, 40);
+        workload(&sim, &mut vec![State::new()], 6, Durability::Full, 40);
         sim.faults.count(kind)
     };
     let mut faults = Vec::new();
@@ -336,7 +357,7 @@ fn failures_at_every_operation() {
                     let sim = SimStorage::default();
                     sim.faults.plan(Some(*fault));
                     let mut states = vec![State::new()];
-                    workload(&sim, &mut states, 5, Durability::Full, 40);
+                    workload(&sim, &mut states, 6, Durability::Full, 40);
                     let log = sim.log();
                     let mut disk = Disk::default();
                     let mut mark = 0;
