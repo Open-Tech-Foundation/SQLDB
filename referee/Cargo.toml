@@ -29,7 +29,7 @@ otf-sqldb-os = { path = "../crates/otf-sqldb-os" }
 otf-sqldb-storage = { path = "../crates/otf-sqldb-storage" }
 otf-sqldb-syntax = { path = "../crates/otf-sqldb-syntax" }
 # SQLite itself, compiled in, so every machine compares with the same version.
-rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks", "limits"] }
 # The SQL Logic Test corpus records long results as MD5.
 md-5 = "0.11"
 # The same version and features as ES-Runtime.

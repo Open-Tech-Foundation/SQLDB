@@ -106,4 +106,7 @@ versioning: [SemVer](https://semver.org/).
 - `tsr fuzz`, which fuzzes each parser, and cursors on any bytes as a database.
 - `Changes::savepoint`, `roll_back` and `release`: a transaction can undo a part of
   what it did, also after a change that failed halfway.
+- The core, maths and date functions, with `format()` and `strftime()`, and
+  `CURRENT_TIMESTAMP` and its like. `Options::host` gives the clock, the time zone and
+  the randomness.
 

@@ -35,8 +35,8 @@ mod rows;
 pub use connection::{Connection, Interrupt, Mode, Transaction};
 pub use options::Options;
 pub use otf_sqldb_engine::{
-    Access, Action, AllowAll, Constraint, ConstraintKind, Error, ErrorCode, ErrorKind, Inside,
-    NoSchemaChanges, OwnedValue as Value, Policy, ReadOnly, Result,
+    Access, Action, AllowAll, Constraint, ConstraintKind, Error, ErrorCode, ErrorKind, Host,
+    Inside, NoSchemaChanges, OwnedValue as Value, Policy, ReadOnly, Result, System,
 };
 pub use otf_sqldb_storage::{
     Durability, Lock, LockMode, MemoryStorage, Options as StorageOptions, Role, Storage,

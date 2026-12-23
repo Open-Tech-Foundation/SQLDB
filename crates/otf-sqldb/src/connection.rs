@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use otf_sqldb_engine::{
-    ErrorKind, ForeignKeys, Later, Making, Program, QueryLimits, Schema, Undoes, change_schema,
-    check_later, compile, permit, resolve,
+    ErrorKind, ForeignKeys, Later, Making, Program, QueryLimits, Schema, Session, Undoes,
+    change_schema, check_later, compile, permit, resolve,
 };
 use otf_sqldb_format::{Header, PageNumber};
 use otf_sqldb_storage::{Changes, Database, Reader, Savepoint, Source, Storage};
@@ -307,6 +307,16 @@ impl<'d, S: Storage> Connection<'d, S> {
         Ok(())
     }
 
+    /// What the functions of a statement can ask for.
+    fn session(&self) -> Session<'d> {
+        Session {
+            host: Some(&*self.options.host),
+            changes: self.changes,
+            total_changes: self.total_changes,
+            last_insert_rowid: self.last_insert_rowid,
+        }
+    }
+
     fn limits(&self) -> QueryLimits {
         QueryLimits {
             foreign_keys: match (self.foreign_keys, self.defer_foreign_keys) {
@@ -351,6 +361,7 @@ impl<'d, S: Storage> Connection<'d, S> {
     /// The rows of the program that was compiled last.
     fn rows(&mut self) -> Result<Rows<'_, S>> {
         let limits = self.options.running;
+        let session = self.session();
         let program = &self.program;
         let (parameters, stop) = (&*self.parameters, Some(&*self.stop as &dyn Fn() -> bool));
         let alone = self.begun.is_none();
@@ -361,19 +372,31 @@ impl<'d, S: Storage> Connection<'d, S> {
                 State::Reading(reader) => reader,
                 _ => self.database.read(),
             };
-            Running::Alone(program.run_on(reader, parameters, limits, stop))
+            Running::Alone(
+                program
+                    .run_on(reader, parameters, limits, stop)
+                    .within(session),
+            )
         } else {
             match &self.state {
                 State::Nothing => {
                     let reader = self.database.read();
-                    Running::Alone(program.run_on(reader, parameters, limits, stop))
+                    Running::Alone(
+                        program
+                            .run_on(reader, parameters, limits, stop)
+                            .within(session),
+                    )
                 }
-                State::Reading(reader) => {
-                    Running::Reading(program.run_on(reader, parameters, limits, stop))
-                }
-                State::Writing(changes) => {
-                    Running::Writing(program.run_on(&***changes, parameters, limits, stop))
-                }
+                State::Reading(reader) => Running::Reading(
+                    program
+                        .run_on(reader, parameters, limits, stop)
+                        .within(session),
+                ),
+                State::Writing(changes) => Running::Writing(
+                    program
+                        .run_on(&***changes, parameters, limits, stop)
+                        .within(session),
+                ),
             }
         };
         Ok(Rows {
@@ -566,6 +589,7 @@ impl<'d, S: Storage> Connection<'d, S> {
     fn change_with(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<Done> {
         let schema = self.schema()?;
         let limits = self.limits();
+        let session = self.session();
         let policy = &*self.options.policy;
         let stop = Some(&*self.stop as &dyn Fn() -> bool);
         let State::Writing(changes) = &mut self.state else {
@@ -585,6 +609,7 @@ impl<'d, S: Storage> Connection<'d, S> {
                 strict_tables: self.options.strict_tables,
                 parameters,
                 stop,
+                session,
             };
             let made = change_schema(parsed, sql, &schema, changes, &making)?;
             let mut done = Done::default();
@@ -596,7 +621,9 @@ impl<'d, S: Storage> Connection<'d, S> {
         }
         let resolved = resolve(parsed, sql, &schema, policy, &limits)?;
         let program = compile(&resolved, &limits)?;
-        let mut rows = program.write(changes, parameters, self.options.running, stop);
+        let mut rows = program
+            .write(changes, parameters, self.options.running, stop)
+            .within(session);
         let end = loop {
             match rows.next() {
                 Ok(Some(_)) => {}

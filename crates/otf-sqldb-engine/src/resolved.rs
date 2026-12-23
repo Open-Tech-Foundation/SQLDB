@@ -151,7 +151,7 @@ pub enum Expr {
     /// `CAST(a AS type)`
     Cast(ExprId, Affinity),
     /// A function of its arguments. `a LIKE b` is `like(b, a)`.
-    Call(&'static Function, Vec<ExprId>),
+    Call(&'static Function, Vec<ExprId>, Fixed),
     /// A function of the rows of a group. Its [`Select`] lists it.
     Aggregate(Box<Aggregate>),
     /// A function of the rows of a window. Its [`Select`] lists it.
@@ -179,6 +179,21 @@ pub struct Window {
     pub partition_by: Vec<ExprId>,
     pub order_by: Vec<Order>,
     pub frame: Frame,
+}
+
+/// Where a function is called whose result must stay the same for the same row. There
+/// it may not ask for the time now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fixed {
+    /// It may be another each time.
+    #[default]
+    No,
+    /// In a `CHECK`.
+    Check,
+    /// In a generated column.
+    Generated,
+    /// In an index, or the condition of one.
+    Index,
 }
 
 /// Which rows around the current one the function sees.
@@ -947,7 +962,7 @@ impl Expr {
                 }
                 otherwise.iter().copied().for_each(visit);
             }
-            Self::Coalesce(values) | Self::Row(values) | Self::Call(_, values) => {
+            Self::Coalesce(values) | Self::Row(values) | Self::Call(_, values, _) => {
                 values.iter().copied().for_each(visit);
             }
             Self::Raise(_, message) => message.iter().copied().for_each(visit),

@@ -9,7 +9,7 @@ use otf_sqldb_syntax::Binary;
 use crate::affinity::Affinity;
 use crate::aggregate::Grouping;
 use crate::error::{Constraint, ErrorKind, Result};
-use crate::resolved::Comparison;
+use crate::resolved::{Comparison, Fixed};
 use crate::sort::{SortOrder, Sorting};
 use crate::value::OwnedValue;
 
@@ -101,6 +101,10 @@ pub(crate) enum Instruction {
         function: Builtin,
         first: Register,
         count: u32,
+        /// How `min` and `max` compare texts.
+        collation: Collation,
+        /// Where the result must not depend on the time.
+        fixed: Fixed,
         to: Register,
     },
 
@@ -567,13 +571,127 @@ pub(crate) struct SetOf {
     pub width: u32,
 }
 
-/// A function the machine calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Builtin {
-    /// Of a pattern, a text, and perhaps an escape.
-    Like,
-    Glob,
-    TypeOf,
+/// The functions the machine calls, by their names, and the fewest and most arguments
+/// each takes.
+macro_rules! builtins {
+    ($($own:ident: $($name:literal)|+, $least:literal, $most:expr;)*) => {
+        /// A function the machine calls.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub(crate) enum Builtin {
+            $($own,)*
+        }
+
+        impl Builtin {
+            /// All of them, by each name.
+            #[cfg(test)]
+            pub(crate) const ALL: &[(&str, Self)] = &[$($(($name, Self::$own),)+)*];
+
+            /// The function of that name, in lower case.
+            pub(crate) fn of(name: &str) -> Option<Self> {
+                match name {
+                    $($($name)|+ => Some(Self::$own),)*
+                    _ => None,
+                }
+            }
+
+            /// How many arguments it takes.
+            pub(crate) const fn takes(self) -> std::ops::RangeInclusive<u32> {
+                match self {
+                    $(Self::$own => $least..=$most,)*
+                }
+            }
+        }
+    };
+}
+
+const ANY: u32 = u32::MAX;
+
+builtins! {
+    Abs: "abs", 1, 1;
+    Acos: "acos", 1, 1;
+    Acosh: "acosh", 1, 1;
+    Asin: "asin", 1, 1;
+    Asinh: "asinh", 1, 1;
+    Atan: "atan", 1, 1;
+    Atan2: "atan2", 2, 2;
+    Atanh: "atanh", 1, 1;
+    Ceil: "ceil" | "ceiling", 1, 1;
+    Changes: "changes", 0, 0;
+    Char: "char", 0, ANY;
+    Concat: "concat", 1, ANY;
+    ConcatWith: "concat_ws", 2, ANY;
+    Cos: "cos", 1, 1;
+    Cosh: "cosh", 1, 1;
+    Date: "date", 0, ANY;
+    DateTime: "datetime", 0, ANY;
+    Degrees: "degrees", 1, 1;
+    Exp: "exp", 1, 1;
+    Floor: "floor", 1, 1;
+    Format: "format" | "printf", 0, ANY;
+    Glob: "glob", 2, 2;
+    Hex: "hex", 1, 1;
+    Instr: "instr", 2, 2;
+    JulianDay: "julianday", 0, ANY;
+    LastRowid: "last_insert_rowid", 0, 0;
+    LeftTrim: "ltrim", 1, 2;
+    Length: "length", 1, 1;
+    Like: "like", 2, 3;
+    Ln: "ln", 1, 1;
+    Log: "log", 1, 2;
+    Log10: "log10", 1, 1;
+    Log2: "log2", 1, 1;
+    Lower: "lower", 1, 1;
+    Max: "max", 2, ANY;
+    Min: "min", 2, ANY;
+    Mod: "mod", 2, 2;
+    OctetLength: "octet_length", 1, 1;
+    OwnVersion: "sqldb_version", 0, 0;
+    Pi: "pi", 0, 0;
+    Pow: "pow" | "power", 2, 2;
+    Quote: "quote", 1, 1;
+    Radians: "radians", 1, 1;
+    Random: "random", 0, 0;
+    RandomBlob: "randomblob", 1, 1;
+    Replace: "replace", 3, 3;
+    RightTrim: "rtrim", 1, 2;
+    Round: "round", 1, 2;
+    Sign: "sign", 1, 1;
+    Sin: "sin", 1, 1;
+    Sinh: "sinh", 1, 1;
+    Sqrt: "sqrt", 1, 1;
+    Strftime: "strftime", 0, ANY;
+    Substr: "substr" | "substring", 2, 3;
+    Tan: "tan", 1, 1;
+    Tanh: "tanh", 1, 1;
+    Time: "time", 0, ANY;
+    TimeDiff: "timediff", 2, 2;
+    TotalChanges: "total_changes", 0, 0;
+    Trim: "trim", 1, 2;
+    Trunc: "trunc", 1, 1;
+    TypeOf: "typeof", 1, 1;
+    Unhex: "unhex", 1, 2;
+    Unicode: "unicode", 1, 1;
+    Unistr: "unistr", 1, 1;
+    UnistrQuote: "unistr_quote", 1, 1;
+    UnixEpoch: "unixepoch", 0, ANY;
+    Upper: "upper", 1, 1;
+    Version: "sqlite_version", 0, 0;
+    ZeroBlob: "zeroblob", 1, 1;
+}
+
+impl Builtin {
+    /// Its name, for an error about the time.
+    pub(crate) fn time_name(self) -> &'static str {
+        match self {
+            Self::Date => "date",
+            Self::Time => "time",
+            Self::DateTime => "datetime",
+            Self::JulianDay => "julianday",
+            Self::UnixEpoch => "unixepoch",
+            Self::TimeDiff => "timediff",
+            _ => "strftime",
+        }
+    }
 }
 
 /// A compiled statement. It can run many times, against the schema it was compiled
@@ -716,14 +834,13 @@ impl Program {
                     function,
                     first,
                     count,
+                    collation: _,
+                    fixed: _,
                     to,
                 } => {
-                    let takes = match function {
-                        Builtin::Like => 2..=3,
-                        Builtin::Glob => 2..=2,
-                        Builtin::TypeOf => 1..=1,
-                    };
-                    takes.contains(count) && range(first, *count as usize) && register(to)
+                    function.takes().contains(count)
+                        && range(first, *count as usize)
+                        && register(to)
                 }
                 I::Jump { at } | I::Enter { at } => place(at),
                 I::JumpIfNull { value, at }
@@ -1134,6 +1251,8 @@ mod tests {
                 function: Builtin::Glob,
                 first: 0,
                 count: 2,
+                collation: Collation::Binary,
+                fixed: Fixed::No,
                 to: 0,
             },
             I::Column {
@@ -1186,18 +1305,24 @@ mod tests {
                 function: Builtin::Glob,
                 first: 1,
                 count: 2,
+                collation: Collation::Binary,
+                fixed: Fixed::No,
                 to: 0,
             },
             I::Call {
                 function: Builtin::Glob,
                 first: 0,
                 count: 1,
+                collation: Collation::Binary,
+                fixed: Fixed::No,
                 to: 0,
             },
             I::Call {
                 function: Builtin::TypeOf,
                 first: u32::MAX,
                 count: 1,
+                collation: Collation::Binary,
+                fixed: Fixed::No,
                 to: 0,
             },
             I::Jump { at: 2 },

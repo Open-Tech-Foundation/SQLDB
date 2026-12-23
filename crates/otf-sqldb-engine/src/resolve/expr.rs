@@ -198,7 +198,8 @@ impl<'a> Resolver<'a> {
                     }
                 };
                 let function = self.function(context, id, name, written.len())?;
-                let call = Expr::Call(function, self.scalars(context, &written).await?);
+                let values = self.scalars(context, &written).await?;
+                let call = Expr::Call(function, values, context.rule.fixed());
                 if !negated {
                     return self.push(call);
                 }
@@ -345,7 +346,7 @@ impl<'a> Resolver<'a> {
                 };
                 let function = self.function(context, id, name, 2)?;
                 let values = self.scalars(context, &[left, right]).await?;
-                return self.push(Expr::Call(function, values));
+                return self.push(Expr::Call(function, values, context.rule.fixed()));
             }
             _ => {
                 let left = self.scalar(context, left).await?;
@@ -470,7 +471,7 @@ impl<'a> Resolver<'a> {
                     );
                 }
             }
-            return self.push(Expr::Call(function, values));
+            return self.push(Expr::Call(function, values, context.rule.fixed()));
         }
 
         let window = call.over.is_some();

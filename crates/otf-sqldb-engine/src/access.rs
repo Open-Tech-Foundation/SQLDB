@@ -492,7 +492,7 @@ fn terms<'a>(
     while let Some(expr) = left.pop() {
         match resolved.expr(expr) {
             Expr::Binary(Binary::And, one, two) => left.extend([*two, *one]),
-            Expr::Call(function, arguments)
+            Expr::Call(function, arguments, _)
                 if matches!(function.name, "likely" | "unlikely" | "likelihood") =>
             {
                 left.extend(arguments.first());
@@ -673,7 +673,7 @@ fn constant(resolved: &Resolved, expr: ExprId, known: &Known<'_>) -> bool {
                 left.extend(value.iter().chain(otherwise));
                 left.extend(branches.iter().flat_map(|(when, then)| [*when, *then]));
             }
-            Expr::Call(function, arguments) if never_fails(function.name) => {
+            Expr::Call(function, arguments, _) if never_fails(function.name) => {
                 left.extend(arguments);
             }
             _ => return false,

@@ -25,8 +25,9 @@ pub struct Function {
     pub most: Option<usize>,
     /// What it works on.
     pub kind: FunctionKind,
-    /// Whether equal arguments always give equal results. `date()` and the like do
-    /// not: they can ask for the time.
+    /// Whether equal arguments always give equal results. `date()` and the like do,
+    /// unless they are asked for the time now. Where that must not be, it is an error
+    /// when they run.
     pub deterministic: bool,
 }
 
@@ -93,8 +94,8 @@ static FUNCTIONS: &[Function] = &[
     scalar("cosh", 1, 1),
     aggregate("count", 0, 1),
     window("cume_dist", 0, 0),
-    varying(any("date", 0)),
-    varying(any("datetime", 0)),
+    any("date", 0),
+    any("datetime", 0),
     scalar("degrees", 1, 1),
     window("dense_rank", 0, 0),
     scalar("exp", 1, 1),
@@ -138,7 +139,7 @@ static FUNCTIONS: &[Function] = &[
     any("jsonb_remove", 0),
     any("jsonb_replace", 0),
     any("jsonb_set", 0),
-    varying(any("julianday", 0)),
+    any("julianday", 0),
     window("lag", 1, 3),
     varying(scalar("last_insert_rowid", 0, 0)),
     window("last_value", 1, 1),
@@ -179,17 +180,18 @@ static FUNCTIONS: &[Function] = &[
     scalar("sign", 1, 1),
     scalar("sin", 1, 1),
     scalar("sinh", 1, 1),
+    varying(scalar("sqldb_version", 0, 0)),
     varying(scalar("sqlite_version", 0, 0)),
     scalar("sqrt", 1, 1),
-    varying(any("strftime", 0)),
+    any("strftime", 0),
     aggregate("string_agg", 2, 2),
     scalar("substr", 2, 3),
     scalar("substring", 2, 3),
     aggregate("sum", 1, 1),
     scalar("tan", 1, 1),
     scalar("tanh", 1, 1),
-    varying(any("time", 0)),
-    varying(scalar("timediff", 2, 2)),
+    any("time", 0),
+    scalar("timediff", 2, 2),
     aggregate("total", 1, 1),
     varying(scalar("total_changes", 0, 0)),
     scalar("trim", 1, 2),
@@ -199,7 +201,7 @@ static FUNCTIONS: &[Function] = &[
     scalar("unicode", 1, 1),
     scalar("unistr", 1, 1),
     scalar("unistr_quote", 1, 1),
-    varying(any("unixepoch", 0)),
+    any("unixepoch", 0),
     scalar("unlikely", 1, 1),
     scalar("upper", 1, 1),
     scalar("zeroblob", 1, 1),
@@ -244,6 +246,22 @@ impl Function {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::program::Builtin;
+
+    /// The machine takes the same numbers of arguments, and there are no more of them.
+    #[test]
+    fn the_machine_has_them_as_they_are_here() {
+        for (name, builtin) in Builtin::ALL {
+            assert_eq!(Builtin::of(name), Some(*builtin));
+            let takes = builtin.takes();
+            let own = |own: &&Function| {
+                let count = |count: usize| u32::try_from(count).unwrap();
+                let most = own.most.map_or(u32::MAX, count);
+                own.name == *name && takes == (count(own.least)..=most)
+            };
+            assert!(FUNCTIONS.iter().any(|function| own(&function)), "{name}");
+        }
+    }
 
     #[test]
     fn functions_are_in_the_order_they_are_searched() {

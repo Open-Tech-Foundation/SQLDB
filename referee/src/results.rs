@@ -7,15 +7,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use otf_sqldb_engine::{
-    AllowAll, ErrorKind, OwnedValue, Planner, QueryLimits, RunLimits, Schema, compile_with, resolve,
+    AllowAll, ErrorKind, Host, OwnedValue, Planner, QueryLimits, RunLimits, Schema, Session,
+    compile_with, resolve,
 };
 use otf_sqldb_sim::Rng;
 use otf_sqldb_storage::{MemoryStorage, Reader};
 use otf_sqldb_syntax::{Options, parse};
 use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::types::{Value, ValueRef};
 use rusqlite::{Connection, ffi};
 
+use crate::functions;
 use crate::joined::Joined;
 use crate::schema;
 
@@ -204,7 +207,7 @@ impl Writer {
         }
         let depth = depth - 1;
         let one = self.expression(depth);
-        match self.rng.below(28) {
+        match self.rng.below(30) {
             0..=4 => {
                 let operator =
                     self.one(&["+", "-", "*", "/", "%", "&", "|", "<<", ">>", "||", "||"]);
@@ -294,6 +297,17 @@ impl Writer {
                     _ => "",
                 };
                 format!("({one} {not}LIKE {pattern}{escape})")
+            }
+            27 | 28 => {
+                let mut rng = self.rng.clone();
+                let call = functions::call(&mut rng, &mut |rng| {
+                    self.rng.clone_from(rng);
+                    let value = self.expression(depth.min(1));
+                    rng.clone_from(&self.rng);
+                    value
+                });
+                self.rng = rng;
+                call
             }
             _ => format!("({one} GLOB {})", self.pattern("*?*[]^-")),
         }
@@ -687,6 +701,9 @@ const MOST: u64 = 5_000;
 /// How many times as many SQLDB may.
 const TIMES: u64 = 10;
 
+/// The longest value for both, in bytes.
+const LONGEST: usize = 1_000_000;
+
 /// What was compared.
 #[derive(Debug, Default)]
 pub struct Summary {
@@ -778,6 +795,21 @@ pub struct Table {
     schema: Schema,
 }
 
+/// The time never comes from here: SQLite would have another.
+impl Host for Table {
+    fn now(&self) -> Option<i64> {
+        None
+    }
+
+    fn local_offset(&self, at: i64) -> Option<i64> {
+        self.offset(at)
+    }
+
+    fn random(&self, _: &mut [u8]) -> bool {
+        false
+    }
+}
+
 impl Table {
     /// Makes a database in a directory with these statements, those that work.
     ///
@@ -807,6 +839,9 @@ impl Table {
         connection
             .set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
             .map_err(|error| error.to_string())?;
+        connection
+            .set_limit(Limit::SQLITE_LIMIT_LENGTH, i32::try_from(LONGEST).unwrap())
+            .map_err(|error| error.to_string())?;
         let reader = schema::open(&path)?;
         let schema = schema::read(&reader)?;
         Ok(Self {
@@ -815,6 +850,13 @@ impl Table {
             reader,
             schema,
         })
+    }
+
+    /// How far local time is ahead, as SQLite knows it.
+    fn offset(&self, at: i64) -> Option<i64> {
+        let sql = "SELECT CAST(strftime('%s', ?1, 'unixepoch', 'localtime') AS INTEGER) - ?1";
+        let mut statement = self.connection.prepare_cached(sql).ok()?;
+        statement.query_row([at], |row| row.get(0)).ok()
     }
 
     /// Our rows, and whether they were looked up.
@@ -834,9 +876,15 @@ impl Table {
         let given = parameters().map(|(ours, _)| ours);
         let limits = RunLimits {
             steps: Some(MOST * TIMES * 1000),
+            length: LONGEST,
             ..RunLimits::default()
         };
-        let mut running = program.run(&self.reader, &given, limits, None);
+        let session = Session {
+            host: Some(self),
+            ..Session::default()
+        };
+        let running = program.run(&self.reader, &given, limits, None);
+        let mut running = running.within(session);
         let mut rows = Vec::new();
         while let Some(row) = running.next()? {
             rows.push(row.iter().map(ours).collect());
@@ -1105,6 +1153,25 @@ pub fn these(directory: &Path, script: &str) -> Result<Summary, String> {
     Ok(summary)
 }
 
+/// Compares random calls of functions, without a table.
+///
+/// # Errors
+///
+/// When the empty database cannot be made.
+pub fn called(directory: &Path, seed: u64) -> Result<Summary, String> {
+    let mut rng = Rng::new(seed);
+    let table = Table::new(directory, &["CREATE TABLE t(a)".to_owned()])?;
+    let mut summary = Summary::default();
+    let mut other = |rng: &mut Rng| VALUES[rng.index(VALUES.len())].to_owned();
+    for _ in 0..1000 {
+        let query = format!("SELECT {}", functions::call(&mut rng, &mut other));
+        if let Err(what) = table.compare((&query, Defined::Order), &mut summary) {
+            summary.findings.push((query, what));
+        }
+    }
+    Ok(summary)
+}
+
 /// Compares random queries for a while.
 ///
 /// # Errors
@@ -1119,9 +1186,10 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         while Instant::now() < until && all.lock().unwrap().findings.len() < 50 {
             let seed = next.fetch_add(1, Ordering::Relaxed);
-            // One table and several take turns.
-            let found = match seed % 2 {
-                0 => round(&directory, seed)?,
+            // Functions alone, one table and several take turns.
+            let found = match seed % 5 {
+                0 => called(&directory, seed)?,
+                1 | 2 => round(&directory, seed)?,
                 _ => joined(&directory, seed)?,
             };
             let mut all = all.lock().unwrap();

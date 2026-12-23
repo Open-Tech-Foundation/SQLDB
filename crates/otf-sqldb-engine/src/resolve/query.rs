@@ -1020,7 +1020,7 @@ pub(super) fn same(out: &Resolved, left: ExprId, right: ExprId) -> bool {
             (Expr::Binary(left, ..), Expr::Binary(right, ..)) => left == right,
             (Expr::Collate(_, left), Expr::Collate(_, right)) => left == right,
             (Expr::Cast(_, left), Expr::Cast(_, right)) => left == right,
-            (Expr::Call(left, _), Expr::Call(right, _)) => std::ptr::eq(*left, *right),
+            (Expr::Call(left, ..), Expr::Call(right, ..)) => std::ptr::eq(*left, *right),
             (Expr::IsNull { negated: left, .. }, Expr::IsNull { negated: right, .. })
             | (Expr::Between { negated: left, .. }, Expr::Between { negated: right, .. })
             | (Expr::InList { negated: left, .. }, Expr::InList { negated: right, .. }) => {

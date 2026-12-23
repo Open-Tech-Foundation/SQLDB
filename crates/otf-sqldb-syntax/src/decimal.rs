@@ -171,10 +171,11 @@ pub fn scaled(digits: u64, exponent: i64) -> f64 {
     f64::from_bits(bits)
 }
 
-/// The first 18 digits of a real above 0, or 19, and the power of ten they are to be
-/// multiplied by.
+/// The first digits of a real above 0, and the power of ten they are to be multiplied
+/// by. `count` is how many, up to 18. It can be one more, and only the 18 are rounded.
 #[must_use]
-pub fn digits(real: f64) -> (u64, i64) {
+pub fn digits(real: f64, count: u8) -> (u64, i64) {
+    let count = i64::from(count.clamp(1, 18));
     let bits = real.to_bits();
     let fraction = bits & ((1 << 52) - 1);
     let exponent = i64::try_from(bits >> 52 & 0x7ff).unwrap_or(0);
@@ -184,12 +185,19 @@ pub fn digits(real: f64) -> (u64, i64) {
     } else {
         (fraction << 11 | 1 << 63, exponent.wrapping_sub(1086))
     };
-    let power = 17_i64.wrapping_sub(ten_from_two(exponent.wrapping_add(63)));
+    let power = count
+        .wrapping_sub(1)
+        .wrapping_sub(ten_from_two(exponent.wrapping_add(63)));
     let top = high(product(fraction, power_of_ten(power).0));
-    let shift = exponent.wrapping_add(two_from_ten(power)).wrapping_add(2);
-    let shift = u32::try_from(shift.wrapping_neg()).unwrap_or(0).min(63);
-    let top = top >> shift;
-    (top.wrapping_add(top << 1 & 2) >> 1, power.wrapping_neg())
+    let shift = exponent.wrapping_add(two_from_ten(power)).wrapping_add(1);
+    let right = |shift: i64| u32::try_from(shift.wrapping_neg()).unwrap_or(0).min(63);
+    let digits = if count == 18 {
+        let top = top >> right(shift.wrapping_add(1));
+        top.wrapping_add(top << 1 & 2) >> 1
+    } else {
+        top >> right(shift)
+    };
+    (digits, power.wrapping_neg())
 }
 
 #[cfg(test)]
@@ -234,7 +242,7 @@ mod tests {
         ];
         let reals = numbers().map(|bits| f64::from_bits(bits).abs());
         for real in reals.filter(|real| real.is_normal()).chain(edges) {
-            let (digits, exponent) = digits(real);
+            let (digits, exponent) = digits(real, 18);
             assert!(
                 (10_u64.pow(17)..10_u64.pow(19)).contains(&digits),
                 "{real:e}"

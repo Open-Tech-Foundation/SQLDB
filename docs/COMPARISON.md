@@ -25,7 +25,8 @@ was run or read on 2026-12-24; both others move on.
 | **Power cuts**, one at each write | nothing lost | nothing lost in 73,539 | nothing lost in about 19,900 |
 | **Files** that SQLite reads the same | — | all 6,823 | not measured |
 
-- SQLDB refuses 1,747 of those records for one missing function, `abs()`, and 5 because
+- SQLDB refuses 1,747 of those records for `abs()`, which it did not have
+  when this was measured, and 5 because
   they run for longer than the test allows. The rest is triggers, temporary tables and
   `REINDEX`.
 - To repeat them: `tsr sqldb:slt:all`, `referee:crash:sqldb` and `referee:read:all`, and
@@ -41,7 +42,7 @@ Each is used on a new database, and the measure is what SQLite gives. ✅ is the
 rows and errors, and — is an error. `tsr compare` runs them and writes these tables.
 
 <!-- features: written by `tsr compare` -->
-Of 53 features, SQLDB has 27 and Turso 43.
+Of 53 features, SQLDB has 33 and Turso 43.
 
 | Tables | SQLDB | Turso |
 |---|---|---|
@@ -88,13 +89,13 @@ Of 53 features, SQLDB has 27 and Turso 43.
 
 | Functions | SQLDB | Turso |
 |---|---|---|
-| Text: `length`, `substr`, `replace`, `trim`, `instr`, `upper` | — | ✅ |
-| Numbers: `abs`, `round`, `sign`, `min`, `max` | — | ✅ |
-| `coalesce`, `nullif`, `iif`, `typeof`, `quote`, `hex` | — | ✅ |
-| `printf` and `format` | — | ✅ |
+| Text: `length`, `substr`, `replace`, `trim`, `instr`, `upper` | ✅ | ✅ |
+| Numbers: `abs`, `round`, `sign`, `min`, `max` | ✅ | ✅ |
+| `coalesce`, `nullif`, `iif`, `typeof`, `quote`, `hex` | ✅ | ✅ |
+| `printf` and `format` | ✅ | ✅ |
 | `LIKE … ESCAPE` and `GLOB` | ✅ | ✅ |
-| Date and time | — | ✅ |
-| Maths | — | ✅ |
+| Date and time | ✅ | ✅ |
+| Maths | ✅ | ✅ |
 | JSON | — | ✅ |
 | Aggregates with an order (`group_concat(x ORDER BY y)`) | ✅ | — |
 

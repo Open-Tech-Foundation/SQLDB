@@ -4,9 +4,10 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use otf_sqldb_format::{Collation, Value};
-use otf_sqldb_syntax::{Binary, Scanned, scaled};
+use otf_sqldb_syntax::{Binary, Scanned};
 
 use crate::affinity::Affinity;
+use crate::real::write_real;
 use crate::resolved::Comparison;
 
 /// A value of its own, not part of a page.
@@ -78,7 +79,7 @@ fn scan_integer(text: &[u8]) -> (i64, Fit) {
 }
 
 /// The integer nearest to a real, toward zero.
-fn truncated(real: f64) -> i64 {
+pub(crate) fn truncated(real: f64) -> i64 {
     /// From here on SQLite takes the last integer.
     const LAST: f64 = 9_223_372_036_854_774_784.0;
     if real < -LAST {
@@ -95,7 +96,7 @@ fn truncated(real: f64) -> i64 {
 
 /// The real nearest to an integer.
 #[allow(clippy::cast_precision_loss)]
-fn real_of(integer: i64) -> f64 {
+pub(crate) fn real_of(integer: i64) -> f64 {
     integer as f64
 }
 
@@ -113,112 +114,6 @@ fn whole(real: f64, from_text: bool) -> Option<i64> {
         && !(from_text && integer == i64::MIN)
         && (integer != 0 || real.is_sign_positive());
     same.then_some(integer)
-}
-
-/// The text of a real: at most 17 digits, fewer if they say the same.
-pub(crate) fn write_real(real: f64) -> String {
-    if real.is_infinite() {
-        return if real > 0.0 { "Inf" } else { "-Inf" }.to_owned();
-    }
-    if real == 0.0 {
-        return "0.0".to_owned();
-    }
-    let size = real.abs();
-    let (number, power) = otf_sqldb_syntax::digits(size);
-    let mut digits: Vec<u8> = number.to_string().into_bytes();
-    for digit in &mut digits {
-        *digit = digit.wrapping_sub(b'0');
-    }
-    // Where the point stands, counted from the first digit.
-    let count = i64::try_from(digits.len()).unwrap_or(0);
-    let mut point = count.saturating_add(power);
-
-    let keep = |digits: &[u8], count: usize, more: u64| {
-        let digits = digits.iter().take(count);
-        let number = digits.fold(0_u64, |number, digit| {
-            number.saturating_mul(10).saturating_add(u64::from(*digit))
-        });
-        let below = point.saturating_sub(i64::try_from(count).unwrap_or(0));
-        scaled(number.saturating_add(more), below) == size
-    };
-    let is = |from: usize, to: usize, digit: u8| {
-        let part = digits.get(from..to).unwrap_or_default();
-        part.iter().all(|own| *own == digit)
-    };
-    let before = |end: usize, digit: u8| {
-        let part = digits.get(..end).unwrap_or_default();
-        part.iter()
-            .rposition(|own| *own != digit)
-            .map_or(0, |last| last.saturating_add(1))
-    };
-    let mut precision = 17;
-    if is(14, 16, 9) {
-        let count = before(14, 9);
-        if keep(&digits, count, 1) {
-            precision = count.saturating_add(1);
-        }
-    } else if point >= count || is(13, 16, 0) {
-        let count = before(13, 0);
-        if keep(&digits, count, 0) {
-            precision = count.saturating_add(1);
-        }
-    }
-    round(&mut digits, precision, &mut point);
-    while digits.len() > 1 && digits.last() == Some(&0) {
-        digits.pop();
-    }
-    let mut digits = digits
-        .iter()
-        .map(|digit| char::from(b'0'.wrapping_add(*digit)));
-    let mut text = String::new();
-    if real < 0.0 {
-        text.push('-');
-    }
-    let exponent = point.saturating_sub(1);
-    if !(-4..=16).contains(&exponent) {
-        text.push(digits.next().unwrap_or('0'));
-        text.push('.');
-        let rest: String = digits.collect();
-        text.push_str(if rest.is_empty() { "0" } else { &rest });
-        let sign = if exponent < 0 { '-' } else { '+' };
-        let exponent = exponent.unsigned_abs();
-        text.push_str(&format!("e{sign}{exponent:02}"));
-        return text;
-    }
-    if point <= 0 {
-        text.push_str("0.");
-        for _ in point..0 {
-            text.push('0');
-        }
-        text.extend(digits);
-        return text;
-    }
-    for _ in 0..point {
-        text.push(digits.next().unwrap_or('0'));
-    }
-    text.push('.');
-    let rest: String = digits.collect();
-    text.push_str(if rest.is_empty() { "0" } else { &rest });
-    text
-}
-
-/// Rounds to so many digits. Half goes up. A digit more in front moves the point.
-fn round(digits: &mut Vec<u8>, count: usize, point: &mut i64) {
-    let up = digits.get(count).is_some_and(|digit| *digit >= 5);
-    digits.truncate(count);
-    if !up {
-        return;
-    }
-    for digit in digits.iter_mut().rev() {
-        if *digit < 9 {
-            *digit = digit.saturating_add(1);
-            return;
-        }
-        *digit = 0;
-    }
-    digits.insert(0, 1);
-    digits.truncate(count);
-    *point = point.saturating_add(1);
 }
 
 impl From<Value<'_>> for OwnedValue {
@@ -341,7 +236,7 @@ impl OwnedValue {
     }
 
     /// As an integer, whatever it is.
-    fn integer(&self) -> i64 {
+    pub(crate) fn integer(&self) -> i64 {
         match self {
             Self::Null => 0,
             Self::Integer(value) => *value,

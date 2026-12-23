@@ -160,6 +160,16 @@ it, as SQLite does.
 *Accepted cost:* the stored SQL is not letter for letter what was typed. A tool that
 compares the two sees a difference. To be looked at again if an ORM objects.
 
+## D22: The host gives the clock, the time zone and the randomness
+2026-12-24. SQL can ask for the time now, for local time and for random bytes, and the
+library belongs to no runtime. `Host` is a trait for the three. What is there without
+asking uses the standard library only: the system's clock, no time zone, and random
+bytes from a keyed hash whose key comes from the system. Those are hard to guess, but
+nobody promises that, so a program that makes tokens in SQL brings its own.
+*Rejected:* a dependency for secure randomness or for time zones, which every user
+would carry; reading `/dev/urandom` or `/etc/localtime`, as the engine opens no file (D2).
+*Accepted cost:* `'localtime'` is an error until a host knows the zone.
+
 ---
 
 ## Open questions

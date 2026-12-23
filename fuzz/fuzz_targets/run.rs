@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use libfuzzer_sys::fuzz_target;
 use otf_sqldb_engine::{
-    AllowAll, ErrorKind, Limits, OwnedValue, QueryLimits, RunLimits, Schema, compile, resolve,
+    AllowAll, ErrorKind, Host, Limits, OwnedValue, QueryLimits, RunLimits, Schema, Session,
+    compile, resolve,
 };
 use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value, write_record};
 use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage, Reader};
@@ -86,6 +87,24 @@ static DATABASE: LazyLock<(Reader<MemoryStorage>, Schema)> = LazyLock::new(|| {
     (reader, schema)
 });
 
+struct Fixed;
+
+impl Host for Fixed {
+    fn now(&self) -> Option<i64> {
+        Some(1_700_000_000_123)
+    }
+
+    fn local_offset(&self, at: i64) -> Option<i64> {
+        // It changes, as with a summer time.
+        Some(if at & 1 << 24 == 0 { 12_600 } else { 16_200 })
+    }
+
+    fn random(&self, bytes: &mut [u8]) -> bool {
+        bytes.fill(0xa5);
+        true
+    }
+}
+
 fuzz_target!(|bytes: &[u8]| {
     let Ok(sql) = std::str::from_utf8(bytes) else {
         return;
@@ -113,7 +132,12 @@ fuzz_target!(|bytes: &[u8]| {
         asked.set(asked.get() + 1);
         false
     };
-    let mut rows = program.run(reader, &given, most, Some(&stop));
+    let session = Session {
+        host: Some(&Fixed),
+        ..Session::default()
+    };
+    let rows = program.run(reader, &given, most, Some(&stop));
+    let mut rows = rows.within(session);
     let failed = loop {
         match rows.next() {
             Ok(Some(row)) => {

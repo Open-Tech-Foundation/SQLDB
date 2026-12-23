@@ -1,3 +1,5 @@
 # SQLite as its own shell has it: with the maths functions, which are off in the library.
 [env]
 LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS"
+# A time zone with a summer time and half an hour, so that local time is tested.
+TZ = "XST-3:30XDT,M3.2.0,M11.1.0"

@@ -374,7 +374,7 @@ impl Writes {
         }
         if !ours.writes().is_empty() {
             for expr in ours.exprs() {
-                if let Expr::Call(function, _) = expr {
+                if let Expr::Call(function, ..) = expr {
                     own.calls.insert(format!("{}()", function.name));
                 }
             }

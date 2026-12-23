@@ -5,16 +5,19 @@ use std::fmt;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use otf_sqldb_format::{KeyPart, Places, Record};
+use otf_sqldb_format::{Collation, KeyPart, Places, Record};
 use otf_sqldb_storage::{Changes, Cursor, MemoryStorage, Reader, Resting, Source, Storage};
 use otf_sqldb_syntax::Binary;
 
 use crate::aggregate::Groups;
 use crate::error::{Error, ErrorKind, Result, Undoes, invalid};
+use crate::host::Session;
 use crate::pattern::{Wildcards, matches, single};
 use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
-use crate::resolved::Comparison;
+use crate::resolved::{Comparison, Fixed};
+use crate::scalar;
 use crate::sort::{Row as Kept, RowKey, Seen, Sorter, search, size};
+use crate::time::{self, Clock};
 use crate::value::{OwnedValue, arithmetic, joined};
 
 mod change;
@@ -191,6 +194,9 @@ pub struct Rows<'a, B> {
     parameters: &'a [OwnedValue],
     limits: RunLimits,
     stop: Option<Stop<'a>>,
+    session: Session<'a>,
+    /// The time, once it was asked for.
+    now: Option<i64>,
     at: Place,
     registers: Vec<Slot>,
     scans: Vec<Option<Scan>>,
@@ -296,6 +302,8 @@ impl Program {
             parameters,
             limits,
             stop,
+            session: Session::default(),
+            now: None,
             at: 0,
             registers: vec![Slot::default(); self.registers as usize],
             scans: (0..self.cursors).map(|_| None).collect(),
@@ -383,6 +391,15 @@ fn compare_rows(
 
 fn internal(what: &str) -> Error {
     ErrorKind::Internal(what.to_owned()).into()
+}
+
+impl<'a, B> Rows<'a, B> {
+    /// Tells the statement what its functions can ask for. Without this there is no
+    /// clock and no randomness, and nothing has changed.
+    #[must_use]
+    pub fn within(self, session: Session<'a>) -> Self {
+        Self { session, ..self }
+    }
 }
 
 impl<B: Base> Rows<'_, B> {
@@ -1510,6 +1527,8 @@ impl<B: Base> Rows<'_, B> {
                 function,
                 first,
                 count,
+                collation,
+                fixed,
                 to,
             } => {
                 let end = first.saturating_add(count);
@@ -1518,16 +1537,6 @@ impl<B: Base> Rows<'_, B> {
                 let mut arguments: Vec<_> =
                     arguments.iter().map(|slot| slot.value.clone()).collect();
                 match (function, &mut arguments[..]) {
-                    (Builtin::TypeOf, [value]) => {
-                        let name = match value {
-                            OwnedValue::Null => "null",
-                            OwnedValue::Integer(_) => "integer",
-                            OwnedValue::Real(_) => "real",
-                            OwnedValue::Text(_) => "text",
-                            OwnedValue::Blob(_) => "blob",
-                        };
-                        self.give(to, OwnedValue::text(name))
-                    }
                     (Builtin::Like, [pattern, text]) => {
                         self.matching(pattern, text, Wildcards::LIKE, to)
                     }
@@ -1544,11 +1553,75 @@ impl<B: Base> Rows<'_, B> {
                         let escape = escape.ok_or_else(|| invalid(why))?;
                         self.matching(pattern, text, Wildcards::escaped(escape), to)
                     }
-                    _ => Err(internal("arguments")),
+                    _ => {
+                        let value = self.called(function, &arguments, collation, fixed)?;
+                        self.set(to, value)
+                    }
                 }
             }
             _ => Err(internal("a calculation")),
         }
+    }
+
+    /// The result of a function.
+    fn called(
+        &mut self,
+        function: Builtin,
+        arguments: &[OwnedValue],
+        collation: Collation,
+        fixed: Fixed,
+    ) -> Result<OwnedValue> {
+        let number = |count: u64| OwnedValue::Integer(i64::try_from(count).unwrap_or(i64::MAX));
+        let size = arguments.iter().map(OwnedValue::size).sum();
+        self.spend(size)?;
+        let most = self.limits.length;
+        match function {
+            Builtin::Changes => Ok(number(self.session.changes)),
+            Builtin::TotalChanges => Ok(number(self.session.total_changes)),
+            Builtin::LastRowid => {
+                let own = self.inserted.unwrap_or(self.session.last_insert_rowid);
+                Ok(OwnedValue::Integer(own))
+            }
+            Builtin::Random => {
+                let mut bytes = [0; 8];
+                self.random(&mut bytes)?;
+                Ok(scalar::random(bytes))
+            }
+            Builtin::RandomBlob => {
+                let size = arguments.first().ok_or_else(|| internal("arguments"))?;
+                let size = scalar::random_size(size, most)?;
+                self.spend(size)?;
+                let mut bytes = vec![0; size];
+                self.random(&mut bytes)?;
+                Ok(OwnedValue::Blob(bytes.into()))
+            }
+            Builtin::Date
+            | Builtin::Time
+            | Builtin::DateTime
+            | Builtin::JulianDay
+            | Builtin::UnixEpoch
+            | Builtin::Strftime
+            | Builtin::TimeDiff => {
+                let mut clock = Clock {
+                    host: self.session.host,
+                    now: &mut self.now,
+                    name: function.time_name(),
+                    fixed,
+                };
+                time::call(function, arguments, most, &mut clock)
+            }
+            _ => scalar::call(function, arguments, collation, most, &mut |bytes| {
+                self.spend(bytes)
+            }),
+        }
+    }
+
+    fn random(&self, bytes: &mut [u8]) -> Result<()> {
+        if self.session.host.is_some_and(|host| host.random(bytes)) {
+            return Ok(());
+        }
+        let why = "random(): the program gives SQLDB no randomness";
+        Err(ErrorKind::Unsupported(why.into()).into())
     }
 
     fn pattern_fits(&self, pattern: &mut OwnedValue) -> Result<()> {

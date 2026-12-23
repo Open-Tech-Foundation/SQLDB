@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use otf_sqldb::{
-    Connection, Database, ErrorCode, MemoryStorage, Mode, NoSchemaChanges, Options, ReadOnly,
+    Connection, Database, ErrorCode, Host, MemoryStorage, Mode, NoSchemaChanges, Options, ReadOnly,
     Value, params,
 };
 use otf_sqldb_storage::{Reader, Source};
@@ -990,4 +990,60 @@ fn a_row_that_a_replaced_one_changes() {
     .unwrap();
     assert_eq!(rows(&mut conn, "SELECT * FROM l"), "A");
     sound(&storage);
+}
+
+#[test]
+fn functions_that_ask_the_connection() {
+    let (_storage, db) = new();
+    let mut conn = db.connect();
+    let counts = "SELECT changes(), total_changes(), last_insert_rowid()";
+    assert_eq!(rows(&mut conn, counts), "0 0 0");
+    conn.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, a, b DEFAULT CURRENT_TIMESTAMP, \
+             c DEFAULT (length(randomblob(16))));
+         INSERT INTO t (id, a) VALUES (5, 1), (9, 1)",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut conn, counts), "2 2 9");
+    // While it runs, the row that it has just inserted is the last.
+    conn.execute_script("INSERT INTO t (a) VALUES (0), (last_insert_rowid())")
+        .unwrap();
+    assert_eq!(rows(&mut conn, "SELECT a FROM t WHERE id > 9"), "0 | 10");
+    conn.execute_script("UPDATE t SET a = changes() + total_changes()")
+        .unwrap();
+    assert_eq!(rows(&mut conn, "SELECT DISTINCT a FROM t"), "6");
+    let made = "SELECT DISTINCT length(b), b > '2025', c FROM t";
+    assert_eq!(rows(&mut conn, made), "19 1 16");
+    // Another connection has done nothing.
+    assert_eq!(rows(&mut db.connect(), counts), "0 0 0");
+}
+
+#[test]
+fn the_host_of_the_options_is_asked() {
+    struct Fixed;
+    impl Host for Fixed {
+        fn now(&self) -> Option<i64> {
+            Some(-1000)
+        }
+        fn random(&self, _: &mut [u8]) -> bool {
+            false
+        }
+    }
+    let mut options = Options::default();
+    options.host = Arc::new(Fixed);
+    let (_storage, db) = database(options);
+    let mut conn = db.connect();
+    let now = "SELECT datetime('now')";
+    assert_eq!(rows(&mut conn, now), "1969-12-31 23:59:59");
+    // As a new table is filled, and in a transaction.
+    conn.execute_script(
+        "BEGIN; CREATE TABLE t AS SELECT date() AS d; CREATE INDEX i ON t(date(d))",
+    )
+    .unwrap();
+    assert_eq!(
+        rows(&mut conn, "SELECT d, date() FROM t"),
+        "1969-12-31 1969-12-31"
+    );
+    let why = error(&mut conn, "SELECT random()");
+    assert!(why.contains("no randomness"), "{why}");
 }

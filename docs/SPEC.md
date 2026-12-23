@@ -132,6 +132,7 @@ exactly.
 | In a `STRICT` table a row that is ignored for its row number may have a value of a wrong type | An error |
 | Without a free row number, `AUTOINCREMENT` undoes the whole transaction | Only the statement |
 | A replaced row's foreign keys can damage the indexes of the row that replaces it (RESEARCH §1.8) | Its foreign keys are checked, and its indexes are right |
+| `asinh`, `acosh` and `atanh` are those of the C library | Those of Rust; the last digits can differ |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates, whose stored SQL says `NOT NULL` for it; kept for existing ones |
 | The definition of a table made from a query is stored over several lines if it is long | Always on one line, with every name in quotes |
 
@@ -201,7 +202,9 @@ correlated ones included; `EXISTS`, `IN`; `GROUP BY`, `HAVING`, `DISTINCT`;
 | Maths | The set in SQLite's `lang_mathfunc` |
 | JSON | All `json_*` and `jsonb_*` functions, `->`, `->>`, `json_each`, `json_tree`, JSON5 input |
 
-`random()` and `randomblob()` use the host's secure generator. `lower()`,
+The host gives the clock, the time zone and the randomness (`Options::host`). Without
+one of its own, `random()` and `randomblob()` are not made for secrets, and
+`'localtime'` and `'utc'` are errors (D22). `lower()`,
 `upper()`, `NOCASE` and `LIKE` fold ASCII only, as in SQLite; full Unicode
 folding would change indexes on disk, so it comes as an extension.
 
@@ -418,7 +421,7 @@ tx.commit()?;
 - `conn.interrupt_handle()` cancels from another thread.
 - `db.backup(&mut writer)` streams a consistent copy, WAL included, while others
   read and write.
-- `Options`: limits, policy, codec, extensions, `strict_tables`, `read_only`,
+- `Options`: limits, policy, host, codec, extensions, `strict_tables`, `read_only`,
   cache size, `busy_timeout`.
 - **Errors** carry a stable code (`UniqueViolation`, `Busy`, `BusySnapshot`,
   `Corrupt`, `LimitExceeded`, `Unsupported`, …), the table, columns and

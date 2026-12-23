@@ -42,7 +42,7 @@ impl Wildcards {
 
 /// The next character, and where the one after it starts. SQLite's reading, which
 /// takes any bytes. `None` at the end.
-fn next(text: &[u8], at: usize) -> Option<(u32, usize)> {
+pub(crate) fn next(text: &[u8], at: usize) -> Option<(u32, usize)> {
     let first = *text.get(at)?;
     let mut at = at.saturating_add(1);
     let mut value = u32::from(match first {
@@ -65,7 +65,7 @@ fn next(text: &[u8], at: usize) -> Option<(u32, usize)> {
 }
 
 /// A text up to its first NUL, where SQLite stops.
-fn before_nul(text: &[u8]) -> &[u8] {
+pub(crate) fn before_nul(text: &[u8]) -> &[u8] {
     let end = text.iter().position(|byte| *byte == 0);
     text.get(..end.unwrap_or(text.len())).unwrap_or_default()
 }

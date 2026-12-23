@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use otf_sqldb_engine::{AllowAll, Limits, Policy, QueryLimits, RunLimits};
+use otf_sqldb_engine::{AllowAll, Host, Limits, Policy, QueryLimits, RunLimits, System};
 
 /// How a [`Database`](crate::Database) and its connections work.
 #[derive(Clone)]
@@ -12,6 +12,9 @@ pub struct Options {
     pub storage: otf_sqldb_storage::Options,
     /// Decides what statements may do.
     pub policy: Arc<dyn Policy + Send + Sync>,
+    /// The clock, the time zone and the randomness for SQL. What is there without
+    /// asking has no time zone, and is not made for secrets: see [`System`].
+    pub host: Arc<dyn Host + Send + Sync>,
     /// Whether foreign keys are looked after. `PRAGMA foreign_keys` changes it for one
     /// connection.
     pub foreign_keys: bool,
@@ -34,6 +37,7 @@ impl Default for Options {
         Self {
             storage: otf_sqldb_storage::Options::default(),
             policy: Arc::new(AllowAll),
+            host: Arc::new(System::default()),
             foreign_keys: true,
             strict_tables: false,
             busy_timeout: Duration::from_secs(5),

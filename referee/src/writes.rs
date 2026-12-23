@@ -466,8 +466,10 @@ impl Writer {
 
     fn condition(&mut self, columns: &[String]) -> String {
         let column = columns[self.rng.index(columns.len())].clone();
-        match self.rng.below(7) {
+        match self.rng.below(9) {
             0 => format!("{column} IS NOT NULL"),
+            7 => format!("length({column}) < 3"),
+            8 => format!("coalesce(date({column}), abs({column})) > 0"),
             1 => format!("{column} < 3"),
             2 => format!("{column} <> {}", self.value()),
             3 => format!("typeof({column}) <> 'text'"),

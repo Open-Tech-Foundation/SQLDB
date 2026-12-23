@@ -1,0 +1,68 @@
+SELECT substr('abc', 0), substr('abc', 0, 2), substr('abc', -2, 1), substr('abc', -5, 3), substr('abc', 2, -1), substr('abc', 4, -2)
+abc a b a a bc
+SELECT substr('héllo', 2, 2), substr(x'0102030405', -2), substr(12345, 2, 3), substr('abc', NULL), substr('abc', 1, NULL)
+él 2 bytes 234 NULL NULL
+SELECT substr('abc', -9223372036854775808, 9223372036854775807), substr('abc', 9223372036854775807, -9223372036854775807), substr(x'01', 1, -9223372036854775808)
+ab abc 0 bytes
+SELECT instr('héllo', 'l'), instr(x'68c3a96c', x'6c'), instr('', ''), instr(NULL, 'a'), instr('abc', x'63'), instr(12345, 34)
+3 4 1 NULL 3 3
+SELECT replace('aaa', 'aa', 'b'), replace('abc', '', 'x'), replace('abc', 'b', NULL), replace('abc', NULL, 1), replace(1.50, 1, 2)
+ba abc NULL NULL 2.5
+SELECT trim('  a '), ltrim('xxay', 'xy'), rtrim('xxay', 'xy'), trim('éaé', 'é'), trim('abc', ''), trim('abc', NULL)
+a ay xxa a abc NULL
+SELECT hex(NULL), hex(12.5), hex('é'), unhex('4g'), unhex('41 42', ' '), unhex('4 142', ' '), unhex('', NULL), unhex('')
+ 31322E35 C3A9 NULL 2 bytes NULL NULL 0 bytes
+SELECT unicode(''), unicode('é'), char(), char(65, 233, 1114112, -1, NULL), length(char(0)), unistr('\00e9\+01F600\U0001F601'), 1
+NULL 233  Aé��\0 0 é😀😁 1
+SELECT unistr('a\\b\0041')
+a\\bA
+SELECT unistr('\x')
+error: invalid Unicode escape
+SELECT length('é'), length(x'c3a9'), octet_length('é'), length(12.0), length(NULL), length(CAST(x'610062' AS TEXT))
+1 2 2 4 NULL 1
+SELECT quote('it''s'), quote(x'0aff'), quote(1.0), quote(9e999), quote(-9e999), quote(0.1), quote(NULL), unistr_quote('a' || char(10) || '\')
+\'it\'\'s\' X\'0AFF\' 1.0 9.0e+999 -9.0e+999 0.1 NULL unistr(\'a\\u000a\\\\\')
+SELECT concat(1, NULL, 'a'), concat_ws('-', 1, NULL, 2), concat_ws(NULL, 1), concat(NULL)
+1a 1-2 NULL 
+SELECT round(2.5), round(-2.5), round(1.005, 2), round(1e300, 5), round(4503599627370497.5), round(-0.4), round(5, -3), round('x'), round(NULL), round(1, NULL)
+3.0 -3.0 1.0 1e300 4503599627370498.0 0.0 5.0 0.0 NULL NULL
+SELECT abs(-9223372036854775808)
+error: integer overflow
+SELECT abs('-5'), abs('x'), abs(x'31'), abs(NULL), sign('x'), sign('-3'), sign(0.0), ceil(7), ceil('7.5'), floor(-7.5), trunc(-7.5)
+5.0 0.0 1.0 NULL NULL -1 0 7 8.0 -8.0 -7.0
+SELECT min(1, 'a', NULL), max(1, 'a', x'00'), min('B', 'a' COLLATE nocase), max('a' COLLATE nocase, 'A'), min('a' COLLATE nocase, 'A'), max(1, 1.0), min(1, 1.0)
+NULL 1 bytes a a A 1 1.0
+SELECT log(100), log(2, 8), log(1, 8), log(0.5, 8), log(-1), log(10, 0), ln(0), log2(8), sqrt(-1), pow(0, 0), pow(-8, 1.0 / 3), mod(5, 0), mod(-7, 3), acos(2), pi()
+2.0 3.0 NULL -3.0 NULL NULL NULL 3.0 NULL 1.0 NULL NULL -1.0 NULL 3.141592653589793
+SELECT format('%d|%5d|%-5d|%05d|%+d|% d|%,d', 1, 2, 3, 4, 5, 6, 1234567), format('%d', -9223372036854775808)
+1|    2|3    |00004|+5| 6|1,234,567 -9223372036854775808
+SELECT format('%x %X %#x %o %#o %u %r %r %r', 255, 255, 255, 8, 8, -1, 1, 12, 103), format('%p', -1)
+ff FF 0xff 10 010 18446744073709551615 1st 12th 103rd FFFFFFFFFFFFFFFF
+SELECT format('%f|%.2f|%e|%g|%G|%.0f|%#.0f|%!.20f|%!g', 1.5, 2.675, 12345.678, 1e-5, 1e20, 2.5, 2.5, 0.1, 100)
+1.500000|2.67|1.234568e+04|1e-05|1E+20|3|3.|0.1000000000000000056|100.0
+SELECT format('%s|%5s|%-5s|%.2s|%!.2s|%!5s|%c|%.3c|%5.2c', 'é', 'é', 'é', 'éa', 'éab', 'é', 'éa', 'xy', 'é')
+é|   é|é   |é|éa|    é|é|xxx|   éé
+SELECT format('%q|%Q|%w|%Q|%q|%#q|%#Q', 'it''s', 'it''s', 'a"b', NULL, NULL, 'a\', 'a' || char(1)), format('%j|%J|%J', 'a"', 'b\', NULL)
+it\'\'s|\'it\'\'s\'|a\"\"b|NULL|(NULL)|a\\\\|unistr(\'a\\u0001\') a\\\"|\"b\\\\\"|null
+SELECT format('%*d|%-*d|%.*f', 5, 1, 5, 2, 2, 3.14159), format('%*d', -5, 1), format('%d%%'), format('%'), format('a%yb'), format(NULL), format('')
+    1|2    |3.14 1     0% % a NULL 
+SELECT format('%f %f %05f', 9e999, -9e999, 9e999), format('%.3d', 5), format('%,.2f', 1234567.891), format('%n%s', 'a'), printf('%z', 1)
+Inf -Inf 9000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000.000000 005 1,234,567.89 a 1
+SELECT date('2024-01-31', '+1 month'), date('2024-01-31', '+1 month', 'floor'), date('2023-02-29'), date('2023-02-30', '+0 days'), date('2024-02-29', '+1 year', 'floor')
+2024-03-02 2024-02-29 2023-03-01 2023-03-02 2025-02-28
+SELECT datetime('2024-01-01T10:20:30.999Z'), datetime('2024-01-01 24:00'), datetime('2024-01-01 24:01'), datetime('10:20'), datetime('2024-01-01 10:20:30+05:30')
+2024-01-01 10:20:30 2024-01-02 00:00:00 NULL 2000-01-01 10:20:00 2024-01-01 04:50:30
+SELECT date(0), date(2460000.5), datetime(0, 'unixepoch'), datetime(1e10, 'auto'), datetime(-1, 'unixepoch'), date(5373484.5), date(-1), datetime(5373484.499999)
+-4713-11-24 2023-02-25 1970-01-01 00:00:00 2286-11-20 17:46:40 1969-12-31 23:59:59 NULL NULL 9999-12-31 23:59:59
+SELECT time('12:00', '+90 minutes'), time('12:00', '-13:00'), datetime('2024-03-01', '-0001-01-01 01:00:00'), date('2024-01-01', 'weekday 0'), date('2024-01-01', 'weekday -1')
+13:30:00 23:00:00 2023-01-30 23:00:00 2024-01-07 2024-01-01
+SELECT date('2024-05-15', 'start of month'), datetime('2024-05-15', 'end of year'), date('2024-05-15', 'start of year', '+1 day'), date('2024-05-15', 'start of week')
+2024-05-01 2024-12-31 23:59:59 2024-01-02 NULL
+SELECT julianday('2000-01-01 12:00'), unixepoch('1970-01-02'), unixepoch('2024-01-01 00:00:00.5', 'subsec'), datetime('2024-01-01 00:00:00.5', 'subsec'), unixepoch('-4713-11-24')
+2451545.0 86400 1704067200.5 2024-01-01 00:00:00.500 NULL
+SELECT strftime('%d %e %f %F %G %g %H %I %j %J %k %l %m %M %p %P %R %s %S %T %u %U %V %w %W %Y %%', '2024-12-30 15:04:05.678')
+30 30 05.678 2024-12-30 2025 25 15 03 365 2460675.127843495 15  3 12 04 PM pm 15:04 1735571045 05 15:04:05 1 52 01 1 53 2024 %
+SELECT strftime('%x', 0), strftime('%', 0), strftime('', 0), strftime(NULL, 0), strftime('a', NULL), strftime('%s', '2024-01-01', 'subsec'), strftime('%Y-%m', '-0001-05-06')
+NULL NULL  NULL NULL 1704067200.000 -0001-05
+SELECT timediff('2024-02-29', '2023-02-28 12:00'), timediff('2023-02-28 12:00', '2024-02-29'), timediff('2024-01-01', '2024-01-01'), timediff('x', 0)
++0001-00-00 12:00:00.000 -0001-00-00 12:00:00.000 +0000-00-00 00:00:00.000 NULL

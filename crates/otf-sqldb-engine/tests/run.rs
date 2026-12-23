@@ -381,9 +381,7 @@ fn what_is_missing_is_named() {
             "SELECT (SELECT sum(a) OVER () FROM t) FROM t",
             "window functions",
         ),
-        ("SELECT CURRENT_DATE", "the current time"),
         ("SELECT a -> 1 FROM t", "the function ->()"),
-        ("SELECT abs(a) FROM t", "the function abs()"),
         ("DELETE FROM t", "writing to generated columns"),
     ] {
         let error = program(&schema, sql).unwrap_err();

@@ -18,7 +18,7 @@ use otf_sqldb_syntax::{self as syntax, Name, Parsed, Statement, Tree};
 use crate::error::{Error, ErrorKind, Result};
 use crate::policy::{Access, Action, AllowAll, Inside, Policy};
 use crate::resolved::{
-    Expr, ExprId, FiredId, Join, Query, QueryId, Resolved, Source, SourceId, Write, WriteId,
+    Expr, ExprId, FiredId, Fixed, Join, Query, QueryId, Resolved, Source, SourceId, Write, WriteId,
     WriteKind,
 };
 use crate::schema::Schema;
@@ -286,6 +286,16 @@ impl Rule {
     /// Whether the value must be the same each time.
     fn is_fixed(self) -> bool {
         matches!(self, Self::Generated | Self::Index | Self::Filter)
+    }
+
+    /// What a function that can ask for the time is told.
+    fn fixed(self) -> Fixed {
+        match self {
+            Self::Free | Self::Default => Fixed::No,
+            Self::Check => Fixed::Check,
+            Self::Generated => Fixed::Generated,
+            Self::Index | Self::Filter => Fixed::Index,
+        }
     }
 }
 

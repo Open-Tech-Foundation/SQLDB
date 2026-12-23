@@ -162,6 +162,20 @@ for number, query in enumerate(
 ):
     seed("run", f"joined-{number}", query.encode())
 
+# A function by its number in `call.rs`, and arguments: `t` is a text.
+for number, (function, *arguments) in enumerate([
+    (2, "2024-02-30T12:34:56.789+05:30", "+1 month", "floor", "localtime"),
+    (2, "now", "start of year", "weekday 3", "-0001-02-03 04:05", "utc", "subsec"),
+    (2, "-1234567.89", "auto", "+12.5 hours", "-23:59:59.5"),
+    (3, "12:00", "ceiling", "end of month"),
+    (5, "%d %e %f %F %G %g %H %I %j %J %k %l %m %M %p %P %R %s %S %T %u %U %V %w %W %Y %%", "9999-12-31"),
+    (6, "2024-02-29 12:00", "2023-12-31"),
+    (7, "%-+ #!0,12.3lld|%05.1f|%!g|%e|%.*s|%q%Q%w%j%J|%c%r%x", "12", "3.5", "1e5", "7", "é", "'"),
+    (8, "héllo", "-3", "2"), (9, "aéb", "b"), (10, "aaa", "aa", "b"), (11, "xax", "x"),
+    (15, "41 4a", " "), (16, "\\0041\\+01F600\\\\"), (18, "2.675", "2"),
+]):
+    seed("call", str(number), bytes([function]) + b"\xfe".join(b"t" + a.encode() for a in arguments))
+
 # Scripts, each after the byte that says on which database it runs. 0 is a new one,
 # and others have tables from `script.rs`, with one byte of the file changed or not.
 for number, script in enumerate([

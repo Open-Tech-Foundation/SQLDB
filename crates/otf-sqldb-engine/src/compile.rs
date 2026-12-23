@@ -8,7 +8,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-use otf_sqldb_syntax::{Binary, Expr as Written, ExprId as WrittenId, Literal, Quote, Tree, Unary};
+use otf_sqldb_syntax::{
+    Binary, Expr as Written, ExprId as WrittenId, Literal, Now, Quote, Tree, Unary,
+};
 
 use crate::access::{Access, Edge, Equal, Planner, is_table, membership};
 use crate::affinity::Affinity;
@@ -18,8 +20,8 @@ use crate::program::{
 };
 use crate::resolve::QueryLimits;
 use crate::resolved::{
-    Comparison, Expr, ExprId, QueryId, Resolved, SourceId, SourceKind, TableExprs, collation,
-    unknown_collation,
+    Comparison, Expr, ExprId, Fixed, QueryId, Resolved, SourceId, SourceKind, TableExprs,
+    collation, unknown_collation,
 };
 use crate::sort::SortOrder;
 use crate::table::{Generated, Index, IndexPart, Indexed, Origin, Table, same_name};
@@ -1376,8 +1378,17 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             Expr::Coalesce(values) => self.first_value(values, row, to),
-            Expr::Call(function, arguments) => self.call(function.name, arguments, row, to),
-            Expr::Now(_) => Err(unsupported("the current time, for now")),
+            Expr::Call(function, arguments, fixed) => {
+                self.call(function.name, arguments, *fixed, row, to)
+            }
+            Expr::Now(now) => {
+                let name = match now {
+                    Now::Date => "date",
+                    Now::Time => "time",
+                    Now::Timestamp => "datetime",
+                };
+                self.call(name, &[], Fixed::No, row, to)
+            }
             Expr::InQuery {
                 negated,
                 value: inner,
@@ -1493,6 +1504,7 @@ impl<'a> Compiler<'a> {
         &mut self,
         name: &str,
         arguments: &[ExprId],
+        fixed: Fixed,
         row: Option<SourceId>,
         to: Register,
     ) -> Result<()> {
@@ -1561,10 +1573,8 @@ impl<'a> Compiler<'a> {
                 ]);
                 return Ok(());
             }
-            ("like", _) => Builtin::Like,
-            ("glob", _) => Builtin::Glob,
-            ("typeof", _) => Builtin::TypeOf,
-            _ => return Err(unsupported(format!("the function {name}(), for now"))),
+            _ => Builtin::of(name)
+                .ok_or_else(|| unsupported(format!("the function {name}(), for now")))?,
         };
         let first = self.take(arguments.len())?;
         let mut steps: Vec<_> = arguments
@@ -1577,6 +1587,8 @@ impl<'a> Compiler<'a> {
                 function,
                 first,
                 count: count(arguments.len())?,
+                collation: self.first_collation(arguments)?,
+                fixed,
                 to,
             }),
             Work::Release(before),

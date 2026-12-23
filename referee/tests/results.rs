@@ -1,6 +1,12 @@
 //! The results of queries, as we and as SQLite give them.
 
-use sqldb_referee::results::{joined, round, summarize, these};
+use std::collections::BTreeMap;
+
+use otf_sqldb::{Database, MemoryStorage, Options, Value, params};
+use otf_sqldb_sim::Rng;
+use rusqlite::Connection;
+use sqldb_referee::functions;
+use sqldb_referee::results::{called, joined, round, summarize, these};
 
 mod common;
 use common::directory;
@@ -15,7 +21,7 @@ fn chosen_queries_give_the_same() {
     let summary = these(&directory("results-chosen"), QUERIES).unwrap();
     assert!(summary.findings.is_empty(), "{}", summarize(&summary));
     // Or nothing was compared.
-    assert!(summary.answered > 85, "{}", summarize(&summary));
+    assert!(summary.answered > 115, "{}", summarize(&summary));
     assert_eq!(summary.unsupported, 0);
 }
 
@@ -54,4 +60,100 @@ fn random_joins_give_the_same() {
     }
     assert!(rows > 3000, "{rows}");
     assert!(searched > 500, "{searched}");
+}
+
+#[test]
+fn random_calls_give_the_same() {
+    let directory = directory("results-called");
+    let mut answered = 0;
+    for seed in 1_000_000..1_000_030 {
+        let summary = called(&directory, seed).unwrap();
+        assert_eq!(summary.findings, [], "seed {seed}");
+        assert_eq!(summary.unsupported, 0, "seed {seed}");
+        answered += summary.answered;
+    }
+    assert!(answered > 25_000, "{answered}");
+}
+
+/// Or the comparison would only show that both give `NULL`.
+#[test]
+fn random_calls_mean_something() {
+    let sqlite = Connection::open_in_memory().unwrap();
+    let mut rng = Rng::new(1);
+    let mut seen = BTreeMap::<String, (u32, u32)>::new();
+    for _ in 0..40_000 {
+        let call = functions::call(&mut rng, &mut |_| "1".to_owned());
+        let name = call.split('(').next().unwrap().to_owned();
+        let sql = format!("SELECT ({call}) IS NOT NULL");
+        let found = sqlite.query_row(&sql, [], |row| row.get::<_, bool>(0));
+        let (all, some) = seen.entry(name).or_default();
+        *all += 1;
+        *some += u32::from(found.unwrap_or(false));
+    }
+    assert!(seen.len() > 55, "{}", seen.len());
+    for (name, (all, some)) in seen {
+        assert!(some * 8 > all, "{name}: {some} of {all}");
+    }
+}
+
+/// Ours are those of Rust, SQLite's those of the C library.
+#[test]
+fn hyperbolic_functions_are_near() {
+    let sqlite = Connection::open_in_memory().unwrap();
+    let db = Database::open(MemoryStorage::default(), Options::default()).unwrap();
+    let mut conn = db.connect();
+    let mut rng = Rng::new(1);
+    let mut compared = 0;
+    for name in ["asinh", "acosh", "atanh"] {
+        for _ in 0..2000 {
+            let size = 10_f64.powi(i32::try_from(rng.below(12)).unwrap() - 6);
+            let unit = f64::from(u32::try_from(rng.bits() >> 32).unwrap()) / f64::from(u32::MAX);
+            let x = (unit - 0.5) * size;
+            let sql = format!("SELECT {name}(?1)");
+            let theirs: Option<f64> = sqlite.query_row(&sql, [x], |row| row.get(0)).unwrap();
+            let mut rows = conn.query(&sql, &params![x]).unwrap();
+            let ours = rows.next().unwrap().unwrap().values().next().cloned();
+            match (ours, theirs) {
+                (Some(Value::Null), None) => {}
+                (Some(Value::Real(ours)), Some(theirs)) => {
+                    // They lose digits near 0 and 1, each its own way.
+                    let near = theirs.abs() * 1e-12 + 1e-15;
+                    assert!(
+                        (ours - theirs).abs() <= near,
+                        "{name}({x}): {ours} {theirs}"
+                    );
+                    compared += 1;
+                }
+                other => panic!("{name}({x}): {other:?}"),
+            }
+        }
+    }
+    assert!(compared > 2500, "{compared}");
+}
+
+/// Ours is asked between two of theirs, until those agree.
+#[test]
+fn now_is_now() {
+    let sqlite = Connection::open_in_memory().unwrap();
+    let db = Database::open(MemoryStorage::default(), Options::default()).unwrap();
+    let mut conn = db.connect();
+    for sql in [
+        "SELECT CURRENT_TIMESTAMP || date() || CURRENT_TIME || CURRENT_DATE",
+        "SELECT datetime('now', 'start of day', '-1 month') || strftime('%s')",
+        "SELECT typeof(julianday()) || typeof(unixepoch()) || typeof(unixepoch('subsec'))",
+    ] {
+        let theirs = || {
+            sqlite
+                .query_row(sql, [], |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        let same = (0..20).any(|_| {
+            let before = theirs();
+            let mut rows = conn.query(sql, &[]).unwrap();
+            let ours = rows.next().unwrap().unwrap().get::<String>(0).unwrap();
+            assert!(ours >= before && ours <= theirs(), "{ours} {before}");
+            before == theirs()
+        });
+        assert!(same);
+    }
 }

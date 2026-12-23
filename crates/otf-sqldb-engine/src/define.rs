@@ -14,6 +14,7 @@ use otf_sqldb_syntax::{
 use crate::affinity::Affinity;
 use crate::compile::{compile, fill};
 use crate::error::{Error, ErrorKind, Result, invalid};
+use crate::host::Session;
 use crate::machine::{Later, RunLimits, Stop};
 use crate::policy::{AllowAll, Policy};
 use crate::program::Program;
@@ -34,6 +35,7 @@ pub struct Making<'a> {
     pub strict_tables: bool,
     pub parameters: &'a [OwnedValue],
     pub stop: Option<Stop<'a>>,
+    pub session: Session<'a>,
 }
 
 /// What such a statement did.
@@ -210,7 +212,9 @@ impl<S: Storage> Maker<'_, S> {
 
     /// Runs a program to its end.
     fn run(&mut self, program: &Program, parameters: &[OwnedValue]) -> Result<()> {
-        let mut rows = program.write(self.changes, parameters, self.making.run, self.making.stop);
+        let mut rows = program
+            .write(self.changes, parameters, self.making.run, self.making.stop)
+            .within(self.making.session);
         while rows.next()?.is_some() {}
         self.later.extend(rows.take_later());
         Ok(())
