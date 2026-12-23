@@ -7,11 +7,12 @@
 use std::sync::Arc;
 
 use otf_sqldb_format::Collation;
-use otf_sqldb_syntax::{Binary, Compound, Exclude, FrameUnit, Literal, Now};
+use otf_sqldb_syntax::{Binary, Compound, Conflict, Exclude, FrameUnit, Literal, Now};
 
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result, invalid};
 use crate::functions::Function;
+use crate::schema::Trigger;
 use crate::table::{Table, same_name};
 
 macro_rules! ids {
@@ -47,6 +48,10 @@ ids! {
     QueryId queries query Query,
     /// The number of a [`Source`].
     SourceId sources source Source,
+    /// The number of a [`Write`].
+    WriteId writes write Write,
+    /// The number of a [`Fired`] trigger.
+    FiredId fired trigger Fired,
 }
 
 /// A statement whose names are settled.
@@ -57,7 +62,11 @@ pub struct Resolved {
     pub(crate) collated: Vec<bool>,
     pub(crate) queries: Vec<Query>,
     pub(crate) sources: Vec<Source>,
+    pub(crate) writes: Vec<Write>,
+    pub(crate) fired: Vec<Fired>,
+    pub(crate) tables: Vec<TableExprs>,
     pub(crate) root: Option<QueryId>,
+    pub(crate) root_write: Option<WriteId>,
     pub(crate) names: Vec<Box<str>>,
 }
 
@@ -126,6 +135,8 @@ pub enum Expr {
     Subquery(QueryId),
     /// `(a, b)`. Only where rows are compared.
     Row(Vec<ExprId>),
+    /// `RAISE(…)`, in a trigger. Without a message for `IGNORE`.
+    Raise(Conflict, Option<ExprId>),
     /// `CASE a WHEN b THEN c ELSE d END`
     #[allow(missing_docs)]
     Case {
@@ -305,6 +316,143 @@ pub enum SourceKind {
     Query(QueryId),
     /// Those the query around it has found last.
     Recursive(QueryId),
+    /// The one row of another source that is being written: `OLD`, `NEW`,
+    /// `excluded`, or the row that `RETURNING` shows.
+    Row(SourceId),
+}
+
+/// `INSERT`, `UPDATE` or `DELETE`, in the statement or a trigger.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Write {
+    /// The table, or a view with a trigger for this.
+    pub target: SourceId,
+    /// What `OR` says. In a trigger, that of the statement outside goes first.
+    pub conflict: Option<Conflict>,
+    /// What it does.
+    pub kind: WriteKind,
+    /// What `RETURNING` shows of each row, and the source that stands for the row.
+    pub returning: Option<(SourceId, Vec<ExprId>)>,
+    /// The triggers it can set off.
+    pub triggers: Vec<FiredId>,
+}
+
+/// What a [`Write`] does.
+#[derive(Debug, Clone, PartialEq)]
+#[allow(missing_docs)]
+pub enum WriteKind {
+    Insert {
+        /// Where each value of a row goes. `None` for one that goes nowhere, as
+        /// its column stands twice.
+        fields: Vec<Option<Field>>,
+        /// `None` for one row of defaults.
+        rows: Option<QueryId>,
+        /// The row to insert: `excluded`.
+        row: SourceId,
+        upserts: Vec<Upsert>,
+    },
+    Update {
+        set: Vec<Set>,
+        /// What it is joined with.
+        from: Vec<Join>,
+        filter: Option<ExprId>,
+    },
+    Delete {
+        filter: Option<ExprId>,
+    },
+}
+
+/// A part of a row that is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Field {
+    /// A column, by its place. Never the one that names the row number.
+    Column(usize),
+    /// The row number.
+    Rowid,
+}
+
+/// `SET a = 1`, or `SET (a, b) = (1, 2)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Set {
+    /// What the value goes to, or each value of a row. `None` where a later part of
+    /// the statement sets it too.
+    pub fields: Vec<Option<Field>>,
+    /// As wide as `fields`.
+    pub value: ExprId,
+}
+
+/// `ON CONFLICT …`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Upsert {
+    /// What must be in conflict. `None` for anything.
+    pub on: Option<Unique>,
+    /// The changes and their condition. `None` for `DO NOTHING`.
+    pub update: Option<(Vec<Set>, Option<ExprId>)>,
+}
+
+/// What no two rows of a table can share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unique {
+    /// The row number.
+    Rowid,
+    /// The key of an index, by its place in the table.
+    Index(usize),
+}
+
+/// A trigger that a statement can set off, directly or through others.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fired {
+    /// Its definition.
+    pub trigger: Arc<Trigger>,
+    /// The row before the change, unless it is new.
+    pub old: Option<SourceId>,
+    /// The row after it, unless it is removed.
+    pub new: Option<SourceId>,
+    /// Its `WHEN`.
+    pub when: Option<ExprId>,
+    /// What it does.
+    pub steps: Vec<Step>,
+}
+
+/// One statement of a trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A query, whose rows go nowhere.
+    Query(QueryId),
+    /// Any other.
+    Write(WriteId),
+}
+
+/// The expressions in the definition of a table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableExprs {
+    /// The table.
+    pub table: Arc<Table>,
+    /// Stands for the row they are about.
+    pub row: SourceId,
+    /// For each column, how it is calculated.
+    pub generated: Vec<Option<ExprId>>,
+    /// For each index, if the statement can write to the table.
+    pub indexes: Option<Vec<IndexExprs>>,
+    /// For its values, if the statement can insert or update.
+    pub values: Option<ValueExprs>,
+}
+
+/// The expressions of an index.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexExprs {
+    /// The parts of its entries.
+    pub parts: Vec<ExprId>,
+    /// Which rows it holds.
+    pub filter: Option<ExprId>,
+}
+
+/// The expressions that new values of a table need.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ValueExprs {
+    /// For each column, its default.
+    pub defaults: Vec<Option<ExprId>>,
+    /// Its checks, in order.
+    pub checks: Vec<ExprId>,
 }
 
 /// How two values are compared.
@@ -343,6 +491,31 @@ impl Resolved {
         self.root.map(|id| self.query(id))
     }
 
+    /// The statement, if it is one that writes.
+    #[must_use]
+    pub fn root_write(&self) -> Option<&Write> {
+        self.root_write.map(|id| self.write(id))
+    }
+
+    /// All that writes in it: itself, and the statements of triggers.
+    #[must_use]
+    pub fn writes(&self) -> &[Write] {
+        &self.writes
+    }
+
+    /// The triggers it can set off, directly or through others.
+    #[must_use]
+    pub fn triggers(&self) -> &[Fired] {
+        &self.fired
+    }
+
+    /// The expressions of the tables that it writes to, or whose generated columns
+    /// it may read.
+    #[must_use]
+    pub fn tables(&self) -> &[TableExprs] {
+        &self.tables
+    }
+
     /// All expressions in it. They refer to each other by their place.
     #[must_use]
     pub fn exprs(&self) -> &[Expr] {
@@ -371,6 +544,14 @@ impl Resolved {
         }
     }
 
+    /// What the rows of a source are. That of one row is that of its source.
+    fn kind(&self, source: SourceId) -> &SourceKind {
+        match &self.source(source).kind {
+            SourceKind::Row(of) => &self.source(*of).kind,
+            kind => kind,
+        }
+    }
+
     /// The type a value prefers. Only columns and casts have one, and what passes
     /// them on.
     #[must_use]
@@ -378,7 +559,7 @@ impl Resolved {
         let mut coalesced = false;
         let found = loop {
             expr = match self.expr(expr) {
-                Expr::Column(source, column) => match &self.source(*source).kind {
+                Expr::Column(source, column) => match self.kind(*source) {
                     SourceKind::Table(table) => {
                         break table.columns.get(*column).map(|column| column.affinity);
                     }
@@ -386,6 +567,7 @@ impl Resolved {
                         let column = self.query(*query).columns.get(*column);
                         break column.and_then(|column| column.affinity);
                     }
+                    SourceKind::Row(_) => break None,
                 },
                 Expr::Rowid(_) => break Some(Affinity::Integer),
                 Expr::Cast(_, affinity) => break Some(*affinity),
@@ -431,7 +613,7 @@ impl Resolved {
             expr = match self.expr(expr) {
                 Expr::Collate(_, collation) => return Ok(Some(*collation)),
                 Expr::Column(source, column) => {
-                    return match &self.source(*source).kind {
+                    return match self.kind(*source) {
                         SourceKind::Table(table) => {
                             let column = table.columns.get(*column);
                             match column.and_then(|column| column.collation.as_deref()) {
@@ -445,6 +627,7 @@ impl Resolved {
                             let column = self.query(*query).columns.get(*column);
                             Ok(column.and_then(|column| column.collation))
                         }
+                        SourceKind::Row(_) => Ok(None),
                     };
                 }
                 Expr::Cast(value, _) | Expr::Plus(value) => *value,
@@ -605,6 +788,7 @@ impl Expr {
             Self::Coalesce(values) | Self::Row(values) | Self::Call(_, values) => {
                 values.iter().copied().for_each(visit);
             }
+            Self::Raise(_, message) => message.iter().copied().for_each(visit),
             Self::Aggregate(call) | Self::Window(call, _) => {
                 call.arguments.iter().copied().for_each(visit);
             }

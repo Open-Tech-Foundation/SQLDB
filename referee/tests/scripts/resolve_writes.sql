@@ -1,0 +1,93 @@
+-- Statements that write, one on each line, for the schema in src/resolve/writes.rs.
+INSERT INTO t VALUES (1, 2, 3)
+INSERT INTO t VALUES (1, 2)
+INSERT INTO t(a, nosuch) VALUES (1, 2)
+INSERT INTO t(a, a, c) VALUES (1, 2, 3)
+INSERT INTO t(rowid, a) VALUES (1, 2)
+INSERT INTO w(rowid) VALUES (1)
+INSERT INTO p(rowid, id, e) SELECT 1, 2, 3
+INSERT INTO g VALUES (1, 2, 3)
+INSERT INTO g VALUES (1, 2, 3, 4, 5)
+INSERT INTO g(c) VALUES (1)
+INSERT INTO g DEFAULT VALUES
+INSERT INTO t VALUES (a, 1, 1)
+INSERT INTO t VALUES (max(1), 1, 1)
+INSERT INTO t VALUES (row_number() OVER (), 1, 1)
+INSERT INTO t SELECT max(a), b, c FROM t
+INSERT INTO t SELECT * FROM u
+INSERT INTO v VALUES (1, 2, 3)
+INSERT INTO v(z) VALUES (1) RETURNING z, a
+INSERT INTO vv VALUES (1, 2)
+INSERT INTO sqlite_schema VALUES (1, 2, 3, 4, 5)
+INSERT INTO nosuch VALUES (1)
+WITH t AS (SELECT 1) INSERT INTO t(a) SELECT * FROM t
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET a = excluded.a + g.a WHERE excluded.c > g.c
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(id, a) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(a, id) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(b, a) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(b COLLATE nocase, a) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(b COLLATE rtrim, a) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(a, a) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(a) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(b) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(lower(b)) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(lower(b)) WHERE a > 1 DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(lower(b)) WHERE a > 2 DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(upper(b)) WHERE a > 1 DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(nosuch) DO NOTHING
+INSERT INTO g AS x(id, a) VALUES (1, 2) ON CONFLICT(x.id) DO UPDATE SET a = x.a
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(id) DO UPDATE SET a = (SELECT excluded.a FROM u WHERE d = g.a)
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(b, a) DO UPDATE SET a = excluded.nosuch
+INSERT INTO g AS excluded(id, a) VALUES (1, 2) ON CONFLICT(b, a) DO UPDATE SET a = excluded.rowid + excluded.a
+INSERT INTO g(id, a) VALUES (1, excluded.a)
+INSERT INTO v(a) VALUES (1) ON CONFLICT DO NOTHING
+INSERT INTO w VALUES (1, 2) ON CONFLICT(k) DO UPDATE SET k = excluded.k, a = w.a
+UPDATE t SET a = b, (b, c) = (1, 2) WHERE rowid = a
+UPDATE t SET (a, b) = (SELECT a, d FROM u WHERE u.b = t.c)
+UPDATE t SET (a, b) = (1, 2, 3)
+UPDATE t SET (a, b) = 1
+UPDATE t SET a = (1, 2)
+UPDATE t SET nosuch = 1
+UPDATE t SET a = max(a)
+UPDATE t SET rowid = 1
+UPDATE w SET rowid = 1
+UPDATE g SET c = 1
+UPDATE g SET rowid = 1, id = 2 WHERE d = 'x'
+UPDATE t AS x SET a = x.a WHERE t.a
+UPDATE t AS x SET a = x.a RETURNING t.a, *
+UPDATE t AS x SET a = x.a RETURNING x.a
+UPDATE t INDEXED BY i SET a = 1
+UPDATE t INDEXED BY nosuch SET a = 1
+UPDATE t SET a = u.a FROM u WHERE t.b = u.b
+UPDATE t SET a = u.a FROM u JOIN w ON w.a = u.a WHERE t.b = u.b
+UPDATE t SET a = u.a FROM u JOIN w ON w.a = t.a
+UPDATE t SET a = a FROM u
+UPDATE t SET a = 1 FROM t
+UPDATE t SET a = 1 FROM t AS x
+UPDATE t AS x SET a = 1 FROM t
+UPDATE t AS x SET a = 1 FROM t AS X
+UPDATE t SET a = 1 FROM (t) AS x
+UPDATE t SET a = 1 FROM (u, t)
+WITH t AS (SELECT 1 AS q) UPDATE t SET a = q FROM t
+UPDATE v SET z = a WHERE a > 1
+UPDATE vv SET a = 1
+UPDATE f SET b = 1
+UPDATE f SET a = 1
+UPDATE q SET a = 1
+UPDATE q SET b = 1
+INSERT INTO q VALUES (1, 2)
+DELETE FROM q
+DELETE FROM t
+DELETE FROM t WHERE a = 1 RETURNING *
+DELETE FROM t AS x WHERE x.a = 1 RETURNING rowid, t.b AS y
+DELETE FROM t WHERE a IN (SELECT a FROM u WHERE u.a = t.b)
+DELETE FROM t RETURNING t.*
+DELETE FROM t RETURNING count(*)
+DELETE FROM t RETURNING (SELECT max(d) FROM u WHERE u.a = t.a)
+DELETE FROM t RETURNING main.t.a
+DELETE FROM v
+DELETE FROM f WHERE b
+DELETE FROM main.t
+DELETE FROM temp.t
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(excluded.b) DO NOTHING
+INSERT INTO g(id, a) VALUES (1, 2) ON CONFLICT(b, excluded.a) DO UPDATE SET a = 1

@@ -3,15 +3,15 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::cell::RefCell;
-use std::time::Duration;
 
 use otf_sqldb_engine::{
-    Access, Action, Affinity, AllowAll, ErrorKind, Expr, Item, Limits, Part, Policy, QueryLimits,
-    Resolved, Schema, SourceKind, resolve,
+    Access, Action, Affinity, AllowAll, ErrorKind, Expr, Inside, Item, Part, QueryLimits, Resolved,
+    Schema, SourceKind,
 };
-use otf_sqldb_format::{Collation, PageNumber, Value, write_record};
-use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage};
-use otf_sqldb_syntax::{Options, parse};
+use otf_sqldb_format::Collation;
+
+mod common;
+use common::with;
 
 const TABLES: &[&str] = &[
     "CREATE TABLE t(a INTEGER, b TEXT COLLATE nocase, c REAL)",
@@ -25,41 +25,8 @@ const TABLES: &[&str] = &[
 ];
 
 fn schema(more: &[String]) -> Schema {
-    let database = Database::open(MemoryStorage::new(), Storage::default()).unwrap();
-    let mut transaction = database.write(Duration::ZERO).unwrap();
     let all = TABLES.iter().map(|sql| (*sql).to_owned());
-    for (place, sql) in all.chain(more.iter().cloned()).enumerate() {
-        let mut words = sql.split([' ', '(']);
-        let kind = words.nth(1).unwrap().to_ascii_lowercase();
-        let name = words.next().unwrap().to_owned();
-        let root = if kind == "table" {
-            i64::from(transaction.create_table().unwrap().get())
-        } else {
-            0
-        };
-        let record = write_record(&[
-            Value::Text(kind.as_bytes()),
-            Value::Text(name.as_bytes()),
-            Value::Text(name.as_bytes()),
-            Value::Integer(root),
-            Value::Text(sql.as_bytes()),
-        ]);
-        let place = i64::try_from(place).unwrap();
-        transaction
-            .put_row(PageNumber::MIN, place, &record)
-            .unwrap();
-    }
-    Schema::read(&*transaction, 4, Limits::default(), &Options::default()).unwrap()
-}
-
-fn with(
-    schema: &Schema,
-    sql: &str,
-    policy: &dyn Policy,
-    limits: &QueryLimits,
-) -> Result<Resolved, otf_sqldb_engine::Error> {
-    let parsed = parse(sql, 0, &Options::default()).unwrap().unwrap();
-    resolve(&parsed, sql, schema, policy, limits)
+    common::schema(all.chain(more.iter().cloned()))
 }
 
 fn read(sql: &str) -> Resolved {
@@ -93,8 +60,9 @@ fn asked(sql: &str) -> Vec<String> {
             Action::Call(function) => format!("{function}()"),
             _ => panic!("unknown"),
         };
-        let what = match access.view {
-            Some(view) => format!("{what} in {view}"),
+        let what = match access.inside {
+            Some(Inside::View(view)) => format!("{what} in {view}"),
+            Some(inside) => format!("{what} in {inside}"),
             None => what,
         };
         if !all.borrow().contains(&what) {
@@ -149,8 +117,8 @@ fn a_wrong_name_is_named() {
 }
 
 #[test]
-fn what_is_not_a_query_is_not_supported_yet() {
-    for sql in ["INSERT INTO t VALUES (1, 2, 3)", "DROP TABLE t", "BEGIN"] {
+fn other_statements_are_not_supported_yet() {
+    for sql in ["CREATE TABLE x(a)", "DROP TABLE t", "BEGIN"] {
         let result = with(&schema(&[]), sql, &AllowAll, &QueryLimits::default());
         assert!(
             matches!(result.unwrap_err().kind, ErrorKind::Unsupported(_)),

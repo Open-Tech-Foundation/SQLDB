@@ -122,7 +122,8 @@ SCHEMAS = [
 for number, text in enumerate(SCHEMAS):
     seed("schema", str(number), text.encode())
 
-queries = pathlib.Path(__file__).parent.parent / "referee/tests/scripts/resolve.sql"
-for number, line in enumerate(queries.read_text().splitlines()):
-    if not line.startswith("--"):
-        seed("resolve", str(number), line.encode())
+for name in ("resolve", "resolve_writes"):
+    queries = pathlib.Path(__file__).parent.parent / f"referee/tests/scripts/{name}.sql"
+    for number, line in enumerate(queries.read_text().splitlines()):
+        if not line.startswith("--"):
+            seed("resolve", f"{name}-{number}", line.encode())

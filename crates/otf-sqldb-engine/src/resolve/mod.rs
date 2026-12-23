@@ -7,6 +7,7 @@
 //! common table expressions and views alike.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context as Wake, Poll, Waker};
@@ -14,15 +15,20 @@ use std::task::{Context as Wake, Poll, Waker};
 use otf_sqldb_syntax::{self as syntax, Name, Parsed, Statement, Tree};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::policy::{Access, Action, Policy};
-use crate::resolved::{Expr, ExprId, Join, Query, QueryId, Resolved, Source, SourceId};
+use crate::policy::{Access, Action, Inside, Policy};
+use crate::resolved::{
+    Expr, ExprId, FiredId, Join, Query, QueryId, Resolved, Source, SourceId, WriteId,
+};
 use crate::schema::Schema;
+use schema::{Job, Known};
 use scope::{Scope, ScopeId, SourceNames, With, WithId};
 
 mod expr;
 mod from;
 mod query;
+mod schema;
 mod scope;
+mod write;
 
 /// The most that a query may have.
 #[derive(Debug, Clone, Copy)]
@@ -64,12 +70,15 @@ impl QueryLimits {
     }
 }
 
-/// Settles the names of a query.
+/// Settles the names of a query, or of a statement that writes, with the triggers
+/// it can set off and what the definitions of its tables calculate.
+///
+/// For any other statement it only asks `policy`.
 ///
 /// # Errors
 ///
 /// When a name is unknown or ambiguous, something is not allowed where it stands,
-/// `policy` refuses, a limit is passed, or the statement is no query.
+/// `policy` refuses, a limit is passed, or the statement is of another kind.
 pub fn resolve(
     parsed: &Parsed,
     sql: &str,
@@ -77,10 +86,6 @@ pub fn resolve(
     policy: &dyn Policy,
     limits: &QueryLimits,
 ) -> Result<Resolved> {
-    let Statement::Select(select) = &parsed.statement else {
-        let what = "statements other than queries, for now";
-        return Err(ErrorKind::Unsupported(what.into()).into());
-    };
     let resolver = Resolver {
         schema,
         policy,
@@ -95,14 +100,37 @@ pub fn resolve(
         sql,
         scope: None,
         with: None,
-        view: None,
+        inside: None,
+        rows: None,
+        quiet: false,
+        rule: Rule::Free,
     };
-    let Answer::Query(root, names) = resolver.run(Request::Query(context, *select, None))? else {
-        return Err(ErrorKind::Limit("nesting").into());
+    let first = match &parsed.statement {
+        Statement::Select(select) => Request::Query(context, *select, None),
+        Statement::Insert(insert) => Request::Write(context, Writing::Insert(insert)),
+        Statement::Update(update) => Request::Write(context, Writing::Update(update)),
+        Statement::Delete(delete) => Request::Write(context, Writing::Delete(delete)),
+        other => {
+            resolver.ask(context, other)?;
+            let what = "statements that neither query nor write, for now";
+            return Err(ErrorKind::Unsupported(what.into()).into());
+        }
     };
+    let (query, write, names) = match resolver.run(first)? {
+        Answer::Query(query, names) => (Some(query), None, names.shown),
+        Answer::Write(write, names) => (None, Some(write), names),
+        _ => return Err(ErrorKind::Limit("nesting").into()),
+    };
+    loop {
+        let job = resolver.state.borrow_mut().jobs.pop_front();
+        let Some(job) = job else { break };
+        resolver.run(Request::Job(job))?;
+    }
     let mut out = resolver.state.into_inner().out;
-    out.root = Some(root);
-    out.names = names.shown;
+    out.root = query;
+    out.root_write = write;
+    out.names = names;
+    schema::check_loops(&out)?;
     Ok(out)
 }
 
@@ -115,8 +143,60 @@ struct Context<'a> {
     scope: Option<ScopeId>,
     /// The innermost common table expressions.
     with: Option<WithId>,
-    /// The view whose query it is in, by its place among those being expanded.
-    view: Option<usize>,
+    /// The part of the schema it is in, by its place among those met so far.
+    inside: Option<usize>,
+    /// In a trigger, the rows that set it off.
+    rows: Option<Rows>,
+    /// Whether the host is not asked, as the statement does not read this.
+    quiet: bool,
+    rule: Rule,
+}
+
+/// The rows a trigger can use.
+#[derive(Clone, Copy)]
+struct Rows {
+    old: Option<SourceId>,
+    new: Option<SourceId>,
+}
+
+/// What may stand in an expression, by where it is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rule {
+    /// Anything.
+    Free,
+    Check,
+    Default,
+    Generated,
+    /// A value in an index.
+    Index,
+    /// The condition of a partial index.
+    Filter,
+}
+
+impl Rule {
+    fn place(self) -> &'static str {
+        match self {
+            Self::Free => "statements",
+            Self::Check => "CHECK constraints",
+            Self::Default => "default values",
+            Self::Generated => "generated columns",
+            Self::Index => "index expressions",
+            Self::Filter => "partial index WHERE clauses",
+        }
+    }
+
+    /// Whether the value must be the same each time.
+    fn is_fixed(self) -> bool {
+        matches!(self, Self::Generated | Self::Index | Self::Filter)
+    }
+}
+
+/// A statement that writes.
+#[derive(Clone, Copy)]
+enum Writing<'a> {
+    Insert(&'a syntax::Insert),
+    Update(&'a syntax::Update),
+    Delete(&'a syntax::Delete),
 }
 
 /// A part to resolve.
@@ -126,6 +206,8 @@ enum Request<'a> {
     Query(Context<'a>, syntax::SelectId, Option<(WithId, usize)>),
     /// Joins in brackets.
     From(Context<'a>, syntax::FromId),
+    Write(Context<'a>, Writing<'a>),
+    Job(Job<'a>),
 }
 
 /// What a part became.
@@ -133,6 +215,8 @@ enum Answer {
     Expr(ExprId),
     Query(QueryId, ResultNames),
     From(ScopeId, Vec<Join>),
+    Write(WriteId, Vec<Box<str>>),
+    Done,
 }
 
 /// The names of the columns of a query, which differ by who asks.
@@ -154,8 +238,15 @@ struct State<'a> {
     names: Vec<SourceNames>,
     scopes: Vec<Scope<'a>>,
     withs: Vec<With<'a>>,
-    /// The views being expanded, each with the one it is in.
-    views: Vec<(&'a str, Option<usize>)>,
+    /// The parts of the schema met so far, each with the one it is in.
+    insides: Vec<(Inside<'a>, Option<usize>)>,
+    /// What is still to be done, and what was asked for: a table, a part of it, and
+    /// whether quietly.
+    jobs: VecDeque<Job<'a>>,
+    asked: BTreeSet<(Box<str>, usize, bool)>,
+    /// Triggers and tables met so far, by their names in lower case.
+    fired: BTreeMap<Box<str>, FiredId>,
+    tables: BTreeMap<Box<str>, Known>,
     /// The scopes that names were found in, one after another.
     found: Vec<ScopeId>,
     spent: usize,
@@ -226,6 +317,14 @@ impl<'a> Resolver<'a> {
                 let (scope, joins) = self.nested_from(context, id).await?;
                 Ok(Answer::From(scope, joins))
             }
+            Request::Write(context, what) => {
+                let (write, names) = self.write(context, what).await?;
+                Ok(Answer::Write(write, names))
+            }
+            Request::Job(job) => {
+                self.job(job).await?;
+                Ok(Answer::Done)
+            }
         }
     }
 
@@ -248,6 +347,10 @@ impl<'a> Resolver<'a> {
         id: syntax::SelectId,
         common: Option<(WithId, usize)>,
     ) -> Result<(QueryId, ResultNames)> {
+        if context.rule != Rule::Free {
+            let why = format!("subqueries prohibited in {}", context.rule.place());
+            return Err(self.invalid(context, None, why));
+        }
         match self.nested(Request::Query(context, id, common)).await {
             Answer::Query(query, names) => Ok((query, names)),
             _ => Err(ErrorKind::Limit("nesting").into()),
@@ -301,42 +404,84 @@ impl<'a> Resolver<'a> {
 
     /// Asks the host.
     fn check(&self, context: Context<'a>, action: Action<'_>) -> Result<()> {
-        let view = self.view_name(context);
-        if self.policy.allows(&Access { action, view }) {
+        let inside = self.inside_of(context);
+        if context.quiet || self.policy.allows(&Access { action, inside }) {
             return Ok(());
         }
         let what = match action {
             Action::ReadTable(table) => format!("reading {table}"),
             Action::ReadColumn { table, column } => format!("reading {table}.{column}"),
             Action::Call(function) => format!("calling {function}()"),
+            Action::Insert(table) => format!("inserting into {table}"),
+            Action::Update { table, column } => format!("updating {table}.{column}"),
+            Action::Delete(table) => format!("deleting from {table}"),
+            Action::ChangeSchema(name) => format!("changing the schema of {name}"),
+            Action::Maintain(what) => what.into(),
+            Action::Transaction => "controlling transactions".into(),
+            Action::Pragma { name, .. } => format!("PRAGMA {name}"),
         };
         Err(self.fail(context, None, ErrorKind::Denied(what)))
     }
 
-    fn view_name(&self, context: Context<'a>) -> Option<&'a str> {
+    /// Asks the host about a statement that has no names to settle.
+    fn ask(&self, context: Context<'a>, statement: &Statement) -> Result<()> {
+        let folded;
+        let action = match statement {
+            Statement::CreateTable(create) => Action::ChangeSchema(&create.name.name.text),
+            Statement::CreateVirtualTable(create) => Action::ChangeSchema(&create.name.name.text),
+            Statement::CreateIndex(create) => Action::ChangeSchema(&create.name.name.text),
+            Statement::CreateView(create) => Action::ChangeSchema(&create.name.name.text),
+            Statement::CreateTrigger(create) => Action::ChangeSchema(&create.name.name.text),
+            Statement::Drop { name, .. } | Statement::AlterTable(name, _) => {
+                Action::ChangeSchema(&name.name.text)
+            }
+            Statement::Begin(_)
+            | Statement::Commit
+            | Statement::Rollback(_)
+            | Statement::Savepoint(_)
+            | Statement::Release(_) => Action::Transaction,
+            Statement::Pragma(name, value) => {
+                folded = crate::table::folded(&name.name.text);
+                Action::Pragma {
+                    name: &folded,
+                    value: value.is_some(),
+                }
+            }
+            Statement::Reindex(_) => Action::Maintain("REINDEX"),
+            Statement::Analyze(_) => Action::Maintain("ANALYZE"),
+            Statement::Vacuum(_) => Action::Maintain("VACUUM"),
+            _ => return Ok(()),
+        };
+        self.check(context, action)
+    }
+
+    fn inside_of(&self, context: Context<'a>) -> Option<Inside<'a>> {
         let state = self.state.borrow();
-        state.views.get(context.view?).map(|(name, _)| *name)
+        state
+            .insides
+            .get(context.inside?)
+            .map(|(inside, _)| *inside)
     }
 
     /// An error about an expression, or about no one place.
     fn fail(&self, context: Context<'a>, at: Option<syntax::ExprId>, kind: ErrorKind) -> Error {
-        let view = self.view_name(context);
+        let inside = self.inside_of(context);
         Error {
             kind,
-            // Those in a view are of its text, not the statement's.
+            // Those in the schema are of its text, not the statement's.
             at: at
-                .filter(|_| view.is_none())
+                .filter(|_| inside.is_none())
                 .map(|at| context.tree.start(at)),
-            view: view.map(Into::into),
+            inside: inside.map(|inside| inside.to_string().into()),
         }
     }
 
     fn fail_name(&self, context: Context<'a>, name: &Name, kind: ErrorKind) -> Error {
-        let view = self.view_name(context);
+        let inside = self.inside_of(context);
         Error {
             kind,
-            at: view.is_none().then_some(name.at.start as usize),
-            view: view.map(Into::into),
+            at: inside.is_none().then_some(name.at.start as usize),
+            inside: inside.map(|inside| inside.to_string().into()),
         }
     }
 

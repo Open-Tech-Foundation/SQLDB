@@ -13,7 +13,7 @@ use super::scope::{
 };
 use super::{Answer, Context, Request, Resolver};
 use crate::error::{ErrorKind, Result};
-use crate::policy::Action;
+use crate::policy::{Action, Inside};
 use crate::resolved::{Expr, Item, Join, Source, SourceId, SourceKind};
 use crate::table::{TableKind, folded, same_name};
 
@@ -62,6 +62,32 @@ pub(super) fn tables(tree: &syntax::Tree, from: syntax::FromId) -> impl Iterator
             _ => None,
         }
     })
+}
+
+/// The tables of a list and of the brackets in it, each with the name it is given.
+pub(super) fn named_tables(
+    tree: &syntax::Tree,
+    from: syntax::FromId,
+) -> Vec<(&ObjectName, Option<&Name>)> {
+    let mut found = Vec::new();
+    let mut left = vec![from];
+    while let Some(from) = left.pop() {
+        for mut flat in flatten(tree, from) {
+            while let Kind::Nested(id) = flat.kind {
+                match flatten(tree, *id).as_slice() {
+                    [one] => flat.kind = one.kind,
+                    _ => {
+                        left.push(*id);
+                        break;
+                    }
+                }
+            }
+            if let Kind::Table(name, _) = flat.kind {
+                found.push((name, flat.source.alias.as_ref()));
+            }
+        }
+    }
+    found
 }
 
 /// Table functions that SQLite has, and SQLDB is to get.
@@ -317,7 +343,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The columns of joins in brackets, by the names of their tables.
-    fn entries(&self, context: Context<'a>, scope: ScopeId) -> Result<Entries> {
+    pub(super) fn entries(&self, context: Context<'a>, scope: ScopeId) -> Result<Entries> {
         let items = self.in_scope(scope, |scope| Rc::clone(&scope.items));
         let mut all: Vec<Entry> = Vec::new();
         for (place, item) in items.iter().enumerate() {
@@ -434,6 +460,34 @@ impl<'a> Resolver<'a> {
         indexed: Option<&IndexedBy>,
     ) -> Result<SourceId> {
         let text = &name.name.text;
+        if name.schema.is_none()
+            && let Some((with, place, table, busy)) = self.common(context.with, text)
+        {
+            let kind = match (indexed, busy) {
+                (Some(IndexedBy::Index(index)), _) => ErrorKind::NoSuch {
+                    what: "index",
+                    name: index.text.as_ref().into(),
+                },
+                (_, None) => return self.common_table(context, (with, place), table).await,
+                (_, Some(Busy::First)) => ErrorKind::Invalid(format!("circular reference: {text}")),
+                (_, Some(Busy::Recursive(..))) => {
+                    ErrorKind::Invalid(format!("recursive reference in a subquery: {text}"))
+                }
+            };
+            return Err(self.fail_name(context, &name.name, kind));
+        }
+        self.stored(context, name, indexed, true).await
+    }
+
+    /// A table or view by its name, and whether the statement reads it.
+    pub(super) async fn stored(
+        &self,
+        context: Context<'a>,
+        name: &'a ObjectName,
+        indexed: Option<&IndexedBy>,
+        read: bool,
+    ) -> Result<SourceId> {
+        let text = &name.name.text;
         let missing = |what, name: &Name| {
             let kind = ErrorKind::NoSuch {
                 what,
@@ -441,34 +495,19 @@ impl<'a> Resolver<'a> {
             };
             self.fail_name(context, name, kind)
         };
-        match &name.schema {
-            Some(schema) if !same_name(&schema.text, "main") => {
-                let kind = ErrorKind::NoSuch {
-                    what: "table",
-                    name: format!("{}.{text}", schema.text),
-                };
-                return Err(self.fail_name(context, schema, kind));
-            }
-            Some(_) => {}
-            None => {
-                if let Some((with, place, table, busy)) = self.common(context.with, text) {
-                    if let Some(IndexedBy::Index(index)) = indexed {
-                        return Err(missing("index", index));
-                    }
-                    let why = match busy {
-                        None => return self.common_table(context, (with, place), table).await,
-                        Some(Busy::First) => format!("circular reference: {text}"),
-                        Some(Busy::Recursive(..)) => {
-                            format!("recursive reference in a subquery: {text}")
-                        }
-                    };
-                    let kind = ErrorKind::Invalid(why);
-                    return Err(self.fail_name(context, &name.name, kind));
-                }
-            }
+        if let Some(schema) = &name.schema
+            && !same_name(&schema.text, "main")
+        {
+            let kind = ErrorKind::NoSuch {
+                what: "table",
+                name: format!("{}.{text}", schema.text),
+            };
+            return Err(self.fail_name(context, schema, kind));
         }
         if let Some(table) = self.schema.table(text) {
-            self.check(context, Action::ReadTable(&table.name))?;
+            if read {
+                self.check(context, Action::ReadTable(&table.name))?;
+            }
             if let TableKind::Virtual { module, .. } = &table.kind {
                 let kind = ErrorKind::Unsupported(format!("tables of the module {module}"));
                 return Err(self.fail_name(context, &name.name, kind));
@@ -500,10 +539,10 @@ impl<'a> Resolver<'a> {
             return Err(missing("index", index));
         }
         let inside = {
-            let mut state = self.state.borrow_mut();
-            let mut next = context.view;
-            while let Some((own, outer)) = next.and_then(|place| state.views.get(place)) {
-                if same_name(own, &view.name) {
+            let state = self.state.borrow();
+            let mut next = context.inside;
+            while let Some((own, outer)) = next.and_then(|place| state.insides.get(place)) {
+                if matches!(own, Inside::View(own) if same_name(own, &view.name)) {
                     drop(state);
                     let why = format!("view {} is circularly defined", view.name);
                     let kind = ErrorKind::Invalid(why);
@@ -511,13 +550,10 @@ impl<'a> Resolver<'a> {
                 }
                 next = *outer;
             }
-            state.views.push((&view.name, context.view));
+            drop(state);
             Context {
-                tree: view.definition.tree(),
-                sql: &view.definition.sql,
-                scope: None,
-                with: None,
-                view: Some(state.views.len().saturating_sub(1)),
+                quiet: context.quiet,
+                ..self.inside(Inside::View(&view.name), context.inside, &view.definition)
             }
         };
         let (query, names) = self.query(inside, view.create.select, None).await?;

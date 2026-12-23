@@ -9,7 +9,7 @@ use super::expr::{order, outer_collation, uncollated};
 use super::scope::{
     Busy, Content, Path, ResultColumn, Scope, ScopeId, SourceNames, Target, Visible, WithId, Within,
 };
-use super::{Answer, Context, Request, Resolver, ResultNames};
+use super::{Answer, Context, Request, Resolver, ResultNames, Rule};
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result};
 use crate::resolved::{
@@ -645,6 +645,10 @@ impl<'a> Resolver<'a> {
         context: Context<'a>,
         name: &'a syntax::ObjectName,
     ) -> Result<QueryId> {
+        if context.rule != Rule::Free {
+            let why = format!("subqueries prohibited in {}", context.rule.place());
+            return Err(self.invalid(context, None, why));
+        }
         let query = self.push_query()?;
         let source = self.table(context, name, None).await?;
         let own = self.state.borrow().names.get(source.0 as usize).cloned();
@@ -874,35 +878,65 @@ impl<'a> Resolver<'a> {
         let state = self.state.borrow();
         let first = state.out.query(query).parts.first();
         let columns = first.map(|(_, part)| part.columns()).unwrap_or_default();
-        let settled: Vec<Named> = names
+        settle(&state, columns, &names)
+    }
+
+    /// What `RETURNING` shows of a row, and what that is called.
+    pub(super) async fn returning(
+        &self,
+        context: Context<'a>,
+        scope: ScopeId,
+        written: &'a [syntax::ResultColumn],
+    ) -> Result<(Vec<ExprId>, Vec<Box<str>>)> {
+        let mut names = Vec::with_capacity(written.len());
+        for column in written {
+            if let syntax::ResultColumn::AllOf(table) = column {
+                let why = "RETURNING may not use \"TABLE.*\" wildcards";
+                return Err(self.fail_name(context, table, ErrorKind::Invalid(why.into())));
+            }
+            self.result(context, scope, column, &mut names).await?;
+            if names.len() > self.limits.columns {
+                return Err(self.fail(context, None, ErrorKind::Limit("columns in a result")));
+            }
+        }
+        let columns: Vec<ExprId> = self.in_scope(scope, |scope| {
+            scope.results.iter().map(|result| result.expr).collect()
+        });
+        let names = settle(&self.state.borrow(), &columns, &names);
+        Ok((columns, names.shown))
+    }
+}
+
+/// Finds what the columns are called that have no name of their own.
+fn settle(state: &super::State<'_>, columns: &[ExprId], names: &[Named]) -> ResultNames {
+    let settled: Vec<Named> = names
+        .iter()
+        .enumerate()
+        .map(|(place, name)| {
+            let source = columns.get(place).map(|expr| state.out.expr(*expr));
+            let own = |source: &crate::resolved::SourceId| state.names.get(source.0 as usize);
+            let column = match source {
+                Some(Expr::Column(source, column)) => {
+                    own(source).and_then(|own| own.column_name(*column))
+                }
+                Some(Expr::Rowid(source)) => own(source).map(|own| own.rowid_name()),
+                _ => None,
+            };
+            Named {
+                alias: name.alias.clone(),
+                column: column.map(Into::into),
+                text: name.text.clone(),
+            }
+        })
+        .collect();
+    ResultNames {
+        shown: settled
             .iter()
             .enumerate()
-            .map(|(place, name)| {
-                let source = columns.get(place).map(|expr| state.out.expr(*expr));
-                let own = |source: &crate::resolved::SourceId| state.names.get(source.0 as usize);
-                let column = match source {
-                    Some(Expr::Column(source, column)) => {
-                        own(source).and_then(|own| own.column_name(*column))
-                    }
-                    Some(Expr::Rowid(source)) => own(source).map(|own| own.rowid_name()),
-                    _ => None,
-                };
-                Named {
-                    alias: name.alias.clone(),
-                    column: column.map(Into::into),
-                    text: name.text.clone(),
-                }
-            })
-            .collect();
-        ResultNames {
-            shown: settled
-                .iter()
-                .enumerate()
-                .map(|(place, name)| name.best().map_or_else(|| numbered(place), Into::into))
-                .collect(),
-            written: written(&names),
-            settled: written(&settled),
-        }
+            .map(|(place, name)| name.best().map_or_else(|| numbered(place), Into::into))
+            .collect(),
+        written: written(names),
+        settled: written(&settled),
     }
 }
 
@@ -950,7 +984,7 @@ fn uses(tree: &syntax::Tree, from: syntax::FromId, name: &str) -> bool {
 }
 
 /// Whether two expressions are written the same, but for a `COLLATE` around them.
-fn same(out: &Resolved, left: ExprId, right: ExprId) -> bool {
+pub(super) fn same(out: &Resolved, left: ExprId, right: ExprId) -> bool {
     let inner = |mut expr| {
         while let Expr::Collate(value, _) = out.expr(expr) {
             expr = *value;
@@ -975,6 +1009,10 @@ fn same(out: &Resolved, left: ExprId, right: ExprId) -> bool {
             | (Expr::Column(source, column), Expr::Rowid(row)) => {
                 let table = match &out.source(*source).kind {
                     SourceKind::Table(table) => table.rowid_column,
+                    SourceKind::Row(of) => match &out.source(*of).kind {
+                        SourceKind::Table(table) => table.rowid_column,
+                        _ => None,
+                    },
                     _ => None,
                 };
                 row == source && table == Some(*column)

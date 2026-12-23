@@ -19,6 +19,8 @@ pub struct Schema {
     views: Vec<Arc<View>>,
     /// By their names in lower case, which other objects may have too.
     triggers: BTreeMap<Box<str>, Arc<Trigger>>,
+    /// Those of each table or view, in the order they were made. All in lower case.
+    owned: BTreeMap<Box<str>, Vec<Box<str>>>,
     /// Names in lower case. Tables, views and indexes share theirs.
     names: BTreeMap<Box<str>, Named>,
 }
@@ -182,6 +184,7 @@ impl Schema {
             tables: Vec::new(),
             views: Vec::new(),
             triggers: BTreeMap::new(),
+            owned: BTreeMap::new(),
             names: BTreeMap::new(),
         };
         let rules = Rules {
@@ -356,6 +359,8 @@ impl Schema {
                 if self.triggers.insert(folded(name), trigger).is_some() {
                     return Err(row.damaged("it is there twice"));
                 }
+                let owned = self.owned.entry(folded(&create.table.name.text));
+                owned.or_default().push(folded(name));
             }
             _ => return Err(row.damaged("its SQL is no CREATE statement")),
         }
@@ -457,6 +462,13 @@ impl Schema {
         };
         let table = self.tables.get(*table)?;
         Some((table, table.indexes.get(*place)?))
+    }
+
+    /// The triggers of a table or view, in the order in which SQLite runs them:
+    /// the newest first.
+    pub fn triggers_on(&self, table: &str) -> impl Iterator<Item = &Arc<Trigger>> {
+        let names = self.owned.get(&*folded(table)).into_iter().flatten();
+        names.rev().filter_map(|name| self.triggers.get(name))
     }
 
     /// A trigger by its name.

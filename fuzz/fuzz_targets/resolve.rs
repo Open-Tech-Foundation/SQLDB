@@ -1,4 +1,5 @@
-//! Names in any query on a schema with shared names and views of views.
+//! Names in any statement on a schema with shared names, views of views, and
+//! triggers that set each other off.
 #![no_main]
 
 use std::cell::Cell;
@@ -11,28 +12,42 @@ use otf_sqldb_format::{PageNumber, Value, write_record};
 use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage};
 use otf_sqldb_syntax::{Options, parse};
 
-const SQL: &[(&str, &str, &str)] = &[
-    ("table", "t", "CREATE TABLE t(a INTEGER, b TEXT COLLATE nocase, c REAL)"),
-    ("table", "u", "CREATE TABLE u(a TEXT, d, b BLOB)"),
-    ("table", "p", "CREATE TABLE p(id INTEGER PRIMARY KEY, a NUMERIC, e)"),
-    ("view", "v", "CREATE VIEW v AS SELECT a, b AS z, a + 1, \"x y\" FROM t"),
-    ("view", "w", "CREATE VIEW w(x, a) AS SELECT z, count(*) FROM v GROUP BY z"),
-    ("view", "j", "CREATE VIEW j AS SELECT * FROM t NATURAL FULL JOIN (u JOIN p USING (a))"),
-    ("view", "s", "CREATE VIEW s AS SELECT * FROM s"),
+/// The kind, the name, the table, and the SQL.
+const SQL: &[(&str, &str, &str, &str)] = &[
+    ("table", "t", "t", "CREATE TABLE t(a INTEGER, b TEXT COLLATE nocase, c REAL)"),
+    ("table", "u", "u", "CREATE TABLE u(a TEXT, d, b BLOB)"),
+    ("table", "p", "p", "CREATE TABLE p(id INTEGER PRIMARY KEY, a NUMERIC, e)"),
+    ("table", "g", "g", "CREATE TABLE g(id INTEGER PRIMARY KEY, a DEFAULT (1 + 1) CHECK (a > 0), \
+        b, c AS (a + 1), d AS (c || b) STORED)"),
+    ("table", "o", "o", "CREATE TABLE o(a, b AS (c), c AS (b))"),
+    ("index", "gab", "g", "CREATE UNIQUE INDEX gab ON g(a, b COLLATE nocase)"),
+    ("index", "gl", "g", "CREATE UNIQUE INDEX gl ON g(lower(b)) WHERE a > 1"),
+    ("view", "v", "v", "CREATE VIEW v AS SELECT a, b AS z, a + 1, \"x y\" FROM t"),
+    ("view", "w", "w", "CREATE VIEW w(x, a) AS SELECT z, count(*) FROM v GROUP BY z"),
+    ("view", "j", "j", "CREATE VIEW j AS SELECT * FROM t NATURAL FULL JOIN (u JOIN p USING (a))"),
+    ("view", "s", "s", "CREATE VIEW s AS SELECT * FROM s"),
+    ("trigger", "ti", "t", "CREATE TRIGGER ti AFTER INSERT ON t WHEN new.a > 1 BEGIN \
+        UPDATE t SET b = new.c WHERE rowid = new.rowid; SELECT * FROM w; END"),
+    ("trigger", "tu", "t", "CREATE TRIGGER tu BEFORE UPDATE OF b ON t BEGIN \
+        INSERT INTO t(a) VALUES (old.a) ON CONFLICT DO NOTHING; DELETE FROM v; END"),
+    ("trigger", "vd", "v", "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN \
+        SELECT RAISE(ABORT, 'no') FROM g WHERE a = old.z; END"),
+    ("trigger", "ud", "u", "CREATE TRIGGER ud AFTER DELETE ON u BEGIN SELECT new.a; END"),
 ];
 
 static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     let database = Database::open(MemoryStorage::new(), Storage::default()).unwrap();
     let mut transaction = database.write(Duration::ZERO).unwrap();
-    for (place, (kind, name, sql)) in SQL.iter().enumerate() {
+    for (place, (kind, name, table, sql)) in SQL.iter().enumerate() {
         let root = match *kind {
             "table" => i64::from(transaction.create_table().unwrap().get()),
+            "index" => i64::from(transaction.create_index().unwrap().get()),
             _ => 0,
         };
         let record = write_record(&[
             Value::Text(kind.as_bytes()),
             Value::Text(name.as_bytes()),
-            Value::Text(name.as_bytes()),
+            Value::Text(table.as_bytes()),
             Value::Integer(root),
             Value::Text(sql.as_bytes()),
         ]);
@@ -68,7 +83,9 @@ fuzz_target!(|bytes: &[u8]| {
             assert_eq!(part.columns().len(), query.columns.len());
         }
     }
-    let width = resolved.root().map_or(0, |query| query.columns.len());
+    let returning = resolved.root_write().and_then(|write| write.returning.as_ref());
+    let returned = returning.map_or(0, |(_, columns)| columns.len());
+    let width = resolved.root().map_or(returned, |query| query.columns.len());
     assert_eq!(resolved.names().len(), width);
     // What the last question decides must decide the query.
     let last = asked.get();

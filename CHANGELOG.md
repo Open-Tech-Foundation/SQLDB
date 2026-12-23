@@ -30,7 +30,10 @@ versioning: [SemVer](https://semver.org/).
 - `resolve`: what every name in a query means, with its type and collation.
   Nothing runs yet. A `Policy` from the host is asked about each table, column and
   function, in views and `USING` too, and one refusal fails the query.
-- `tsr referee:resolve`, what random queries mean to us and to SQLite.
+- `resolve` for `INSERT`, `UPDATE` and `DELETE`, with upserts, `RETURNING`, the
+  triggers they set off, and the defaults, checks, generated columns and index
+  values of their tables. The `ReadOnly` and `NoSchemaChanges` policies.
+- `tsr referee:resolve`, what random queries and writes mean to us and to SQLite.
 - `tsr referee:syntax`, our parser beside SQLite's.
 - Faster large transactions: entries are changed in place, and a transaction larger
   than the cache writes over its own frames in the WAL, which no longer grows with

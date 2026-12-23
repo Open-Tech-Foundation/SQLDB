@@ -55,8 +55,17 @@ impl<'a> Resolver<'a> {
         // Most have nothing below, and need no part of their own.
         match context.tree.expr(id) {
             syntax::Expr::Literal(literal) => self.push(Expr::Literal(literal.clone())),
-            syntax::Expr::Now(now) => self.push(Expr::Now(*now)),
-            syntax::Expr::Parameter(number) => self.push(Expr::Parameter(*number)),
+            syntax::Expr::Now(now) => {
+                self.must_be_fixed(context, id)?;
+                self.push(Expr::Now(*now))
+            }
+            syntax::Expr::Parameter(number) => {
+                if context.inside.is_some() {
+                    let why = "parameters cannot stand in the schema";
+                    return Err(self.invalid(context, id, why));
+                }
+                self.push(Expr::Parameter(*number))
+            }
             syntax::Expr::Column {
                 schema,
                 table,
@@ -76,6 +85,16 @@ impl<'a> Resolver<'a> {
                 _ => Err(ErrorKind::Limit("nesting").into()),
             },
         }
+    }
+
+    /// Refuses what may differ each time, where the value must not.
+    fn must_be_fixed(&self, context: Context<'a>, at: Written) -> Result<()> {
+        if !context.rule.is_fixed() {
+            return Ok(());
+        }
+        let place = context.rule.place();
+        let why = format!("non-deterministic functions prohibited in {place}");
+        Err(self.invalid(context, at, why))
     }
 
     pub(super) fn width(&self, expr: ExprId) -> usize {
@@ -250,9 +269,16 @@ impl<'a> Resolver<'a> {
                 Expr::Cast(value, Affinity::of(&type_name.0))
             }
             From::Call(call) => return self.call(context, id, call).await,
-            From::Raise(..) => {
-                let why = "RAISE() may only be used within a trigger-program";
-                return Err(self.invalid(context, id, why));
+            From::Raise(what, message) => {
+                if context.rows.is_none() {
+                    let why = "RAISE() may only be used within a trigger-program";
+                    return Err(self.invalid(context, id, why));
+                }
+                let message = match message {
+                    Some(message) => Some(self.scalar(context, *message).await?),
+                    None => None,
+                };
+                Expr::Raise(*what, message)
             }
         };
         self.push(expr)
@@ -393,6 +419,9 @@ impl<'a> Resolver<'a> {
     ) -> Result<&'static Function> {
         match find(name, arguments) {
             Found::Function(function) => {
+                if !function.deterministic {
+                    self.must_be_fixed(context, at)?;
+                }
                 self.check(context, Action::Call(function.name))?;
                 Ok(function)
             }

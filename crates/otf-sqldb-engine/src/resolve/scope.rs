@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use otf_sqldb_syntax::{self as syntax, ExprId as Written, Name, Quote};
 
-use super::{Context, Resolver};
+use super::{Context, Resolver, Rule};
 use crate::error::{ErrorKind, Result};
 use crate::policy::Action;
 use crate::resolved::{Expr, ExprId, QueryId, SourceId};
@@ -53,6 +53,8 @@ pub(super) enum SourceNames {
         name: Option<Box<str>>,
         view: bool,
     },
+    /// One row of another, and whether the host is asked about reading it.
+    Row(Rc<SourceNames>, bool),
 }
 
 impl SourceNames {
@@ -73,6 +75,7 @@ impl SourceNames {
         match self {
             Self::Table(table) => table.column(name),
             Self::Query { places, .. } => places.get(&*folded(name)).copied(),
+            Self::Row(of, _) => of.column(name),
         }
     }
 
@@ -80,6 +83,7 @@ impl SourceNames {
         match self {
             Self::Table(table) => table.columns.len(),
             Self::Query { names, .. } => names.len(),
+            Self::Row(of, _) => of.width(),
         }
     }
 
@@ -87,6 +91,7 @@ impl SourceNames {
         match self {
             Self::Table(table) => table.columns.get(place).map(|column| &*column.name),
             Self::Query { names, .. } => names.get(place).map(|name| &**name),
+            Self::Row(of, _) => of.column_name(place),
         }
     }
 
@@ -98,11 +103,16 @@ impl SourceNames {
                 .and_then(|column| self.column_name(column))
                 .unwrap_or("rowid"),
             Self::Query { .. } => "rowid",
+            Self::Row(of, _) => of.rowid_name(),
         }
     }
 
     pub(super) fn has_rowid(&self) -> bool {
-        matches!(self, Self::Table(table) if !table.without_rowid())
+        match self {
+            Self::Table(table) => !table.without_rowid(),
+            Self::Query { .. } => false,
+            Self::Row(of, _) => of.has_rowid(),
+        }
     }
 
     /// The table or view, for the host to decide about.
@@ -110,6 +120,16 @@ impl SourceNames {
         match self {
             Self::Table(table) => Some(&table.name),
             Self::Query { name, view, .. } => name.as_deref().filter(|_| *view),
+            Self::Row(of, asked) => of.stored().filter(|_| *asked),
+        }
+    }
+
+    /// The table, if its columns may have to be calculated.
+    fn table(&self) -> Option<&Table> {
+        match self {
+            Self::Table(table) => Some(table),
+            Self::Row(of, true) => of.table(),
+            Self::Query { .. } | Self::Row(..) => None,
         }
     }
 
@@ -117,6 +137,7 @@ impl SourceNames {
         match self {
             Self::Table(table) => Some(&table.name),
             Self::Query { name, .. } => name.as_deref(),
+            Self::Row(of, _) => of.name(),
         }
     }
 
@@ -225,7 +246,10 @@ impl Visible {
             Content::Source(_, names) => Some(names),
             Content::Nested(_) => None,
         };
-        if !schema.has(names.is_some_and(|names| names.stored().is_some())) {
+        let stored = |names: &SourceNames| {
+            !matches!(names, SourceNames::Row(..)) && names.stored().is_some()
+        };
+        if !schema.has(names.is_some_and(stored)) {
             return false;
         }
         match &self.alias {
@@ -266,6 +290,8 @@ pub(super) struct Scope<'a> {
     pub(super) windows: Vec<ExprId>,
     /// What its `WINDOW` clause defines.
     pub(super) defined: Vec<(&'a str, super::expr::Defined<'a>)>,
+    /// The row that an upsert calls `excluded`.
+    pub(super) excluded: Option<SourceId>,
     /// Something in it uses a scope further out.
     pub(super) correlated: bool,
     /// The last item that the `ON` being resolved may use.
@@ -530,7 +556,22 @@ impl<'a> Resolver<'a> {
         while let Some(id) = next {
             let (items, parent) =
                 self.in_scope(id, |scope| (Rc::clone(&scope.items), scope.parent));
-            match matches(&items, path) {
+            // A name of its own goes before a table's row number, not its columns.
+            let found = matches(&items, path);
+            let excluded = self.in_scope(id, |scope| scope.excluded);
+            if matches!(found, Matches::None | Matches::One(Target::Rowid(_), _)) {
+                if let Some(target) = self.of_trigger(context, path) {
+                    return self.value(context, &target).map(Some);
+                }
+                if let Some(target) = self.of_row(excluded, "excluded", path) {
+                    self.uses(context, id, None, at)?;
+                    return self.value(context, &target).map(Some);
+                }
+            }
+            match found {
+                // What is fixed cannot be the row number, except by its column.
+                Matches::One(Target::Rowid(_), _)
+                    if matches!(context.rule, Rule::Generated | Rule::Index) => {}
                 Matches::One(target, place) => {
                     self.uses(context, id, Some(place), at)?;
                     return self.value(context, &target).map(Some);
@@ -548,7 +589,32 @@ impl<'a> Resolver<'a> {
             }
             next = parent;
         }
-        Ok(None)
+        match self.of_trigger(context, path) {
+            Some(target) => self.value(context, &target).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// A column of `NEW` or `OLD`.
+    fn of_trigger(&self, context: Context<'a>, path: Path<'_>) -> Option<Target> {
+        let rows = context.rows?;
+        self.of_row(rows.new, "new", path)
+            .or_else(|| self.of_row(rows.old, "old", path))
+    }
+
+    /// A column of a row that has a name of its own.
+    fn of_row(&self, row: Option<SourceId>, name: &str, path: Path<'_>) -> Option<Target> {
+        let row = row?;
+        if path.schema != Within::Any || !same_name(path.table?, name) {
+            return None;
+        }
+        let state = self.state.borrow();
+        let names = state.names.get(row.0 as usize)?;
+        match names.column(path.column) {
+            Some(column) => Some(Target::Column(row, column)),
+            None if is_rowid(path.column) && names.has_rowid() => Some(Target::Rowid(row)),
+            None => None,
+        }
     }
 
     /// Notes that a scope is used from a place inside it.
@@ -620,7 +686,7 @@ impl<'a> Resolver<'a> {
                 Target::Coalesce(_) => return Err(ErrorKind::Limit("nesting").into()),
             };
             let names = self.state.borrow().names.get(source.0 as usize).cloned();
-            if let Some(names) = names
+            if let Some(names) = &names
                 && let Some(table) = names.stored()
             {
                 let column = match place {
@@ -628,6 +694,12 @@ impl<'a> Resolver<'a> {
                     None => names.rowid_name(),
                 };
                 self.check(context, Action::ReadColumn { table, column })?;
+            }
+            if let Some(place) = place
+                && let Some(table) = names.as_ref().and_then(SourceNames::table)
+                && let Some(table) = self.schema.table(&table.name)
+            {
+                self.needs(table, place, context.quiet);
             }
             self.push(expr)
         };
@@ -654,12 +726,16 @@ impl<'a> Resolver<'a> {
         path: Path<'_>,
         column: &Name,
     ) -> Result<ExprId> {
+        if path.table.is_some() && matches!(context.rule, Rule::Generated | Rule::Index) {
+            let why = format!("the \".\" operator prohibited in {}", context.rule.place());
+            return Err(self.invalid(context, at, why));
+        }
         if let Some(found) = self.look_up(context, at, path)? {
             return Ok(found);
         }
         if path.table.is_none() {
             // Old schemas have strings in double quotes.
-            if column.quote == Quote::Double && context.view.is_some() {
+            if column.quote == Quote::Double && context.inside.is_some() {
                 let text = syntax::Literal::Text(column.text.clone());
                 return self.push(Expr::Literal(text));
             }

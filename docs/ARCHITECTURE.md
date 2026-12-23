@@ -262,6 +262,10 @@ read, and shown as it was written.
   first, for a right join the last, for a full join the first that is not `NULL`.
 - An aggregate belongs to the innermost query that a column in it is of.
 - Nested queries are resolved by a loop with its own stack, never by recursion.
+- A statement that writes brings what its tables calculate (generated columns,
+  defaults, checks, index values) and the triggers it can set off. Each is a job in
+  a queue, done once per statement, so triggers that set each other off are no loop
+  here. Generated columns that need each other are found afterwards.
 
 **Plan.**
 

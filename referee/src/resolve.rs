@@ -1,8 +1,8 @@
-//! What SQLDB makes of the names in a query, beside what SQLite does.
+//! What SQLDB makes of the names in a statement, beside what SQLite does.
 //!
-//! Both must accept the same queries, refuse the others for the same reason, give
-//! the columns of the result the same names and types, and read the same columns
-//! of the same tables. SQLite tells the last through its authorizer, which is what
+//! Both must accept the same statements, refuse the others for the same reason, give
+//! the columns of the result the same names and types, and read and
+//! write the same columns of the same tables. SQLite tells the last through its authorizer, which is what
 //! a permission check would see.
 
 use std::collections::BTreeSet;
@@ -12,16 +12,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use otf_sqldb_engine::{
-    Access, Action, Affinity, Error, ErrorKind, Expr, Item, Part, QueryLimits, Resolved, Schema,
-    SourceKind, resolve,
+    Access, Action, Affinity, Error, ErrorKind, Expr, Inside, Item, Join, Part, QueryLimits,
+    Resolved, Schema, SourceKind, Unique, Write, WriteKind, resolve,
 };
 use otf_sqldb_sim::Rng;
-use otf_sqldb_syntax::{Options, parse};
+use otf_sqldb_syntax::{Options, Statement, parse};
 use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
 use crate::schema;
+
+mod writes;
 
 /// Tables that share names of columns, so that joins and scopes matter.
 const SCHEMA: &str = "
@@ -54,11 +56,21 @@ impl Judge {
     ///
     /// When either cannot read it.
     pub fn new(directory: &Path) -> Result<Self, String> {
+        Self::with(directory, &[])
+    }
+
+    /// The same with more objects, those that SQLite takes.
+    fn with(directory: &Path, more: &[String]) -> Result<Self, String> {
         let path = directory.join("resolve.db");
         let _ = std::fs::remove_file(&path);
         let make = || {
             let connection = Connection::open(&path)?;
+            connection.execute_batch("PRAGMA synchronous = OFF")?;
             connection.execute_batch(SCHEMA)?;
+            connection.execute_batch(writes::SCHEMA)?;
+            for sql in more {
+                let _ = connection.execute_batch(sql);
+            }
             // Text in double quotes is never a string for us.
             connection.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)?;
             Ok(connection)
@@ -74,6 +86,12 @@ impl Judge {
                     column_name,
                 } if !column_name.is_empty() => format!("{table_name}.{column_name}"),
                 AuthAction::Function { function_name } => format!("{function_name}()"),
+                AuthAction::Insert { table_name } => format!("insert {table_name}"),
+                AuthAction::Delete { table_name } => format!("delete {table_name}"),
+                AuthAction::Update {
+                    table_name,
+                    column_name,
+                } => format!("update {table_name}.{column_name}"),
                 _ => return Authorization::Allow,
             };
             // Its older name.
@@ -105,7 +123,14 @@ impl Judge {
         };
         let ours_seen = Mutex::new(BTreeSet::new());
         let policy = |access: &Access<'_>| {
+            // SQLite does not ask what a generated column reads.
+            if matches!(access.inside, Some(Inside::Table(_))) {
+                return true;
+            }
             let access = match access.action {
+                Action::Insert(table) => format!("insert {table}"),
+                Action::Delete(table) => format!("delete {table}"),
+                Action::Update { table, column } => format!("update {table}.{column}"),
                 Action::ReadColumn { table, column } => format!("{table}.{column}"),
                 Action::Call(function) => format!("{function}()"),
                 _ => return true,
@@ -125,7 +150,8 @@ impl Judge {
                 let text = ours.to_string();
                 let (one, two) = (reason(&text), reason(&theirs));
                 // Of several mistakes, each may find another first.
-                let several = sql.len() > 25;
+                let writing = !matches!(parsed.statement, Statement::Select(_));
+                let several = writing || sql.len() > 25 || ours.inside.is_some();
                 // It looks at the use of row values last.
                 let several = several
                     || ["row value misused", "out of range"].contains(&one)
@@ -136,20 +162,26 @@ impl Judge {
                 return Err(format!("we say: {ours}; SQLite: {theirs}"));
             }
             (Err(ours), Ok(_)) => {
-                return if only_theirs(sql, &ours) {
+                return if only_theirs(&self.text(sql, &ours), &ours) {
                     self.passed.fetch_add(1, Ordering::Relaxed);
                     Ok(false)
                 } else {
-                    Err(format!("we say: {ours}; SQLite accepts it"))
+                    let text = self.text(sql, &ours);
+                    let text = if text == sql { "" } else { &text };
+                    Err(format!("we say: {ours}; SQLite accepts it {text}"))
                 };
             }
             (Ok(ours), Err(theirs)) => {
                 let theirs = theirs.to_string();
-                return if only_ours(sql, &ours, &theirs) {
+                let mut text = sql.to_owned();
+                for fired in ours.triggers() {
+                    text += &fired.trigger.definition.sql;
+                }
+                return if only_ours(&text, &ours, &theirs) {
                     self.passed.fetch_add(1, Ordering::Relaxed);
                     Ok(false)
                 } else {
-                    Err(format!("we accept it; SQLite: {theirs}"))
+                    Err(format!("we accept it; SQLite: {theirs}{}", fired(&ours)))
                 };
             }
             (Ok(ours), Ok(statement)) => (ours, statement),
@@ -184,14 +216,34 @@ impl Judge {
             return Err(format!("columns {names:?}; SQLite: {theirs:?}"));
         }
         let ours_seen = ours_seen.into_inner().unwrap();
-        let theirs_seen = self.seen.lock().unwrap().clone();
+        let named = |access: &String| match access.strip_suffix(".rowid") {
+            // An update that says `rowid` is of the column with that role.
+            Some(update) if update.starts_with("update ") => {
+                let table = self.schema.table(update.trim_start_matches("update "));
+                let column = table.and_then(|table| table.columns.get(table.rowid_column?));
+                column.map_or(access.clone(), |column| {
+                    format!("{update}.{}", column.name).to_ascii_lowercase()
+                })
+            }
+            _ => access.clone(),
+        };
+        let theirs_seen: BTreeSet<_> = self.seen.lock().unwrap().iter().map(named).collect();
+        let writes = Writes::of(&ours);
         // It also reads every column of tables in brackets, used or not.
         // Of the columns that `USING` joins by, it asks about the first only. That is
         // CVE-2026-119377.
         let joined = join_columns(&ours);
+        // It drops what stands beside an `AND` with something that is never true.
+        let never = [
+            " AND (1 IS NULL)",
+            " AND (1.5 IS NULL)",
+            " AND ('x' IS NULL)",
+        ];
+        let dropped = never.iter().any(|part| sql.contains(part));
         let extra: Vec<_> = ours_seen
             .difference(&theirs_seen)
-            .filter(|access| !joined.contains(*access))
+            .filter(|_| !dropped)
+            .filter(|access| !joined.contains(*access) && !writes.untargeted)
             .collect();
         // It joins what FULL JOIN shares through this function, which nobody wrote.
         let full = ours
@@ -201,10 +253,21 @@ impl Judge {
         let missing: Vec<_> = theirs_seen
             .difference(&ours_seen)
             .filter(|access| {
+                if writes.explain(access) {
+                    return false;
+                }
+                let kinds = ["insert ", "update ", "delete "];
+                if kinds.iter().any(|kind| access.starts_with(kind)) {
+                    return true;
+                }
                 // Nor are columns of subqueries ones to ask about.
                 let Some((table, column)) = access.rsplit_once('.') else {
                     return !(full && *access == "coalesce()");
                 };
+                // Even if one has the name of a table.
+                if sql.contains(&format!(") AS {table}")) {
+                    return false;
+                }
                 let table = self.schema.table(table);
                 table.map_or(access.starts_with('v'), |table| {
                     let mut names = table.columns.iter().map(|column| &column.name);
@@ -213,11 +276,25 @@ impl Judge {
             })
             .collect();
         if !extra.is_empty() || !(missing.is_empty() || nested) {
-            return Err(format!("only we read {extra:?}, only SQLite {missing:?}"));
+            let fired = fired(&ours);
+            return Err(format!(
+                "only we read {extra:?}, only SQLite {missing:?}{fired}"
+            ));
         }
         drop(statement);
-        self.types(sql, &ours)?;
+        if ours.root().is_some() {
+            self.types(sql, &ours)?;
+        }
         Ok(true)
+    }
+
+    /// The text with a mistake in it: the statement, or a trigger.
+    fn text(&self, sql: &str, error: &Error) -> String {
+        let inside = error.inside.as_deref().unwrap_or_default();
+        let trigger = inside.strip_prefix("the trigger ");
+        let trigger = trigger.and_then(|name| self.schema.trigger(name));
+        let own = trigger.map_or("", |trigger| &trigger.definition.sql);
+        format!("{sql}{own}")
     }
 
     /// Compares the affinity of the columns, which SQLite tells of a view.
@@ -259,12 +336,74 @@ impl Judge {
     }
 }
 
+/// What SQLite asks about for reasons of its own when a statement writes.
+struct Writes {
+    /// `UPDATE … FROM` reads a row number, and all of what it joins.
+    joins: bool,
+    /// To write to a view, it reads all of it.
+    view: bool,
+    /// `ON CONFLICT` is not looked at if nothing can conflict: without a target,
+    /// or for a row number that is not given.
+    untargeted: bool,
+    /// The functions called anywhere, also in the indexes of the tables.
+    calls: BTreeSet<String>,
+}
+
+impl Writes {
+    fn of(ours: &Resolved) -> Self {
+        let mut own = Self {
+            joins: false,
+            view: false,
+            untargeted: false,
+            calls: BTreeSet::new(),
+        };
+        for write in ours.writes() {
+            let target = &ours.source(write.target).kind;
+            own.view |= matches!(target, SourceKind::Query(_));
+            match &write.kind {
+                WriteKind::Update { from, .. } => own.joins |= !from.is_empty(),
+                WriteKind::Insert { upserts, .. } => {
+                    // Nor at the second of two for one constraint.
+                    own.untargeted |= upserts.len() > 1;
+                    own.untargeted |= upserts.iter().any(|upsert| {
+                        matches!(upsert.on, None | Some(Unique::Rowid)) && upsert.update.is_some()
+                    });
+                }
+                WriteKind::Delete { .. } => {}
+            }
+        }
+        if !ours.writes().is_empty() {
+            for expr in ours.exprs() {
+                if let Expr::Call(function, _) = expr {
+                    own.calls.insert(format!("{}()", function.name));
+                }
+            }
+        }
+        own
+    }
+
+    fn explain(&self, access: &str) -> bool {
+        (self.joins && !access.contains("update ") && access.contains('.'))
+            || (self.view && access.starts_with('v'))
+            || self.calls.contains(access)
+    }
+}
+
 fn parse_has_no_parameters(sql: &str) -> bool {
     let parsed = parse(sql, 0, &Options::default());
     matches!(parsed, Ok(Some(parsed)) if parsed.tree.parameters().is_empty())
 }
 
 fn has_brackets(resolved: &Resolved) -> bool {
+    let nested = |join: &Join| matches!(join.item, Item::Nested(_));
+    let updates = resolved.writes().iter().any(|write| match &write.kind {
+        WriteKind::Update { from, .. } => from.iter().any(nested),
+        _ => false,
+    });
+    if updates {
+        return true;
+    }
+
     resolved.queries().iter().any(|query| {
         query.parts.iter().any(|(_, part)| match part {
             Part::Select(select) => select
@@ -290,6 +429,11 @@ fn join_columns(resolved: &Resolved) -> BTreeSet<String> {
             Part::Values(_) => None,
         })
         .collect();
+    for write in resolved.writes() {
+        if let WriteKind::Update { from, .. } = &write.kind {
+            lists.push(from);
+        }
+    }
     let mut columns = BTreeSet::new();
     while let Some(joins) = lists.pop() {
         for join in joins {
@@ -322,8 +466,55 @@ fn join_columns(resolved: &Resolved) -> BTreeSet<String> {
     columns
 }
 
+/// The triggers of a statement, to go with what differs.
+fn fired(ours: &Resolved) -> String {
+    let texts = ours
+        .triggers()
+        .iter()
+        .map(|fired| &fired.trigger.definition.sql);
+    texts.map(|sql| format!("\n    {sql}")).collect()
+}
+
 /// Queries that only SQLite accepts, for a reason that SPEC.md §2.4 gives.
 fn only_theirs(sql: &str, error: &Error) -> bool {
+    let what = error.to_string();
+    // It takes a trigger of any kind for one that can write to the view.
+    if what.contains("because it is a view") && sql.contains("RETURNING") {
+        return true;
+    }
+    // It takes a row number for a view, and forgets it.
+    let rowid = ["rowid", "oid"].iter().any(|name| what.contains(name));
+    if rowid
+        && [" v SET ", ".v SET ", "INTO v(", ".v(", "v AS "]
+            .iter()
+            .any(|of| sql.contains(of))
+    {
+        return true;
+    }
+    // Of several values for a column it looks at the last.
+    if what.contains("columns assigned")
+        || (sql.contains(" SET ")
+            && ["row value", "not allowed in the GROUP BY"]
+                .iter()
+                .any(|text| what.contains(text)))
+    {
+        return true;
+    }
+    // It lets aggregates into `SET` if there is a `FROM`.
+    if what.contains("misuse") && sql.contains("UPDATE") && sql.contains("FROM") {
+        return true;
+    }
+    // It does not look at the second of two for one constraint.
+    if sql.matches("ON CONFLICT(").count() > 1 {
+        return true;
+    }
+    // Nor at these if nothing can conflict.
+    if ["ON CONFLICT DO UPDATE", "id) DO UPDATE"]
+        .iter()
+        .any(|text| sql.contains(text))
+    {
+        return true;
+    }
     match &error.kind {
         ErrorKind::NoSuch { what, .. } => *what == "collation",
         ErrorKind::Unsupported(_) => true,
@@ -345,8 +536,25 @@ fn only_theirs(sql: &str, error: &Error) -> bool {
 /// Queries that only we accept, for a reason that SPEC.md §2.4 gives.
 fn only_ours(sql: &str, ours: &Resolved, message: &str) -> bool {
     // Two tables of one name in brackets, though nothing asks for either.
+    if message.contains("string literal in single-quotes") && !ours.triggers().is_empty() {
+        return true;
+    }
+    // It does not know a view that is written to by its alias.
+    let view = |write: &Write| matches!(ours.source(write.target).kind, SourceKind::Query(_));
+    if message.contains("no such column") && sql.contains("v AS ") && ours.writes().iter().any(view)
+    {
+        return true;
+    }
+    // It renames a column of tables in brackets, and then does not find it.
+    let renamed = message.starts_with("no such column: ") && message.ends_with(":1");
+    if renamed && has_brackets(ours) {
+        return true;
+    }
     let brackets = has_brackets(ours)
-        && message.starts_with("ambiguous column name: main.")
+        && (["main.", "*."]
+            .iter()
+            .any(|table| message.starts_with(&format!("ambiguous column name: {table}")))
+            || (!ours.writes().is_empty() && message.starts_with("ambiguous column name: ")))
         && !message.contains(" at offset ");
     let known = ["HAVING", "misuse", "GROUP BY"];
     // It does not see that `true` is 1.
@@ -848,6 +1056,33 @@ pub fn round(judge: &Judge, seed: u64) -> Summary {
     own
 }
 
+/// Compares random statements that write, on a random schema.
+///
+/// # Errors
+///
+/// When the database cannot be made, or not be read by us.
+pub fn write_round(directory: &Path, seed: u64) -> Result<Summary, String> {
+    let mut rng = Rng::new(seed);
+    let mut writer = Writer {
+        rng: &mut rng,
+        names: Vec::new(),
+        calls: false,
+    };
+    let objects = writer.objects();
+    let judge = Judge::with(directory, &objects)?;
+    let mut own = Summary::default();
+    for _ in 0..200 {
+        let sql = writer.write(false);
+        own.queries += 1;
+        match judge.compare(&sql) {
+            Ok(accepted) => own.accepted += u64::from(accepted),
+            Err(what) => own.findings.push((sql, format!("{what} [seed {seed}]"))),
+        }
+    }
+    own.passed = judge.passed.into_inner();
+    Ok(own)
+}
+
 /// Compares random queries until the time is over.
 ///
 /// # Errors
@@ -865,8 +1100,15 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
         let directory = directory.join(job.to_string());
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         let judge = Judge::new(&directory)?;
+        let writes = directory.join("writes");
+        std::fs::create_dir_all(&writes).map_err(|error| error.to_string())?;
         while Instant::now() < end {
-            let own = round(&judge, seed.fetch_add(1, Ordering::Relaxed));
+            let seed = seed.fetch_add(1, Ordering::Relaxed);
+            let own = if seed.is_multiple_of(2) {
+                round(&judge, seed)
+            } else {
+                write_round(&writes, seed)?
+            };
             let mut all = all.lock().unwrap();
             all.passed += own.passed;
             all.queries += own.queries;

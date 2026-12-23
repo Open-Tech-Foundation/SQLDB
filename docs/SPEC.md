@@ -113,6 +113,13 @@ exactly.
 | An aggregate in `VALUES` with several rows is accepted before `UNION` | An error, as it is alone |
 | The permission check is not asked about every column of `USING` | It is |
 | A refused column can read as `NULL` | The statement is an error |
+| The permission check is not asked about what a generated column reads | It is, when the column is read |
+| Names and shapes after `ON CONFLICT … DO UPDATE` are not checked where nothing can conflict, nor for a second clause on one constraint | Always checked |
+| Some values that `UPDATE` overwrites, or that have a `FROM` beside them, can be a row value or an aggregate | An error |
+| A view's row number can be given a value, which is lost | An error |
+| `RETURNING` on a view that no trigger lets you write to is accepted, and does nothing | An error |
+| The alias of a view that is written to is unknown in `WHERE` | Known |
+| `sqlite_sequence` and the statistics tables can be written to | An error (§6.2) |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates; kept for existing ones |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
@@ -290,8 +297,10 @@ someone who swaps in an older copy of an encrypted file; timing attacks.
    offending value is a separate field, for the host to use or drop.
 10. **Permissions.** The host can supply a policy deciding, per connection, which
     statements, tables, columns, functions and pragmas are allowed. It covers
-    every column reference, in views, triggers and `USING` too. Ready-made:
-    `read_only`, `no_schema_changes`.
+    every column reference, in views, triggers and `USING` too, and says which
+    of them a question comes from. What a statement only maintains, such as
+    indexes and checks, is not asked about. Ready-made: `ReadOnly`, which allows
+    queries, transactions and pragmas that only read, and `NoSchemaChanges`.
 
 ### 6.3 Encryption
 

@@ -7,8 +7,9 @@ pub struct Error {
     pub kind: ErrorKind,
     /// The byte of the statement it is about, where that is known.
     pub at: Option<usize>,
-    /// The view whose query is wrong, if not the statement itself.
-    pub view: Option<Box<str>>,
+    /// The part of the schema that is wrong, if not the statement itself, such as
+    /// `the view v`.
+    pub inside: Option<Box<str>>,
 }
 
 /// What is wrong with a statement, or with the database it is for.
@@ -47,7 +48,7 @@ impl From<ErrorKind> for Error {
         Self {
             kind,
             at: None,
-            view: None,
+            inside: None,
         }
     }
 }
@@ -57,7 +58,7 @@ impl From<otf_sqldb_syntax::Error> for Error {
         Self {
             kind: ErrorKind::Syntax(error.kind),
             at: Some(error.at.start),
-            view: None,
+            inside: None,
         }
     }
 }
@@ -104,8 +105,8 @@ impl fmt::Display for Error {
         if let Some(at) = self.at {
             write!(f, ", at byte {at}")?;
         }
-        if let Some(view) = &self.view {
-            write!(f, ", in the view {view}")?;
+        if let Some(inside) = &self.inside {
+            write!(f, ", in {inside}")?;
         }
         Ok(())
     }
