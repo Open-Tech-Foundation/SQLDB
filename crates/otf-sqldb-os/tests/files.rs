@@ -10,8 +10,8 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use otf_sqldb_os::FileStorage;
 use otf_sqldb_sim::contract;
@@ -200,32 +200,44 @@ fn a_file_is_opened_once_and_closed_with_the_last_storage() {
     assert_eq!(open_in(&dir), 0);
 }
 
+/// Everyone goes on until all have had the lock, however the system shares out
+/// its time. One that is never given back runs into the deadline.
 #[test]
 fn threads_that_open_and_close_never_free_the_lock_of_another() {
     let dir = Dir::new("lock-threads");
     let owners = AtomicU32::new(0);
-    let taken = AtomicU32::new(0);
+    let done = AtomicBool::new(false);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let in_time = || assert!(Instant::now() < deadline, "the lock was never free");
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
-                for _ in 0..200 {
+                let mut taken = false;
+                while !taken || !done.load(Ordering::SeqCst) {
+                    in_time();
                     let storage = FileStorage::open(dir.db()).unwrap();
                     if locked(&storage) {
                         assert_eq!(owners.fetch_add(1, Ordering::SeqCst), 0);
-                        taken.fetch_add(1, Ordering::SeqCst);
+                        taken = true;
                         owners.fetch_sub(1, Ordering::SeqCst);
                     }
                 }
             });
         }
-        for _ in 0..10 {
+        let mut checked = 0;
+        while checked < 10 {
+            in_time();
             let storage = FileStorage::open(dir.db()).unwrap();
             if locked(&storage) {
+                assert_eq!(owners.fetch_add(1, Ordering::SeqCst), 0);
                 assert!(!another_program_can_lock(&dir.db()));
+                owners.fetch_sub(1, Ordering::SeqCst);
+                checked += 1;
             }
         }
+        done.store(true, Ordering::SeqCst);
     });
-    assert!(taken.into_inner() > 0);
+    assert!(locked(&FileStorage::open(dir.db()).unwrap()));
 }
 
 #[test]
