@@ -478,7 +478,7 @@ fn compare(connection: &Connection, storage: MemoryStorage) -> Outcome<Count> {
     }
 
     let read = crate::schema::read(&reader).map_err(|error| format!("we: {error}"))?;
-    crate::schema::compare(connection, &read)?;
+    crate::schema::compare(connection, &read).map_err(|what| format!("the schema: {what}"))?;
 
     // The schema first, as the rest is found through it.
     let schema = scan(&mut reader.table(PageNumber::MIN))?;
