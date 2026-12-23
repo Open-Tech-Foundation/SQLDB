@@ -10,7 +10,8 @@ pub enum Collation {
     /// Byte by byte.
     #[default]
     Binary,
-    /// As `Binary`, with `A` to `Z` equal to `a` to `z`.
+    /// As `Binary`, with `A` to `Z` equal to `a` to `z`. Of texts that are alike up to
+    /// a zero byte the shorter is less, whatever follows it, as in SQLite.
     NoCase,
     /// As `Binary`, without spaces at the end.
     RTrim,
@@ -22,10 +23,18 @@ impl Collation {
     pub fn compare(self, left: &[u8], right: &[u8]) -> Ordering {
         match self {
             Self::Binary => left.cmp(right),
-            Self::NoCase => left
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .cmp(right.iter().map(u8::to_ascii_lowercase)),
+            Self::NoCase => {
+                for (left, right) in left.iter().zip(right) {
+                    let order = left.to_ascii_lowercase().cmp(&right.to_ascii_lowercase());
+                    if order.is_ne() {
+                        return order;
+                    }
+                    if *left == 0 {
+                        break;
+                    }
+                }
+                left.len().cmp(&right.len())
+            }
             Self::RTrim => trimmed(left).cmp(trimmed(right)),
         }
     }
@@ -171,6 +180,10 @@ mod tests {
         assert_eq!(NoCase.compare(b"a", b"B"), Ordering::Less);
         assert_eq!(NoCase.compare(b"aBc", b"AbC"), Ordering::Equal);
         assert_eq!(NoCase.compare(b"ab", b"ABC"), Ordering::Less);
+        assert_eq!(NoCase.compare(b"a\0b", b"A\0a"), Ordering::Equal);
+        assert_eq!(NoCase.compare(b"a\0b", b"a\0aa"), Ordering::Less);
+        assert_eq!(NoCase.compare(b"a\0z", b"ab"), Ordering::Less);
+        assert_eq!(Binary.compare(b"a\0b", b"a\0aa"), Ordering::Greater);
         // Only English letters: É and é differ.
         assert_ne!(
             NoCase.compare("É".as_bytes(), "é".as_bytes()),
