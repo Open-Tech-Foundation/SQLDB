@@ -164,6 +164,8 @@ impl Header {
     /// # Errors
     ///
     /// When this is shorter than a header.
+    ///
+    /// See [`schema_changed`](Self::schema_changed) for a change of the schema.
     pub fn update(page: &mut [u8], pages: u32, first_trunk: u32, free_pages: u32) -> Result<()> {
         let short = Error::NotADatabase("shorter than its header");
         let counter = u32_at(page, 24).ok_or(short)?.wrapping_add(1);
@@ -178,6 +180,24 @@ impl Header {
             put_u32(page, at, value).ok_or(short)?;
         }
         put_u16(page, 18, 0x0202).ok_or(short)
+    }
+
+    /// Records in page 1 that the schema changed, so that whoever knows it reads it
+    /// again. A file that never had a table gets schema format 4 and UTF-8 text.
+    ///
+    /// # Errors
+    ///
+    /// When this is shorter than a header.
+    pub fn schema_changed(page: &mut [u8]) -> Result<()> {
+        let short = Error::NotADatabase("shorter than its header");
+        let cookie = u32_at(page, 40).ok_or(short)?.wrapping_add(1);
+        put_u32(page, 40, cookie).ok_or(short)?;
+        for (at, value) in [(44, 4), (56, 1)] {
+            if u32_at(page, at).ok_or(short)? == 0 {
+                put_u32(page, at, value).ok_or(short)?;
+            }
+        }
+        Ok(())
     }
 
     /// The bytes of a page that hold database content: at least 480.
@@ -219,11 +239,15 @@ mod tests {
 
     /// The header with some bytes changed.
     fn with(changes: &[(usize, u8)]) -> Result<Header> {
+        Header::parse(&with_bytes(changes))
+    }
+
+    fn with_bytes(changes: &[(usize, u8)]) -> [u8; 100] {
         let mut bytes = valid();
         for (at, byte) in changes {
             bytes[*at] = *byte;
         }
-        Header::parse(&bytes)
+        bytes
     }
 
     #[test]
@@ -263,6 +287,22 @@ mod tests {
         bytes[24..28].fill(0xff);
         Header::update(&mut bytes, 90, 0, 0).unwrap();
         assert_eq!(Header::parse(&bytes).unwrap().change_counter, 0);
+    }
+
+    #[test]
+    fn a_changed_schema() {
+        let mut bytes = with_bytes(&[(47, 0), (59, 0)]);
+        Header::schema_changed(&mut bytes).unwrap();
+        let header = Header::parse(&bytes).unwrap();
+        assert_eq!((header.schema_cookie, header.schema_format), (1, 4));
+        assert_eq!(bytes[56..60], [0, 0, 0, 1]);
+        // What a file already has stays.
+        let mut bytes = with_bytes(&[(47, 3)]);
+        bytes[40..44].fill(0xff);
+        Header::schema_changed(&mut bytes).unwrap();
+        let header = Header::parse(&bytes).unwrap();
+        assert_eq!((header.schema_cookie, header.schema_format), (0, 3));
+        assert!(Header::schema_changed(&mut bytes[..50]).is_err());
     }
 
     #[test]

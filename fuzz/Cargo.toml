@@ -14,6 +14,7 @@ cargo-fuzz = true
 [dependencies]
 # The fuzzing runtime, never shipped.
 libfuzzer-sys = "0.4.13"
+otf-sqldb = { path = "../crates/otf-sqldb" }
 otf-sqldb-format = { path = "../crates/otf-sqldb-format" }
 otf-sqldb-engine = { path = "../crates/otf-sqldb-engine" }
 otf-sqldb-storage = { path = "../crates/otf-sqldb-storage" }
@@ -106,6 +107,13 @@ bench = false
 [[bin]]
 name = "run"
 path = "fuzz_targets/run.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "script"
+path = "fuzz_targets/script.rs"
 test = false
 doc = false
 bench = false

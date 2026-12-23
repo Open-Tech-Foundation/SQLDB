@@ -52,6 +52,21 @@ fn over(source: SourceId, on: Vec<ExprId>) -> Join {
 }
 
 impl Scans {
+    /// Finds the rows of the one table that is defined.
+    pub(super) fn of_table(resolved: &Resolved) -> Self {
+        let mut rows = Select::default();
+        rows.from.extend(
+            resolved
+                .tables()
+                .iter()
+                .map(|table| over(table.row, Vec::new())),
+        );
+        Self {
+            rows,
+            children: Vec::new(),
+        }
+    }
+
     pub(super) fn new(resolved: &Resolved) -> Self {
         let mut rows = Select::default();
         if let Some(write) = resolved.root_write.map(|id| resolved.write(id)) {
@@ -307,10 +322,46 @@ impl<'a> Compiler<'a> {
         self.here(right)
     }
 
+    /// Makes the entries of an index that is still empty.
+    pub(super) fn fill(&mut self, index: usize) -> Result<()> {
+        let own = self.resolved.tables().first();
+        let own = own.ok_or_else(|| internal("the definition of a table"))?;
+        let target = self.target(&own.table)?;
+        self.program.writes = true;
+        self.nest();
+        let done = self.label()?;
+        let scans = self.scans;
+        let opened = self.open(&scans.rows, &[], &mut Output::none(done), done)?;
+        let entries = self.entries(&target, self.env, &[index])?;
+        let row = self.take(target.width())?;
+        self.place_of(&target, own.row, row)?;
+        let new = New {
+            rowid: None,
+            first: row,
+            env: self.env,
+        };
+        let how = How {
+            conflict: None,
+            next: opened.next,
+            counted: false,
+        };
+        // The row is not new, so only the index is looked at.
+        self.check_unique(&target, new, &entries, Some((row, false)), how)?;
+        self.each_entry(&target, &entries, |entry, root| I::PutEntry {
+            root,
+            key: entry.key,
+            record: entry.record,
+        })?;
+        self.end(opened)?;
+        self.here(done)
+    }
+
     /// Fails if rows refer to this key and it is not there. Otherwise it jumps.
     fn must_have_parent(&mut self, link: usize, key: Register, right: Label) -> Result<()> {
-        let converted = self.as_parent(link, key)?;
-        self.has_parent(link, converted, right)?;
+        if !self.link(link)?.orphan {
+            let converted = self.as_parent(link, key)?;
+            self.has_parent(link, converted, right)?;
+        }
         let there = self.has_children(link, key)?;
         self.emit(I::JumpUnless {
             value: there,

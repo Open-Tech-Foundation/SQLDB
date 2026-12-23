@@ -6,7 +6,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use otf_sqldb_format::{KeyPart, Places, Record};
-use otf_sqldb_storage::{Changes, Cursor, MemoryStorage, Resting, Source, Storage};
+use otf_sqldb_storage::{Changes, Cursor, MemoryStorage, Reader, Resting, Source, Storage};
 use otf_sqldb_syntax::Binary;
 
 use crate::aggregate::Groups;
@@ -14,7 +14,7 @@ use crate::error::{Error, ErrorKind, Result, Undoes, invalid};
 use crate::pattern::{Wildcards, matches, single};
 use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
 use crate::resolved::Comparison;
-use crate::sort::{Row, RowKey, Seen, Sorter, search, size};
+use crate::sort::{Row as Kept, RowKey, Seen, Sorter, search, size};
 use crate::value::{OwnedValue, arithmetic, joined};
 
 mod change;
@@ -106,6 +106,20 @@ impl<S: Source> Base for &S {
     }
 }
 
+/// A snapshot that is given up with the rows.
+impl<S: Storage> Base for Reader<S> {
+    type Source = Self;
+    type Storage = MemoryStorage;
+
+    fn source(&self) -> &Self {
+        self
+    }
+
+    fn changes(&mut self) -> Option<&mut Changes<MemoryStorage>> {
+        None
+    }
+}
+
 impl<T: Storage> Base for &mut Changes<T> {
     type Source = Changes<T>;
     type Storage = T;
@@ -134,7 +148,7 @@ struct Scan {
 /// Rows kept to be gone through several times.
 #[derive(Debug, Default)]
 struct Store {
-    rows: Vec<Row>,
+    rows: Vec<Kept>,
     /// Those that are marked.
     marks: BTreeSet<usize>,
     /// The memory it takes.
@@ -198,6 +212,35 @@ pub struct Rows<'a, B> {
     done: bool,
 }
 
+/// A row of a result. It is there until the next one is asked for.
+#[derive(Debug, Clone, Copy)]
+pub struct Row<'r>(&'r [Slot]);
+
+impl<'r> Row<'r> {
+    /// How many columns it has.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether it has none, which no query's row does.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The value of a column, from 0 on.
+    #[must_use]
+    pub fn value(&self, column: usize) -> Option<&'r OwnedValue> {
+        self.0.get(column).map(|slot| &slot.value)
+    }
+
+    /// All values.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = &'r OwnedValue> + use<'r> {
+        self.0.iter().map(|slot| &slot.value)
+    }
+}
+
 impl<B> fmt::Debug for Rows<'_, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rows")
@@ -238,7 +281,9 @@ impl Program {
         self.run_on(changes, parameters, limits, stop)
     }
 
-    fn run_on<'a, B: Base>(
+    /// The same on either of these.
+    #[must_use]
+    pub fn run_on<'a, B: Base>(
         &'a self,
         base: B,
         parameters: &'a [OwnedValue],
@@ -348,7 +393,7 @@ impl<B: Base> Rows<'_, B> {
     /// When the database is damaged or cannot be read, a value is not allowed where
     /// it is used, a limit is passed, or the host stops it.
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<impl ExactSizeIterator<Item = &OwnedValue>>> {
+    pub fn next(&mut self) -> Result<Option<Row<'_>>> {
         if self.done {
             return Ok(None);
         }
@@ -374,7 +419,7 @@ impl<B: Base> Rows<'_, B> {
         let first = self.program.first as usize;
         let row = self.registers.get(first..).unwrap_or_default();
         let row = row.get(..self.program.columns.len()).unwrap_or_default();
-        Ok(Some(row.iter().map(|slot| &slot.value)))
+        Ok(Some(Row(row)))
     }
 
     /// Hands over the keys that are to be checked later.
@@ -915,7 +960,7 @@ impl<B: Base> Rows<'_, B> {
     }
 
     /// Copies registers side by side.
-    fn row(&self, first: Register, width: usize) -> Result<Row> {
+    fn row(&self, first: Register, width: usize) -> Result<Kept> {
         let first = first as usize;
         let slots = self.registers.get(first..first.saturating_add(width));
         let slots = slots.ok_or_else(|| internal("a row"))?;
@@ -1036,7 +1081,7 @@ impl<B: Base> Rows<'_, B> {
             | I::SetMove { first, .. }
             | I::Member { first, .. } => self.row(first, width)?,
             I::SetItem { last, .. } => self.row(last, width)?,
-            _ => Row::default(),
+            _ => Kept::default(),
         };
         self.spend(search(&row, count))?;
         let own = self.sets.get_mut(set as usize);
@@ -1150,7 +1195,7 @@ impl<B: Base> Rows<'_, B> {
         };
         let row = match instruction {
             I::Put { first, .. } => self.row(first, width)?,
-            _ => Row::default(),
+            _ => Kept::default(),
         };
         let own = self.stores.get_mut(store as usize);
         let own = own.ok_or_else(|| internal("a store"))?;

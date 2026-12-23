@@ -461,6 +461,8 @@ pub(crate) struct Link {
     pub same: Vec<ExprId>,
     /// Whether it is checked when the transaction ends.
     pub deferred: bool,
+    /// Whether there is no parent any more. Then the child stands for it here.
+    pub orphan: bool,
     /// Whether rows of the child are inserted or changed so that it has to be
     /// checked.
     pub checked: bool,

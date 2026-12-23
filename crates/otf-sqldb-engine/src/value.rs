@@ -239,6 +239,52 @@ impl From<Option<bool>> for OwnedValue {
     }
 }
 
+impl From<bool> for OwnedValue {
+    fn from(truth: bool) -> Self {
+        Self::Integer(i64::from(truth))
+    }
+}
+
+impl From<f64> for OwnedValue {
+    /// Not a number is `NULL`, as in SQLite.
+    fn from(value: f64) -> Self {
+        Self::real(value)
+    }
+}
+
+/// Values of these types, and the same or `NULL`.
+macro_rules! from {
+    ($($type:ty: $value:ident => $made:expr;)*) => {$(
+        impl From<$type> for OwnedValue {
+            fn from($value: $type) -> Self {
+                $made
+            }
+        }
+
+        impl From<Option<$type>> for OwnedValue {
+            fn from(value: Option<$type>) -> Self {
+                value.map_or(Self::Null, Self::from)
+            }
+        }
+    )*};
+}
+
+from! {
+    i64: value => Self::Integer(value);
+    i32: value => Self::Integer(value.into());
+    u32: value => Self::Integer(value.into());
+    &str: text => Self::text(text);
+    String: text => Self::Text(text.into_bytes().into());
+    &[u8]: bytes => Self::Blob(bytes.into());
+    Vec<u8>: bytes => Self::Blob(bytes.into());
+}
+
+impl From<Option<f64>> for OwnedValue {
+    fn from(value: Option<f64>) -> Self {
+        value.map_or(Self::Null, Self::from)
+    }
+}
+
 impl From<Number> for OwnedValue {
     fn from(number: Number) -> Self {
         match number {

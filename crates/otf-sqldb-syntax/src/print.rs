@@ -790,7 +790,7 @@ impl<'t> Line<'t> {
         self.word_if(table.if_not_exists, "IF NOT EXISTS");
         self.object(&table.name);
         match &table.body {
-            TableBody::Select(select) => {
+            TableBody::Select { select, .. } => {
                 self.word("AS");
                 self.select(*select);
             }

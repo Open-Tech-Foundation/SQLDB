@@ -839,7 +839,7 @@ impl Table {
         let mut running = program.run(&self.reader, &given, limits, None);
         let mut rows = Vec::new();
         while let Some(row) = running.next()? {
-            rows.push(row.map(ours).collect());
+            rows.push(row.iter().map(ours).collect());
         }
         Ok((rows, searched))
     }

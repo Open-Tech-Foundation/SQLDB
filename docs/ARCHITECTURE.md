@@ -339,11 +339,24 @@ then the changes to the table and its indexes.
   the transaction, it is broken if the parent is still missing and a row still refers to
   it. So nothing is counted, and nothing can be miscounted.
 
+**Changes of the schema** (`define.rs`) are no programs. They work on the schema's table
+and on whole trees, and leave to a program what goes through rows: filling an index,
+copying what a query gives, or deleting the rows of a table that others refer to before
+it goes. An index is filled in the order of the table, not sorted first. The new schema
+is made from the old one and the new rows, by the code that reads one from a file, so
+nothing can be written that could not be read again.
+
+**A connection** (`otf-sqldb`) has nothing open, a snapshot, or the write transaction.
+`BEGIN` alone opens nothing. The first statement that writes turns the snapshot into the
+write transaction, if nobody has committed since. A savepoint from before that is made
+then, as nothing was written until it. The schema is kept with its version in the file,
+and read again if that is another, or after what was not committed.
+
 **Rows** are written straight into the host's buffer, encoded once, in whatever format
 the host's writer uses.
 
-**Schema changes** by another connection are noticed at the start of a
-transaction. Affected statements are compiled again.
+Statements are compiled each time they run. Keeping them is still to come, with their
+schema's version.
 
 ## 6. Extensions
 

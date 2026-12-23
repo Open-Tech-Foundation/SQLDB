@@ -93,7 +93,7 @@ exactly.
 
 - **`STRICT` tables** are fully supported.
 - **Ordinary tables** are the default, as in SQLite.
-- **Opt-in:** `strict_tables: "require"` refuses to create a table that is not
+- **Opt-in:** `strict_tables` refuses to create a table that is not
   `STRICT`.
 
 ### 2.4 Intended differences from SQLite
@@ -103,6 +103,7 @@ exactly.
 | Foreign keys off unless enabled | On. `PRAGMA foreign_keys = OFF` still works, for migrations |
 | `"text"` becomes a string when no column has that name | An error naming the column. Accepted only when read from an existing schema |
 | An unknown `PRAGMA` is ignored | An error |
+| `PRAGMA foreign_keys` in a transaction, and `defer_foreign_keys` outside one, do nothing | An error |
 | Only the first statement of a text is prepared | An error, unless run as a script |
 | A condition or order that cannot matter is not checked: `nosuch AND 0`, `x IN ()`, the order in `EXISTS` | Names and shapes are always checked |
 | `COLLATE nosuch` is accepted where nothing is compared | An error |
@@ -131,7 +132,8 @@ exactly.
 | In a `STRICT` table a row that is ignored for its row number may have a value of a wrong type | An error |
 | Without a free row number, `AUTOINCREMENT` undoes the whole transaction | Only the statement |
 | A replaced row's foreign keys can damage the indexes of the row that replaces it (RESEARCH §1.8) | Its foreign keys are checked, and its indexes are right |
-| `NULL` allowed in most primary keys | Refused in tables SQLDB creates; kept for existing ones |
+| `NULL` allowed in most primary keys | Refused in tables SQLDB creates, whose stored SQL says `NOT NULL` for it; kept for existing ones |
+| The definition of a table made from a query is stored over several lines if it is long | Always on one line, with every name in quotes |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
 nothing is accepted and then ignored.
@@ -388,20 +390,31 @@ and `trigram`; `bm25`, `highlight`, `snippet`; external-content tables.
 
 ```rust
 let db = Database::open(storage, Options::default())?;
-let mut conn = db.connect()?;
+let mut conn = db.connect();
 
-conn.execute("INSERT INTO users (name) VALUES (?1)", params!["Ada"])?;
+conn.execute("INSERT INTO users (name) VALUES (?1)", &params!["Ada"])?;
 
-let mut rows = conn.query("SELECT id, name FROM users WHERE id > ?1", params![0])?;
+let mut rows = conn.query("SELECT id, name FROM users WHERE id > ?1", &params![0])?;
 while let Some(row) = rows.next()? {
     let name: &str = row.get(1)?;
 }
+drop(rows);
 
-let tx = conn.begin(Mode::Write)?;   // BEGIN IMMEDIATE; dropping it rolls back
+let mut tx = conn.begin(Mode::Write)?;   // BEGIN IMMEDIATE; dropping it rolls back
+tx.execute("DELETE FROM users", &[])?;
 tx.commit()?;
 ```
 
-- `execute` and `query` take one statement. `execute_script` takes several.
+- `execute` and `query` take one statement. `execute_script` takes several, without
+  parameters, and stops at the first that fails.
+- `row.get` converts nothing that could lose something: a text is no number, and
+  `NULL` needs an `Option`.
+- The rows of a query outside a transaction are of the moment it was asked. Others can
+  write meanwhile.
+- A statement that fails leaves nothing behind, and its transaction goes on, unless
+  `ON CONFLICT` says otherwise.
+- A `COMMIT` that finds a deferred foreign key broken fails, and the transaction stays
+  open.
 - `conn.interrupt_handle()` cancels from another thread.
 - `db.backup(&mut writer)` streams a consistent copy, WAL included, while others
   read and write.

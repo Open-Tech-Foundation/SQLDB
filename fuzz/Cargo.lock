@@ -70,6 +70,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "otf-sqldb"
+version = "0.0.0"
+dependencies = [
+ "otf-sqldb-engine",
+ "otf-sqldb-format",
+ "otf-sqldb-storage",
+ "otf-sqldb-syntax",
+]
+
+[[package]]
 name = "otf-sqldb-engine"
 version = "0.0.0"
 dependencies = [
@@ -87,6 +97,7 @@ name = "otf-sqldb-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "otf-sqldb",
  "otf-sqldb-engine",
  "otf-sqldb-format",
  "otf-sqldb-storage",

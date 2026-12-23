@@ -651,7 +651,11 @@ pub struct CreateTable {
 #[allow(missing_docs)]
 pub enum TableBody {
     /// `AS SELECT …`
-    Select(SelectId),
+    Select {
+        select: SelectId,
+        /// The byte where the query starts.
+        at: u32,
+    },
     Columns {
         columns: Vec<Column>,
         constraints: Vec<Constraint<TableConstraint>>,
@@ -666,6 +670,8 @@ pub enum TableBody {
 pub struct Column {
     pub name: Name,
     pub type_name: TypeName,
+    /// The byte after its name and type, where the constraints start.
+    pub end: u32,
     pub constraints: Vec<Constraint<ColumnConstraint>>,
 }
 

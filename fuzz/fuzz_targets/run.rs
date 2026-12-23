@@ -117,7 +117,7 @@ fuzz_target!(|bytes: &[u8]| {
     let failed = loop {
         match rows.next() {
             Ok(Some(row)) => {
-                for value in row {
+                for value in row.iter() {
                     match value {
                         OwnedValue::Real(value) => assert!(!value.is_nan()),
                         OwnedValue::Text(bytes) | OwnedValue::Blob(bytes) => {

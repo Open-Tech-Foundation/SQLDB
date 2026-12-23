@@ -161,3 +161,20 @@ for number, query in enumerate(
     )
 ):
     seed("run", f"joined-{number}", query.encode())
+
+# Scripts, each after the byte that says on which database it runs. 0 is a new one,
+# and others have tables from `script.rs`, with one byte of the file changed or not.
+for number, script in enumerate([
+    "CREATE TABLE x(a UNIQUE, b DEFAULT 3); INSERT INTO x VALUES (1, 2), (2, 3);"
+    "UPDATE OR REPLACE x SET a = 1; DELETE FROM x WHERE b; DROP TABLE x",
+    "BEGIN; INSERT INTO c VALUES (9, 9); SAVEPOINT s; DROP TABLE p; ROLLBACK TO s; COMMIT",
+    "CREATE UNIQUE INDEX i ON p(b || a) WHERE a > 1; DELETE FROM p; DROP INDEX i",
+    "CREATE TABLE y AS SELECT * FROM p JOIN c; CREATE VIEW v AS SELECT * FROM y;"
+    "INSERT INTO y SELECT * FROM v; DROP VIEW v",
+    "PRAGMA foreign_keys = OFF; DROP TABLE p; PRAGMA foreign_keys = ON; INSERT INTO c VALUES (1, 1)",
+    "SAVEPOINT a; INSERT INTO w VALUES (1, 2); RELEASE a; REPLACE INTO w VALUES (1, 3)",
+    "INSERT INTO sqlite_sequence VALUES ('p', 'x'); INSERT INTO p(a) VALUES (1); DELETE FROM sqlite_sequence",
+]):
+    seed("script", f"new-{number}", b"\0\0\0" + script.encode())
+    seed("script", f"made-{number}", b"\1\0\0" + script.encode())
+    seed("script", f"hurt-{number}", bytes([2, number * 5, number * 31]) + script.encode())

@@ -41,6 +41,11 @@ versioning: [SemVer](https://semver.org/).
   defaults, `NOT NULL`, `CHECK`, `UNIQUE`, `STRICT`, `AUTOINCREMENT`, every kind of `ON
   CONFLICT`, and foreign keys with all their actions. `tsr referee:writes` compares
   random ones with SQLite.
+- `Database` and `Connection` in `otf-sqldb`: statements with parameters, queries,
+  scripts, transactions, savepoints, foreign keys checked at the end, stopping from
+  another thread, and errors with codes. `Options::untrusted()` for SQL from others.
+- `CREATE` and `DROP` for tables, indexes and views, and `CREATE TABLE … AS`. The primary
+  key of a new table is `NOT NULL`, which its stored definition says too.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
   followed. `Program::plan` says what was chosen.

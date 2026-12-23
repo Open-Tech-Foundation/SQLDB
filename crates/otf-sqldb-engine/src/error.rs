@@ -123,7 +123,85 @@ impl fmt::Display for Constraint {
 /// What functions of this crate return.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// What went wrong, for a program to act on. These stay as they are from version to
+/// version, and new ones can come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[allow(missing_docs)]
+#[non_exhaustive]
+pub enum ErrorCode {
+    Syntax,
+    /// No table, column or the like of that name.
+    NoSuch,
+    Ambiguous,
+    Denied,
+    Unsupported,
+    Invalid,
+    NotNullViolation,
+    CheckViolation,
+    UniqueViolation,
+    PrimaryKeyViolation,
+    ForeignKeyViolation,
+    /// A type that a `STRICT` table does not take.
+    TypeViolation,
+    LimitExceeded,
+    Interrupted,
+    /// Someone else uses the database. Trying again can help.
+    Busy,
+    /// Someone committed since the transaction began to read. It has to start again.
+    BusySnapshot,
+    Corrupt,
+    ReadOnly,
+    Io,
+    /// A fault in SQLDB itself.
+    Internal,
+}
+
 impl Error {
+    /// What went wrong, for a program to act on.
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        use otf_sqldb_format::Error as Format;
+        use otf_sqldb_storage::Error as Storage;
+        let format = |error: &Format| match error {
+            Format::Unsupported(_) => ErrorCode::Unsupported,
+            _ => ErrorCode::Corrupt,
+        };
+        match &self.kind {
+            ErrorKind::Syntax(otf_sqldb_syntax::ErrorKind::Limit(_)) | ErrorKind::Limit(_) => {
+                ErrorCode::LimitExceeded
+            }
+            ErrorKind::Syntax(otf_sqldb_syntax::ErrorKind::Unsupported(_))
+            | ErrorKind::Unsupported(_) => ErrorCode::Unsupported,
+            ErrorKind::Syntax(_) => ErrorCode::Syntax,
+            ErrorKind::Storage(error) => match error {
+                Storage::Io(_) | Storage::Stopped => ErrorCode::Io,
+                Storage::Unsupported(_) => ErrorCode::Unsupported,
+                Storage::Page(_, error) => format(error),
+                Storage::ReadOnly(_) => ErrorCode::ReadOnly,
+                Storage::Full | Storage::TooLarge => ErrorCode::LimitExceeded,
+                Storage::Busy => ErrorCode::Busy,
+                Storage::BusySnapshot => ErrorCode::BusySnapshot,
+                _ => ErrorCode::Invalid,
+            },
+            ErrorKind::Record(error) => format(error),
+            ErrorKind::Schema { .. } => ErrorCode::Corrupt,
+            ErrorKind::NoSuch { .. } => ErrorCode::NoSuch,
+            ErrorKind::Ambiguous(_) => ErrorCode::Ambiguous,
+            ErrorKind::Denied(_) => ErrorCode::Denied,
+            ErrorKind::Invalid(_) => ErrorCode::Invalid,
+            ErrorKind::Constraint(constraint) => match constraint.kind {
+                ConstraintKind::NotNull => ErrorCode::NotNullViolation,
+                ConstraintKind::Check => ErrorCode::CheckViolation,
+                ConstraintKind::Unique => ErrorCode::UniqueViolation,
+                ConstraintKind::PrimaryKey => ErrorCode::PrimaryKeyViolation,
+                ConstraintKind::ForeignKey => ErrorCode::ForeignKeyViolation,
+                ConstraintKind::Type(_) => ErrorCode::TypeViolation,
+            },
+            ErrorKind::Interrupted => ErrorCode::Interrupted,
+            ErrorKind::Internal(_) => ErrorCode::Internal,
+        }
+    }
+
     /// What is to be undone when a statement fails with this.
     #[must_use]
     pub fn undoes(&self) -> Undoes {

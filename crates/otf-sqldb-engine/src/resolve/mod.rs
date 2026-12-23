@@ -10,16 +10,19 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context as Wake, Poll, Waker};
 
 use otf_sqldb_syntax::{self as syntax, Name, Parsed, Statement, Tree};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::policy::{Access, Action, Inside, Policy};
+use crate::policy::{Access, Action, AllowAll, Inside, Policy};
 use crate::resolved::{
-    Expr, ExprId, FiredId, Join, Query, QueryId, Resolved, Source, SourceId, WriteId,
+    Expr, ExprId, FiredId, Join, Query, QueryId, Resolved, Source, SourceId, Write, WriteId,
+    WriteKind,
 };
 use crate::schema::Schema;
+use crate::table::Table;
 pub use keys::ForeignKeys;
 pub(crate) use keys::replaces;
 use schema::{Job, Known};
@@ -97,25 +100,9 @@ pub fn resolve(
     policy: &dyn Policy,
     limits: &QueryLimits,
 ) -> Result<Resolved> {
-    let resolver = Resolver {
-        schema,
-        policy,
-        limits: *limits,
-        most: limits.expanded.saturating_add(sql.len()),
-        state: RefCell::default(),
-        request: Cell::new(None),
-        depth: Cell::new(0),
-    };
-    let context = Context {
-        tree: &parsed.tree,
-        sql,
-        scope: None,
-        with: None,
-        inside: None,
-        rows: None,
-        quiet: false,
-        rule: Rule::Free,
-    };
+    let most = limits.expanded.saturating_add(sql.len());
+    let resolver = Resolver::new(schema, policy, limits, most, Purpose::Run);
+    let context = Context::first(&parsed.tree, sql);
     let first = match &parsed.statement {
         Statement::Select(select) => Request::Query(context, *select, None),
         Statement::Insert(insert) => Request::Write(context, Writing::Insert(insert)),
@@ -145,23 +132,84 @@ pub(crate) fn later(
     schema: &Schema,
     limits: &QueryLimits,
 ) -> Result<Option<Resolved>> {
-    let resolver = Resolver {
-        schema,
-        policy: &crate::policy::AllowAll,
-        limits: *limits,
-        most: limits.expanded,
-        state: RefCell::default(),
-        request: Cell::new(None),
-        depth: Cell::new(0),
-    };
+    let resolver = Resolver::new(schema, &AllowAll, limits, limits.expanded, Purpose::Run);
     let Some(table) = schema.table(&later.child) else {
         return Ok(None);
     };
     if table.foreign_keys.len() <= later.key {
         return Ok(None);
     }
-    resolver.link(table, later.key, |link| link.checked = true)?;
+    match resolver.link(table, later.key, |link| link.checked = true) {
+        Ok(()) => {}
+        // The parent was dropped, or made anew without the key.
+        Err(Error {
+            kind: ErrorKind::NoSuch { .. } | ErrorKind::Invalid(_),
+            ..
+        }) => resolver.link_orphan(table, later.key)?,
+        Err(error) => return Err(error),
+    }
     resolver.finish().map(Some)
+}
+
+/// Asks whether a statement may run that has no names to settle, such as `BEGIN`.
+///
+/// # Errors
+///
+/// When `policy` refuses.
+pub fn permit(parsed: &Parsed, sql: &str, policy: &dyn Policy) -> Result<()> {
+    let limits = QueryLimits::default();
+    let schema = Schema::empty()?;
+    let resolver = Resolver::new(&schema, policy, &limits, 0, Purpose::Run);
+    resolver.ask(Context::first(&parsed.tree, sql), &parsed.statement)
+}
+
+/// Settles the names in the definition of a new table, or in that of a new index and
+/// those that the table had. An error says what is wrong with it.
+pub(crate) fn definition(
+    schema: &Schema,
+    table: &Arc<Table>,
+    index: Option<usize>,
+    limits: &QueryLimits,
+) -> Result<Resolved> {
+    let most = limits.expanded.saturating_add(table.definition.sql.len());
+    let purpose = Purpose::Define(index);
+    let resolver = Resolver::new(schema, &AllowAll, limits, most, purpose);
+    resolver.writes_to(table, index.is_none())?;
+    resolver.finish()
+}
+
+/// What it takes to remove all rows of a table that is to be dropped: no triggers
+/// run, and foreign keys that make no sense are left alone.
+pub(crate) fn emptying(
+    schema: &Schema,
+    table: &Arc<Table>,
+    limits: &QueryLimits,
+) -> Result<Resolved> {
+    let resolver = Resolver::new(schema, &AllowAll, limits, limits.expanded, Purpose::Drop);
+    let (target, _) = resolver.table_scope(table)?;
+    resolver.writes_to(table, false)?;
+    resolver.keys(table, keys::Change::Delete)?;
+    let mut out = resolver.finish()?;
+    out.root_write = Some(WriteId(number(out.writes.len())?));
+    out.writes.push(Write {
+        target,
+        conflict: None,
+        kind: WriteKind::Delete { filter: None },
+        returning: None,
+        triggers: Vec::new(),
+    });
+    Ok(out)
+}
+
+/// What names are settled for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    /// To run a statement.
+    Run,
+    /// To see whether a new table makes sense, or a new index at this place.
+    Define(Option<usize>),
+    /// To empty a table that goes.
+    Drop,
 }
 
 /// Where a part of a statement stands.
@@ -179,7 +227,27 @@ struct Context<'a> {
     rows: Option<Rows>,
     /// Whether the host is not asked, as the statement does not read this.
     quiet: bool,
+    /// Whether it is new to the schema, where old definitions may have strings in
+    /// double quotes.
+    strict: bool,
     rule: Rule,
+}
+
+impl<'a> Context<'a> {
+    /// That of a whole statement.
+    fn first(tree: &'a Tree, sql: &'a str) -> Self {
+        Self {
+            tree,
+            sql,
+            scope: None,
+            with: None,
+            inside: None,
+            rows: None,
+            quiet: false,
+            strict: false,
+            rule: Rule::Free,
+        }
+    }
 }
 
 /// The rows a trigger can use.
@@ -286,6 +354,7 @@ struct Resolver<'a> {
     schema: &'a Schema,
     policy: &'a dyn Policy,
     limits: QueryLimits,
+    purpose: Purpose,
     /// The most nodes.
     most: usize,
     state: RefCell<State<'a>>,
@@ -303,6 +372,25 @@ enum Slot<'a> {
 type Task<'t> = Pin<Box<dyn Future<Output = Result<Answer>> + 't>>;
 
 impl<'a> Resolver<'a> {
+    fn new(
+        schema: &'a Schema,
+        policy: &'a dyn Policy,
+        limits: &QueryLimits,
+        most: usize,
+        purpose: Purpose,
+    ) -> Self {
+        Resolver {
+            schema,
+            policy,
+            limits: *limits,
+            purpose,
+            most,
+            state: RefCell::default(),
+            request: Cell::new(None),
+            depth: Cell::new(0),
+        }
+    }
+
     /// Resolves what the schema adds.
     fn finish(self) -> Result<Resolved> {
         loop {

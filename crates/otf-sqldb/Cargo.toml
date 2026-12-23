@@ -13,5 +13,11 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[dependencies]
+otf-sqldb-engine.workspace = true
+otf-sqldb-format.workspace = true
+otf-sqldb-storage.workspace = true
+otf-sqldb-syntax.workspace = true
+
 [lints]
 workspace = true

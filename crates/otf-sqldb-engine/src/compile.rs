@@ -318,6 +318,17 @@ pub fn check_later(
     compiler.finish().map(Some)
 }
 
+/// A program that makes the entries of an index, which is empty and one of the table
+/// that this defines.
+pub(crate) fn fill(resolved: &Resolved, index: usize, limits: &QueryLimits) -> Result<Program> {
+    let scans = Scans::of_table(resolved);
+    // An index cannot be read while it is made.
+    let planner = Planner { lookups: false };
+    let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
+    compiler.fill(index)?;
+    compiler.finish()
+}
+
 impl<'a> Compiler<'a> {
     fn new(
         resolved: &'a Resolved,

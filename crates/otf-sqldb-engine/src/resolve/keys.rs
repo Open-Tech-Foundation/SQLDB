@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use otf_sqldb_syntax::{Action as Do, Binary, Conflict};
 
-use super::{Resolver, Rule};
-use crate::error::{ErrorKind, Result};
+use super::{Purpose, Resolver, Rule};
+use crate::error::{Error, ErrorKind, Result};
 use crate::policy::Action;
 use crate::resolved::{Expr, Link, Source, SourceKind, Unique};
 use crate::table::{ForeignKey, Indexed, Origin, Table, TableKind, folded, same_name};
@@ -154,10 +154,19 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let deletes = change == Change::Delete;
-                self.link(child, place, |link| {
+                let done = self.link(child, place, |link| {
                     link.deletes |= deletes;
                     link.updates |= !deletes;
-                })?;
+                });
+                match done {
+                    Ok(()) => {}
+                    // One that makes no sense must not keep a table from being dropped.
+                    Err(Error {
+                        kind: ErrorKind::Invalid(_),
+                        ..
+                    }) if self.purpose == Purpose::Drop => continue,
+                    Err(error) => return Err(error),
+                }
                 let act = if deletes {
                     key.on_delete
                 } else {
@@ -222,6 +231,17 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
+    /// Notes a foreign key whose parent is gone. Every row that uses it is wrong.
+    pub(super) fn link_orphan(&self, child: &'a Arc<Table>, place: usize) -> Result<()> {
+        let key = child.foreign_keys.get(place);
+        let own = key.map(|key| key.columns.iter().map(|column| (*column, *column)));
+        let columns = own.into_iter().flatten().collect();
+        let mut link = self.link_between(child, place, child, Unique::Rowid, columns)?;
+        link.orphan = true;
+        self.state.borrow_mut().out.links.push(link);
+        Ok(())
+    }
+
     fn new_link(&self, child: &'a Arc<Table>, place: usize) -> Result<Link> {
         let Some(key) = child.foreign_keys.get(place) else {
             return Err(ErrorKind::Internal("a foreign key".to_owned()).into());
@@ -244,6 +264,21 @@ impl<'a> Resolver<'a> {
             );
             return Err(ErrorKind::Invalid(why).into());
         };
+        self.link_between(child, place, parent, to, columns)
+    }
+
+    fn link_between(
+        &self,
+        child: &'a Arc<Table>,
+        place: usize,
+        parent: &'a Arc<Table>,
+        to: Unique,
+        columns: Vec<(usize, usize)>,
+    ) -> Result<Link> {
+        let deferred = child
+            .foreign_keys
+            .get(place)
+            .is_some_and(|key| key.deferred);
         let (of, _) = self.table_scope(parent)?;
         let row = self.row(of, false)?;
         let children = Source {
@@ -269,7 +304,8 @@ impl<'a> Resolver<'a> {
             row,
             of,
             same,
-            deferred: key.deferred || self.limits.foreign_keys == ForeignKeys::Deferred,
+            deferred: deferred || self.limits.foreign_keys == ForeignKeys::Deferred,
+            orphan: false,
             checked: false,
             deletes: false,
             updates: false,

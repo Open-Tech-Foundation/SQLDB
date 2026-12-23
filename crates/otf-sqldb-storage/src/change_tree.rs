@@ -281,6 +281,17 @@ impl<S: Storage> Changes<S> {
         self.whole(|changes| pages.iter().try_for_each(|page| changes.free(page)))
     }
 
+    /// Records in the header that the schema changed, so that every connection reads
+    /// it again. To be called once for each statement that changes it.
+    ///
+    /// # Errors
+    ///
+    /// As [`put_row`](Self::put_row).
+    pub fn schema_changed(&mut self) -> Result<()> {
+        self.sound()?;
+        Header::schema_changed(self.change(PageNumber::MIN)?).map_err(|error| Error::Page(1, error))
+    }
+
     /// Records in the header what this transaction did to the database as a
     /// whole. To be called once, before the changed pages are written. Does
     /// nothing if there are none.

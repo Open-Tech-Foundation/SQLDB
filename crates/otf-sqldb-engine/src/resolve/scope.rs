@@ -735,7 +735,7 @@ impl<'a> Resolver<'a> {
         }
         if path.table.is_none() {
             // Old schemas have strings in double quotes.
-            if column.quote == Quote::Double && context.inside.is_some() {
+            if column.quote == Quote::Double && context.inside.is_some() && !context.strict {
                 let text = syntax::Literal::Text(column.text.clone());
                 return self.push(Expr::Literal(text));
             }

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use otf_sqldb_syntax::ExprId as Written;
 
 use super::scope::ScopeId;
-use super::{Context, Resolver, Rows, Rule};
+use super::{Context, Purpose, Resolver, Rows, Rule};
 use crate::error::{ErrorKind, Result};
 use crate::policy::Inside;
 use crate::resolved::{
@@ -96,6 +96,7 @@ impl<'a> Resolver<'a> {
             inside: Some(state.insides.len().saturating_sub(1)),
             rows: None,
             quiet: false,
+            strict: false,
             rule: Rule::Free,
         }
     }
@@ -110,6 +111,7 @@ impl<'a> Resolver<'a> {
         Context {
             scope,
             quiet: true,
+            strict: self.purpose == Purpose::Define(None),
             rule,
             ..self.inside(Inside::Table(&table.name), None, &table.definition)
         }
@@ -199,7 +201,11 @@ impl<'a> Resolver<'a> {
         let known = self.known(table)?;
         let own = self.own(table, Some(known.scope), Rule::Index);
         let mut indexes = Vec::with_capacity(table.indexes.len());
-        for index in &table.indexes {
+        for (place, index) in table.indexes.iter().enumerate() {
+            let own = Context {
+                strict: own.strict || self.purpose == Purpose::Define(Some(place)),
+                ..own
+            };
             let of = |rule| match &index.definition {
                 Some(definition) => Context {
                     tree: definition.tree(),

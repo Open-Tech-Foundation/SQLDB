@@ -68,8 +68,8 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] A basic planner: rows by number, by key and in an index, for `=`, `IN`, `IS`
   and ranges
 - [x] `INSERT`, `UPDATE` and `DELETE`, with constraints, conflicts and foreign keys
-- [ ] Making and dropping tables, indexes and views
-- [ ] Connections, transactions, savepoints and scripts
+- [x] Making and dropping tables, indexes and views
+- [x] Connections, transactions, savepoints and scripts
 - [x] Sorting, `DISTINCT`, aggregates, with the order of an index where it serves
 - [x] Joins, subqueries, and what comes with them: views, CTEs, compound queries,
   row values

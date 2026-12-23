@@ -161,7 +161,7 @@ fn run(
     let mut rows = program.run(reader, &given, limits, None);
     let mut found = Vec::new();
     while let Some(row) = rows.next()? {
-        found.push(row.map(text).collect::<Vec<_>>().join(" "));
+        found.push(row.iter().map(text).collect::<Vec<_>>().join(" "));
     }
     // It stays at the end.
     assert!(rows.next()?.is_none());
@@ -553,7 +553,7 @@ fn an_entry_without_its_row_is_damage() {
     let row = rows
         .next()
         .unwrap()
-        .map(|row| row.map(text).collect::<Vec<_>>());
+        .map(|row| row.iter().map(text).collect::<Vec<_>>());
     assert_eq!(row, Some(vec!["3".to_owned()]));
 }
 
@@ -955,7 +955,7 @@ fn a_join_looks_rows_up_with_those_before() {
         };
         let mut running = program.run(&reader, &[], limits, None);
         let row = running.next().unwrap().unwrap();
-        assert_eq!(row.map(text).collect::<Vec<_>>(), [rows]);
+        assert_eq!(row.iter().map(text).collect::<Vec<_>>(), [rows]);
     }
 }
 
@@ -969,7 +969,7 @@ fn integers(
     let mut running = program.run(reader, &[], limits, None);
     let mut rows = Vec::new();
     while let Some(row) = running.next()? {
-        rows.push(row.map(text).collect());
+        rows.push(row.iter().map(text).collect());
     }
     Ok(rows)
 }

@@ -358,7 +358,10 @@ impl Parser<'_> {
             let if_not_exists = self.if_not_exists()?;
             let name = self.object_name()?;
             let body = if self.eat_word(Keyword::As) {
-                TableBody::Select(self.select().await)
+                TableBody::Select {
+                    at: self.start(),
+                    select: self.select().await,
+                }
             } else {
                 self.table_body().await?
             };
@@ -574,8 +577,10 @@ impl Parser<'_> {
 
     async fn column(&self) -> Result<Column> {
         let name = self.name()?;
-        let type_name = self.column_type()?;
+        let (type_name, end) = self.column_type()?;
         Ok(Column {
+            // Without a type it ends where the name does.
+            end: end.max(name.at.end),
             name,
             type_name,
             constraints: self.column_constraints().await?,
@@ -583,8 +588,9 @@ impl Parser<'_> {
     }
 
     /// The type of a column. `GENERATED ALWAYS` after it is not part of it, though
-    /// SQLite's grammar takes both words for more of the type.
-    fn column_type(&self) -> Result<TypeName> {
+    /// SQLite's grammar takes both words for more of the type. Also returns where it
+    /// ends, or 0 if there is none.
+    fn column_type(&self) -> Result<(TypeName, u32)> {
         let start = self.start();
         let mut end = start;
         // Where the last three words of the type end.
@@ -598,7 +604,8 @@ impl Parser<'_> {
         }
         let generated = [Keyword::Generated, Keyword::Always].map(|keyword| Some(word(keyword)));
         if words == generated && !self.is(Token::Open) {
-            return Ok(TypeName(self.text(start..ends[0]).into()));
+            let end = if ends[0] > start { ends[0] } else { 0 };
+            return Ok((TypeName(self.text(start..ends[0]).into()), end));
         }
         if end > start && self.eat(Token::Open) {
             self.signed()?;
@@ -608,7 +615,8 @@ impl Parser<'_> {
             self.expect(Token::Close)?;
             end = self.end();
         }
-        Ok(TypeName(self.text(start..end).into()))
+        let after = if end > start { end } else { 0 };
+        Ok((TypeName(self.text(start..end).into()), after))
     }
 
     async fn column_constraints(&self) -> Result<Vec<Constraint<ColumnConstraint>>> {

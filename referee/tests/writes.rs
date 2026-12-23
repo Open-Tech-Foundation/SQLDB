@@ -1,5 +1,7 @@
 //! Statements that write, as we and as SQLite run them.
 
+use otf_sqldb::{Database, Mode, Options, params};
+use otf_sqldb_os::FileStorage;
 use sqldb_referee::writes::{round, summarize, these};
 
 mod common;
@@ -32,4 +34,59 @@ fn random_statements_do_the_same() {
     }
     assert!(changed > 3000, "{changed}");
     assert!(refused > 1000, "{refused}");
+}
+
+/// One file, changed in turns.
+#[test]
+fn a_file_goes_back_and_forth() {
+    let path = directory("writes-file").join("shared.db");
+    for name in ["shared.db", "shared.db-wal", "shared.db-shm"] {
+        let _ = std::fs::remove_file(path.with_file_name(name));
+    }
+    let theirs = || rusqlite::Connection::open(&path).unwrap();
+    let ours = || Database::open(FileStorage::open(&path).unwrap(), Options::default()).unwrap();
+
+    let db = ours();
+    let mut conn = db.connect();
+    conn.execute_script(
+        "CREATE TABLE person (name TEXT PRIMARY KEY, age INT);
+         CREATE INDEX by_age ON person (age);",
+    )
+    .unwrap();
+    let mut tx = conn.begin(Mode::Write).unwrap();
+    for (name, age) in [("Ada", 36), ("Grace", 85)] {
+        let sql = "INSERT INTO person VALUES (?1, ?2)";
+        tx.execute(sql, &params![name, age]).unwrap();
+    }
+    tx.commit().unwrap();
+    // Dropped and not closed, so it is all in the WAL.
+    drop(db);
+
+    let sqlite = theirs();
+    let null = sqlite.execute("INSERT INTO person VALUES (NULL, 1)", []);
+    let null = null.unwrap_err().to_string();
+    assert_eq!(null, "NOT NULL constraint failed: person.name");
+    let changed = sqlite.execute("UPDATE person SET age = 37 WHERE name = 'Ada'", []);
+    assert_eq!(changed.unwrap(), 1);
+    sqlite
+        .execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, what)")
+        .unwrap();
+    drop(sqlite);
+
+    let db = ours();
+    let mut conn = db.connect();
+    let sql = "SELECT name FROM person INDEXED BY by_age WHERE age < ?1";
+    let mut rows = conn.query(sql, &params![40]).unwrap();
+    assert_eq!(rows.next().unwrap().unwrap().get::<&str>(0).unwrap(), "Ada");
+    assert!(rows.next().unwrap().is_none());
+    drop(rows);
+    conn.execute_script("INSERT INTO log (what) VALUES ('seen'); DROP INDEX by_age")
+        .unwrap();
+    assert!(db.close().unwrap());
+
+    let sqlite = theirs();
+    let one = |sql: &str| sqlite.query_row(sql, [], |row| row.get::<_, String>(0));
+    assert_eq!(one("PRAGMA integrity_check").unwrap(), "ok");
+    let all = "SELECT group_concat(name || age) || (SELECT id || what FROM log) FROM person";
+    assert_eq!(one(all).unwrap(), "Ada37,Grace851seen");
 }

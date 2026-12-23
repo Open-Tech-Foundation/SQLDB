@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use otf_sqldb_format::{PageNumber, Record, Value};
+use otf_sqldb_format::{PageNumber, Record, Value, write_record};
 use otf_sqldb_storage::{Cursor, Source};
 use otf_sqldb_syntax::{CreateTrigger, CreateView, Options, Statement, parse};
 
@@ -59,16 +59,30 @@ pub struct Trigger {
 }
 
 /// A row of the schema's table.
-struct Row {
-    kind: Box<str>,
-    name: Box<str>,
-    table: Box<str>,
-    root: Option<PageNumber>,
-    sql: Option<Box<str>>,
+pub(crate) struct Row {
+    pub kind: Box<str>,
+    pub name: Box<str>,
+    pub table: Box<str>,
+    pub root: Option<PageNumber>,
+    pub sql: Option<Box<str>>,
 }
 
 impl Row {
-    fn read(record: &[u8], pages: u32) -> Result<Self> {
+    /// Its record.
+    pub fn write(&self) -> Vec<u8> {
+        let root = self.root.map_or(0, PageNumber::get);
+        write_record(&[
+            Value::Text(self.kind.as_bytes()),
+            Value::Text(self.name.as_bytes()),
+            Value::Text(self.table.as_bytes()),
+            Value::Integer(root.into()),
+            self.sql
+                .as_deref()
+                .map_or(Value::Null, |sql| Value::Text(sql.as_bytes())),
+        ])
+    }
+
+    pub fn read(record: &[u8], pages: u32) -> Result<Self> {
         let mut values = Record::parse(record)?.values();
         let mut texts = [const { None }; 5];
         let mut number = None;
@@ -143,7 +157,7 @@ fn damaged(object: &str, why: impl Into<String>) -> Error {
     .into()
 }
 
-fn define(sql: &str, limits: &Options) -> Result<Arc<Definition>> {
+pub(crate) fn define(sql: &str, limits: &Options) -> Result<Arc<Definition>> {
     let options = Options {
         schema: true,
         ..*limits
@@ -230,12 +244,26 @@ impl Schema {
             rows.push(Row::read(&record.unwrap_or_default(), source.pages())?);
             more = cursor.forward()?;
         }
+        schema.add(&rows, format, limits, statements)?;
+        Ok(schema)
+    }
+
+    /// Adds what these rows define.
+    fn add(
+        &mut self,
+        rows: &[Row],
+        format: u32,
+        limits: Limits,
+        statements: &Options,
+    ) -> Result<()> {
+        let schema = self;
+        let known = schema.tables.len();
         let rules = Rules {
             columns: limits.columns,
             descending: format >= 4,
         };
         let mut later = Vec::new();
-        for row in &rows {
+        for row in rows {
             let Some(sql) = row.sql.as_deref().filter(|sql| !sql.is_empty()) else {
                 later.push((row, None));
                 continue;
@@ -295,7 +323,22 @@ impl Schema {
         for (row, definition) in later {
             schema.add_to_table(row, definition, rules)?;
         }
-        schema.check_roots()?;
+        schema.check_roots(known)
+    }
+
+    /// This schema with more in it, whose rows were just written.
+    pub(crate) fn with(&self, rows: &[Row], limits: Limits, statements: &Options) -> Result<Self> {
+        let count = |table: &Arc<Table>| table.indexes.len().saturating_add(1);
+        // The schema's own table is no row of it.
+        let own: usize = self.tables.iter().skip(1).map(count).sum();
+        let own = [self.views.len(), self.triggers.len(), rows.len()]
+            .iter()
+            .fold(own, |sum, more| sum.saturating_add(*more));
+        if own > limits.objects {
+            return Err(ErrorKind::Limit("objects in the schema").into());
+        }
+        let mut schema = self.clone();
+        schema.add(rows, 4, limits, statements)?;
         Ok(schema)
     }
 
@@ -392,10 +435,11 @@ impl Schema {
         Ok(())
     }
 
-    /// Every tree has a page of its own to start at.
-    fn check_roots(&mut self) -> Result<()> {
+    /// Every tree has a page of its own to start at. `known` tables were checked
+    /// before.
+    fn check_roots(&mut self, known: usize) -> Result<()> {
         let mut seen = BTreeSet::new();
-        for table in &mut self.tables {
+        for table in self.tables.iter_mut().skip(known.max(1)) {
             let name = table.name.clone();
             let own = table.root;
             let without_rowid = table.without_rowid();

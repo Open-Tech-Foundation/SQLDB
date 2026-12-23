@@ -148,6 +148,18 @@ value in them can damage a file, and the host's policy is still asked.
 `sqlite_sequence` it takes a file for damaged; refusing the writes, the first plan.
 *Accepted cost:* what they hold is never to be trusted.
 
+## D21: A primary key is never `NULL`, and the file says so
+2026-12-24. SQLite allows `NULL` in most primary keys, an old bug it keeps for
+compatibility. A table that SQLDB creates does not. `NOT NULL` is written into its
+stored definition, behind the type of each column of the key that could be `NULL`, so
+SQLite holds to the same rule in that file. Tables that exist keep what they allow. The
+wider rule: where SQLite keeps a fault for old programs only, we do the safe thing, as
+long as the file stays an ordinary one.
+*Rejected:* only refusing `NULL` ourselves, as SQLite would still let it in; allowing
+it, as SQLite does.
+*Accepted cost:* the stored SQL is not letter for letter what was typed. A tool that
+compares the two sees a difference. To be looked at again if an ORM objects.
+
 ---
 
 ## Open questions
@@ -156,6 +168,5 @@ Each has a recommendation, and becomes a decision above when settled.
 
 | # | Question | Recommendation | Needed by |
 |---|---|---|---|
-| Q1 | `NULL` in primary keys: SQLite would still accept it in tables where we refuse it | Write `NOT NULL` into the stored table definition, so both agree. Drop the idea if an ORM's schema comparison objects | M3 |
 | Q2 | Sorting data larger than the memory limit needs a temporary file | Leave out of 0.1, with a clear error. Later, one encrypted scratch file from the host, which keeps D2 | M4 |
 | Q4 | Encryption in 0.1 | Include it as experimental, until an outside review | M6 |
