@@ -282,7 +282,10 @@ read, and shown as it was written.
 
 **Compile and run.** A flat list of typed instructions over registers and
 cursors. Before its first run a **verifier** confirms every register, cursor and
-jump is in range and that every loop passes a cancel point. Subqueries and
+jump is in range, so a fault in the compiler is an error and no worse. Every
+instruction counts as work, and a long value as more, so that limits and cancelling
+need no points of their own. A generated column is a routine too, called where it is
+used and done once for each row. Subqueries and
 triggers are routines with an explicit stack, so depth is a counter.
 
 **Rows** are written straight into the host's buffer, encoded once, in whatever format

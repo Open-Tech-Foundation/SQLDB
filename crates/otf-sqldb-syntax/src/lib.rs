@@ -9,14 +9,18 @@
 
 #![forbid(unsafe_code)]
 
+mod decimal;
 mod error;
+mod number;
 mod parser;
 mod print;
 mod statements;
 mod token;
 mod tree;
 
+pub use decimal::{digits, scaled};
 pub use error::{Error, ErrorKind, Result};
+pub use number::Scanned;
 pub use parser::{Explain, Options, Parsed, parse};
 pub use print::print;
 pub use tree::*;

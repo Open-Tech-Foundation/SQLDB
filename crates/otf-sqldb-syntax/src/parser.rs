@@ -18,6 +18,7 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 
+use crate::number::Scanned;
 use crate::token::{self, Class, Keyword, Token};
 use crate::tree::*;
 use crate::{Error, ErrorKind, Result};
@@ -780,9 +781,7 @@ impl Parser<'_> {
             return Ok((Literal::Integer(value), None));
         }
         let edge = (digits.parse() == Ok(MIN)).then_some(false);
-        // Only digits, a point and an exponent, which it reads.
-        let value = digits.parse().unwrap_or(f64::INFINITY);
-        Ok((Literal::Real(value), edge))
+        Ok((Literal::Real(Scanned::of(digits.as_bytes()).value), edge))
     }
 
     fn blob(&self) -> Literal {

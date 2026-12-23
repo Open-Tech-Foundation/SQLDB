@@ -392,13 +392,18 @@ pub fn definitions(rng: &mut Rng) -> Vec<String> {
     all
 }
 
-pub(crate) fn load(path: &Path) -> Result<Schema, String> {
+/// A database file, as SQLDB reads it.
+pub(crate) fn open(path: &Path) -> Result<Reader<MemoryStorage>, String> {
     let storage = MemoryStorage::new();
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let written = storage.write(Role::Database, 0, &bytes);
     written.map_err(|error| error.to_string())?;
     let reader = Reader::open(storage).map_err(|error| error.to_string())?;
-    read(&reader.ok_or("an empty file")?)
+    reader.ok_or_else(|| "an empty file".to_owned())
+}
+
+pub(crate) fn load(path: &Path) -> Result<Schema, String> {
+    read(&open(path)?)
 }
 
 /// Makes random tables on SQLite and compares how they are read. What SQLite

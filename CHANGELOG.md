@@ -28,12 +28,16 @@ versioning: [SemVer](https://semver.org/).
   within limits, and writes a tree as SQL again. `ATTACH`, `DETACH`, `VACUUM INTO`
   and `BEGIN CONCURRENT` are errors that name them.
 - `resolve`: what every name in a query means, with its type and collation.
-  Nothing runs yet. A `Policy` from the host is asked about each table, column and
+  A `Policy` from the host is asked about each table, column and
   function, in views and `USING` too, and one refusal fails the query.
 - `resolve` for `INSERT`, `UPDATE` and `DELETE`, with upserts, `RETURNING`, the
   triggers they set off, and the defaults, checks, generated columns and index
   values of their tables. The `ReadOnly` and `NoSchemaChanges` policies.
   `sqlite_sequence` and `sqlite_stat1` can be written to, as dumps do.
+- `compile` and `Program::run`: queries of one table, with every operator, `CASE`,
+  `LIKE`, `GLOB`, `LIMIT` and `UNION ALL`, within limits on size, memory and work,
+  and stopped when the host asks. What is missing is an error that names it.
+- `tsr referee:results`, the answers to random queries beside SQLite's.
 - `tsr referee:resolve`, what random queries and writes mean to us and to SQLite.
 - `tsr referee:syntax`, our parser beside SQLite's.
 - Faster large transactions: entries are changed in place, and a transaction larger

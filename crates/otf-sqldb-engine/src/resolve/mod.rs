@@ -44,6 +44,8 @@ pub struct QueryLimits {
     /// and common table expressions are copied where they are used, so a short
     /// text can ask for a very large query.
     pub expanded: usize,
+    /// Instructions of its program.
+    pub instructions: usize,
 }
 
 impl Default for QueryLimits {
@@ -53,6 +55,7 @@ impl Default for QueryLimits {
             columns: 2000,
             tables: 64,
             expanded: 1_000_000,
+            instructions: 10_000_000,
         }
     }
 }
@@ -66,6 +69,7 @@ impl QueryLimits {
             columns: 100,
             tables: 8,
             expanded: 25_000,
+            instructions: 25_000,
         }
     }
 }

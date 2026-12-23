@@ -29,5 +29,5 @@ pub use page::{
     write_page,
 };
 pub use pointer_map::Owner;
-pub use record::{Record, Value, Values, write_record};
+pub use record::{Places, Record, Value, Values, write_record};
 pub use wal::{Checksum, Frame, WalHeader};

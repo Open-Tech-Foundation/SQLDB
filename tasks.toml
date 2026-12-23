@@ -107,6 +107,11 @@ dir = "referee"
 run = "cargo run --release --quiet -- resolve --seconds 30"
 dir = "referee"
 
+# What SQLDB answers to random queries, beside SQLite.
+[tasks."referee:results"]
+run = "cargo run --release --quiet -- results --seconds 30"
+dir = "referee"
+
 # The same, and every statement of the SQL Logic Test corpus.
 [tasks."referee:syntax:all"]
 deps = ["slt:fetch"]

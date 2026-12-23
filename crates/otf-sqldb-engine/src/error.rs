@@ -1,6 +1,6 @@
 use std::fmt;
 
-/// Why a statement cannot run.
+/// Why a statement cannot run, or has stopped.
 #[derive(Debug)]
 pub struct Error {
     /// What is wrong.
@@ -22,6 +22,8 @@ pub enum ErrorKind {
     Syntax(otf_sqldb_syntax::ErrorKind),
     /// The database cannot be read or written.
     Storage(otf_sqldb_storage::Error),
+    /// A row of a table is damaged.
+    Record(otf_sqldb_format::Error),
     /// The schema holds a definition that is damaged.
     #[allow(missing_docs)]
     Schema { object: String, why: String },
@@ -38,6 +40,10 @@ pub enum ErrorKind {
     Invalid(String),
     /// More of something than the limits allow. Names it.
     Limit(&'static str),
+    /// The host stopped the statement.
+    Interrupted,
+    /// A fault in SQLDB itself.
+    Internal(String),
 }
 
 /// What functions of this crate return.
@@ -92,6 +98,7 @@ impl fmt::Display for Error {
                 return error.fmt(f);
             }
             ErrorKind::Storage(error) => return error.fmt(f),
+            ErrorKind::Record(error) => write!(f, "a row: {error}")?,
             ErrorKind::Schema { object, why } => {
                 write!(f, "the definition of {object} is damaged: {why}")?;
             }
@@ -101,6 +108,8 @@ impl fmt::Display for Error {
             ErrorKind::Unsupported(what) => write!(f, "not supported: {what}")?,
             ErrorKind::Invalid(why) => f.write_str(why)?,
             ErrorKind::Limit(what) => write!(f, "over the limit: {what}")?,
+            ErrorKind::Interrupted => f.write_str("interrupted")?,
+            ErrorKind::Internal(what) => write!(f, "a fault in SQLDB: {what}")?,
         }
         if let Some(at) = self.at {
             write!(f, ", at byte {at}")?;
@@ -116,6 +125,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.kind {
             ErrorKind::Storage(error) => Some(error),
+            ErrorKind::Record(error) => Some(error),
             _ => None,
         }
     }

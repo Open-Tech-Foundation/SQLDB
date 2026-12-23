@@ -343,9 +343,9 @@ All are per connection. SQL cannot raise them.
 
 - The `untrusted` preset starts from SQLite's own high-security suggestions,
   loosened where those would refuse ordinary queries.
-- **Memory** covers sorts, hash tables, temporary tables, materialised results
-  and recursive CTEs. Exceeding it fails the statement, not the process.
-- **Cancelling and deadlines** are checked at every backward jump, and inside
+- **Memory** covers the values a statement holds, sorts, hash tables, temporary
+  tables, materialised results and recursive CTEs. Exceeding it fails the statement, not the process.
+- **Cancelling and deadlines** are checked after every so much work, and inside
   long operations such as `integrity_check`, large sorts and pattern matching.
 
 ## 8. Extensions

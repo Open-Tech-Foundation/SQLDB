@@ -1,0 +1,108 @@
+//! Any text as queries on a table with awkward rows, some of them damaged.
+#![no_main]
+
+use std::cell::Cell;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use libfuzzer_sys::fuzz_target;
+use otf_sqldb_engine::{
+    AllowAll, ErrorKind, Limits, OwnedValue, QueryLimits, RunLimits, Schema, compile, resolve,
+};
+use otf_sqldb_format::{PageNumber, Value, write_record};
+use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage, Reader};
+use otf_sqldb_syntax::{Options, parse};
+
+const SQL: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT COLLATE nocase, c REAL, \
+    d AS (e || a), e AS (b || c), f DEFAULT -1.5)";
+
+static DATABASE: LazyLock<(Reader<MemoryStorage>, Schema)> = LazyLock::new(|| {
+    let database = Database::open(MemoryStorage::new(), Storage::default()).unwrap();
+    let mut transaction = database.write(Duration::ZERO).unwrap();
+    let root = transaction.create_table().unwrap();
+    let schema = [
+        Value::Text(b"table"),
+        Value::Text(b"t"),
+        Value::Text(b"t"),
+        Value::Integer(root.get().into()),
+        Value::Text(SQL.as_bytes()),
+    ];
+    let schema = write_record(&schema);
+    transaction.put_row(PageNumber::MIN, 1, &schema).unwrap();
+    let mut rows = [
+        write_record(&[
+            Value::Null,
+            Value::Integer(i64::MIN),
+            Value::Text(b"\xff\0a"),
+            Value::Integer(3),
+        ]),
+        write_record(&[Value::Null, Value::Real(1e300), Value::Text(b" 12.5e")]),
+        write_record(&[
+            Value::Null,
+            Value::Blob(&[7; 3000]),
+            Value::Null,
+            Value::Real(f64::INFINITY),
+        ]),
+        write_record(&[Value::Null, Value::Text(b"cut"), Value::Text(b"short")]),
+    ];
+    rows[3].pop();
+    for (rowid, row) in (-1..).zip(&rows) {
+        transaction.put_row(root, rowid, row).unwrap();
+    }
+    transaction.commit().unwrap();
+    let reader = database.read();
+    let schema = Schema::read(&reader, 4, Limits::default(), &Options::default()).unwrap();
+    (reader, schema)
+});
+
+fuzz_target!(|bytes: &[u8]| {
+    let Ok(sql) = std::str::from_utf8(bytes) else {
+        return;
+    };
+    let Ok(Some(parsed)) = parse(sql, 0, &Options::untrusted()) else {
+        return;
+    };
+    let (reader, schema) = &*DATABASE;
+    let limits = QueryLimits::untrusted();
+    let Ok(resolved) = resolve(&parsed, sql, schema, &AllowAll, &limits) else {
+        return;
+    };
+    let sound = |kind: &ErrorKind| assert!(!matches!(kind, ErrorKind::Internal(_)), "{kind:?}");
+    let program = match compile(&resolved, &limits) {
+        Ok(program) => program,
+        Err(error) => return sound(&error.kind),
+    };
+    let given = [OwnedValue::Integer(3), OwnedValue::text("1x")];
+    let most = RunLimits {
+        steps: Some(100_000),
+        ..RunLimits::untrusted()
+    };
+    let asked = Cell::new(0_u64);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        false
+    };
+    let mut rows = program.run(reader, &given, most, Some(&stop));
+    let failed = loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                for value in row {
+                    match value {
+                        OwnedValue::Real(value) => assert!(!value.is_nan()),
+                        OwnedValue::Text(bytes) | OwnedValue::Blob(bytes) => {
+                            assert!(bytes.len() <= most.length);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(None) => break None,
+            Err(error) => break Some(error.kind),
+        }
+    };
+    if let Some(kind) = failed {
+        sound(&kind);
+    }
+    assert!(matches!(rows.next(), Ok(None)));
+    assert!(asked.get() <= 101);
+});

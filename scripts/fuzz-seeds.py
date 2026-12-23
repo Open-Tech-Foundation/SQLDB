@@ -127,3 +127,8 @@ for name in ("resolve", "resolve_writes"):
     for number, line in enumerate(queries.read_text().splitlines()):
         if not line.startswith("--"):
             seed("resolve", f"{name}-{number}", line.encode())
+
+queries = pathlib.Path(__file__).parent.parent / "referee/tests/scripts/results.sql"
+for number, line in enumerate(queries.read_text().splitlines()):
+    if line.startswith(("SELECT", "VALUES")):
+        seed("run", str(number), line.encode())

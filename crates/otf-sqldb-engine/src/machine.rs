@@ -1,0 +1,631 @@
+//! Runs programs.
+
+use std::fmt;
+
+use otf_sqldb_format::Places;
+use otf_sqldb_storage::{Cursor, Source};
+use otf_sqldb_syntax::Binary;
+
+use crate::error::{Error, ErrorKind, Result, invalid};
+use crate::pattern::{Wildcards, matches, single};
+use crate::program::{Builtin, Instruction, Place, Program, Register};
+use crate::value::{OwnedValue, arithmetic, joined};
+
+/// The most that a statement may use while it runs.
+#[derive(Debug, Clone, Copy)]
+pub struct RunLimits {
+    /// The bytes of a text, a blob or a row.
+    pub length: usize,
+    /// The bytes of a pattern for `LIKE` or `GLOB`.
+    pub pattern: usize,
+    /// The bytes of all values it has read or calculated and still holds.
+    pub memory: usize,
+    /// How many instructions it may run. Long texts count for more.
+    pub steps: Option<u64>,
+}
+
+impl Default for RunLimits {
+    fn default() -> Self {
+        Self {
+            length: 256 << 20,
+            pattern: 50_000,
+            memory: 256 << 20,
+            steps: None,
+        }
+    }
+}
+
+impl RunLimits {
+    /// Low limits, for SQL from someone who is not trusted.
+    #[must_use]
+    pub fn untrusted() -> Self {
+        Self {
+            length: 1_000_000,
+            pattern: 50,
+            memory: 16 << 20,
+            steps: None,
+        }
+    }
+}
+
+/// Asked now and then whether a statement should stop, because someone cancelled it
+/// or its time is over.
+pub type Stop<'a> = &'a dyn Fn() -> bool;
+
+/// A register. `made` are the bytes that count as memory of the statement: those of
+/// a value it read or calculated, not of one it was given.
+#[derive(Debug, Clone, Default)]
+struct Slot {
+    value: OwnedValue,
+    made: usize,
+}
+
+/// A place in a table.
+struct Scan<'a, S> {
+    cursor: Cursor<'a, S>,
+    /// The record of the current row, if it was needed.
+    record: Vec<u8>,
+    places: Places,
+    loaded: bool,
+}
+
+/// The rows of a running query.
+pub struct Rows<'a, S> {
+    program: &'a Program,
+    source: &'a S,
+    parameters: &'a [OwnedValue],
+    limits: RunLimits,
+    stop: Option<Stop<'a>>,
+    at: Place,
+    registers: Vec<Slot>,
+    scans: Vec<Option<Scan<'a, S>>>,
+    returns: Vec<Place>,
+    memory: usize,
+    /// All it has done, in instructions.
+    steps: u64,
+    /// When to ask again whether to stop.
+    ask: u64,
+    done: bool,
+}
+
+impl<S> fmt::Debug for Rows<'_, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rows")
+            .field("at", &self.at)
+            .field("steps", &self.steps)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Program {
+    /// Runs it. Nothing happens until the first row is asked for.
+    ///
+    /// The schema of `source` must be the one it was compiled for. A parameter that
+    /// is not given is `NULL`.
+    #[must_use]
+    pub fn run<'a, S: Source>(
+        &'a self,
+        source: &'a S,
+        parameters: &'a [OwnedValue],
+        limits: RunLimits,
+        stop: Option<Stop<'a>>,
+    ) -> Rows<'a, S> {
+        Rows {
+            program: self,
+            source,
+            parameters,
+            limits,
+            stop,
+            at: 0,
+            registers: vec![Slot::default(); self.registers as usize],
+            scans: (0..self.cursors).map(|_| None).collect(),
+            returns: Vec::new(),
+            memory: 0,
+            steps: 0,
+            ask: 0,
+            done: false,
+        }
+    }
+}
+
+/// Between two questions whether to stop.
+const PATIENCE: u64 = 1000;
+/// So many bytes count as one instruction.
+const BYTES: usize = 64;
+
+fn internal(what: &str) -> Error {
+    ErrorKind::Internal(what.to_owned()).into()
+}
+
+impl<'a, S: Source> Rows<'a, S> {
+    /// The next row, or `None` after the last. After an error there are no more.
+    ///
+    /// # Errors
+    ///
+    /// When the database is damaged or cannot be read, a value is not allowed where
+    /// it is used, a limit is passed, or the host stops it.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Result<Option<impl ExactSizeIterator<Item = &OwnedValue>>> {
+        if self.done {
+            return Ok(None);
+        }
+        // Unless there is a row.
+        self.done = true;
+        if !self.advance()? {
+            self.scans.clear();
+            return Ok(None);
+        }
+        self.done = false;
+        let first = self.program.first as usize;
+        let row = self.registers.get(first..).unwrap_or_default();
+        let row = row.get(..self.program.columns.len()).unwrap_or_default();
+        Ok(Some(row.iter().map(|slot| &slot.value)))
+    }
+
+    /// Counts work, and stops when there was too much.
+    fn spend(&mut self, bytes: usize) -> Result<()> {
+        let work = (bytes / BYTES).saturating_add(1);
+        self.steps = self.steps.saturating_add(work as u64);
+        if self.limits.steps.is_some_and(|most| self.steps > most) {
+            return Err(ErrorKind::Limit("instructions run").into());
+        }
+        if self.steps >= self.ask {
+            self.ask = self.steps.saturating_add(PATIENCE);
+            if self.stop.is_some_and(|stop| stop()) {
+                return Err(ErrorKind::Interrupted.into());
+            }
+        }
+        Ok(())
+    }
+
+    fn get(&self, register: Register) -> Result<&OwnedValue> {
+        let slot = self.registers.get(register as usize);
+        slot.map(|slot| &slot.value)
+            .ok_or_else(|| internal("a register"))
+    }
+
+    fn put(&mut self, to: Register, slot: Slot) -> Result<()> {
+        let old = self.registers.get_mut(to as usize);
+        let old = std::mem::replace(old.ok_or_else(|| internal("a register"))?, slot);
+        self.memory = self.memory.saturating_sub(old.made);
+        let made = self.registers.get(to as usize).map_or(0, |slot| slot.made);
+        self.memory = self.memory.saturating_add(made);
+        if self.memory > self.limits.memory {
+            return Err(ErrorKind::Limit("memory").into());
+        }
+        Ok(())
+    }
+
+    /// A value it only passes on.
+    fn give(&mut self, to: Register, value: OwnedValue) -> Result<()> {
+        self.put(to, Slot { value, made: 0 })
+    }
+
+    /// A value it made.
+    fn set(&mut self, to: Register, value: OwnedValue) -> Result<()> {
+        let made = value.size();
+        if made > 0 {
+            self.spend(made)?;
+        }
+        self.put(to, Slot { value, made })
+    }
+
+    fn change(
+        &mut self,
+        register: Register,
+        change: impl FnOnce(OwnedValue) -> OwnedValue,
+    ) -> Result<()> {
+        let slot = self.registers.get_mut(register as usize);
+        let slot = slot.ok_or_else(|| internal("a register"))?;
+        let (value, made) = (std::mem::take(&mut slot.value), slot.made);
+        // Reading a number from a text takes time too.
+        let size = value.size();
+        let value = change(value);
+        self.spend(size)?;
+        let made = if value.size() == size {
+            made
+        } else {
+            value.size()
+        };
+        self.put(register, Slot { value, made })
+    }
+
+    fn scan(&mut self, cursor: u32) -> Result<&mut Scan<'a, S>> {
+        let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
+        scan.ok_or_else(|| internal("a cursor that is not open"))
+    }
+
+    fn jump_if(&mut self, jump: bool, at: Place) {
+        if jump {
+            self.at = at;
+        }
+    }
+
+    /// Runs on to the next row, and says whether there is one.
+    fn advance(&mut self) -> Result<bool> {
+        let program = self.program;
+        loop {
+            let instruction = program.code.get(self.at as usize);
+            let instruction = *instruction.ok_or_else(|| internal("the end of a program"))?;
+            self.at = self.at.saturating_add(1);
+            self.spend(0)?;
+            match instruction {
+                Instruction::Row => return Ok(true),
+                Instruction::Halt => return Ok(false),
+                other => self.step(other)?,
+            }
+        }
+    }
+
+    fn step(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        match instruction {
+            I::Constant { constant, to } => {
+                let value = self.program.constants.get(constant as usize);
+                let value = value.ok_or_else(|| internal("a constant"))?.clone();
+                self.give(to, value)
+            }
+            I::Integer { value, to } => self.give(to, OwnedValue::Integer(value)),
+            I::Parameter { number, to } => {
+                let place = (number as usize).checked_sub(1);
+                let value = place.and_then(|place| self.parameters.get(place));
+                self.give(to, value.cloned().unwrap_or_default())
+            }
+            I::Copy { from, to } => {
+                let slot = self.registers.get(from as usize).cloned();
+                self.put(to, slot.ok_or_else(|| internal("a register"))?)
+            }
+            I::Calculate { .. }
+            | I::Compare { .. }
+            | I::Logic { .. }
+            | I::Not { .. }
+            | I::BitNot { .. }
+            | I::Minus { .. }
+            | I::IsNull { .. }
+            | I::IsTruth { .. }
+            | I::Cast { .. }
+            | I::Convert { .. }
+            | I::Call { .. } => self.calculate(instruction),
+            I::Jump { at } => {
+                self.at = at;
+                Ok(())
+            }
+            I::JumpIfNull { value, at } => {
+                let jump = *self.get(value)? == OwnedValue::Null;
+                self.jump_if(jump, at);
+                Ok(())
+            }
+            I::JumpUnless { value, at } => {
+                let jump = self.truth(value)? != Some(true);
+                self.jump_if(jump, at);
+                Ok(())
+            }
+            I::JumpIf { value, at } => {
+                let jump = self.truth(value)? == Some(true);
+                self.jump_if(jump, at);
+                Ok(())
+            }
+            I::Decide { and, value, at } => {
+                let truth = self.truth(value)?;
+                if truth == Some(!and) {
+                    self.give(value, truth.into())?;
+                    self.at = at;
+                }
+                Ok(())
+            }
+            I::Enter { at } => {
+                // Each is a generated column that another needs, and none needs itself.
+                if self.returns.len() > self.program.code.len() {
+                    return Err(internal("routines without end"));
+                }
+                self.returns.push(self.at);
+                self.at = at;
+                Ok(())
+            }
+            I::Return => {
+                self.at = self.returns.pop().ok_or_else(|| internal("a return"))?;
+                Ok(())
+            }
+            I::Open {
+                cursor,
+                root,
+                keyed,
+            } => {
+                let place = self.scans.get_mut(cursor as usize);
+                *place.ok_or_else(|| internal("a cursor"))? = Some(Scan {
+                    cursor: if keyed {
+                        Cursor::on_index(self.source, root)
+                    } else {
+                        Cursor::on_table(self.source, root)
+                    },
+                    record: Vec::new(),
+                    places: Places::default(),
+                    loaded: false,
+                });
+                Ok(())
+            }
+            I::First { cursor, at } => {
+                let scan = self.scan(cursor)?;
+                scan.loaded = false;
+                let found = scan.cursor.first()?;
+                self.jump_if(!found, at);
+                Ok(())
+            }
+            I::Next { cursor, at } => {
+                let scan = self.scan(cursor)?;
+                scan.loaded = false;
+                let found = scan.cursor.forward()?;
+                self.jump_if(found, at);
+                Ok(())
+            }
+            I::Column {
+                cursor,
+                place,
+                missing,
+                to,
+            } => {
+                self.load(cursor)?;
+                let scan = self.scan(cursor)?;
+                let value = scan.places.value(&scan.record, place as usize);
+                let value = value.map_err(|error| Error::from(ErrorKind::Record(error)))?;
+                let value = match value.map(OwnedValue::from) {
+                    Some(value) => value,
+                    None => {
+                        let missing = self.program.constants.get(missing as usize);
+                        missing.ok_or_else(|| internal("a constant"))?.clone()
+                    }
+                };
+                self.set(to, value)
+            }
+            I::Rowid { cursor, to } => {
+                let number = self.scan(cursor)?.cursor.rowid()?;
+                let number = number.ok_or_else(|| internal("a row without a number"))?;
+                self.give(to, OwnedValue::Integer(number))
+            }
+            I::Clear { list } => {
+                let list = self.program.lists.get(list as usize);
+                for register in list.ok_or_else(|| internal("a list"))? {
+                    self.give(*register, OwnedValue::Null)?;
+                }
+                Ok(())
+            }
+            I::WholeNumber { value } => {
+                let whole = self.get(value)?.whole();
+                let whole = whole.ok_or_else(|| invalid("datatype mismatch"))?;
+                self.give(value, OwnedValue::Integer(whole))
+            }
+            I::Skip { value, at } => {
+                let left = self.count_down(value)?;
+                self.jump_if(left.is_some(), at);
+                Ok(())
+            }
+            I::Count { value, at } => {
+                let left = self.count_down(value)?;
+                self.jump_if(left == Some(0), at);
+                Ok(())
+            }
+            I::Row | I::Halt => Err(internal("a step")),
+        }
+    }
+
+    /// Takes one from a number above 0. Returns what is left.
+    fn count_down(&mut self, register: Register) -> Result<Option<i64>> {
+        match self.get(register)? {
+            OwnedValue::Integer(number) if *number > 0 => {
+                let left = number.saturating_sub(1);
+                self.give(register, OwnedValue::Integer(left))?;
+                Ok(Some(left))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Reads the record of the current row, once.
+    fn load(&mut self, cursor: u32) -> Result<()> {
+        let most = self.limits.length;
+        let scan = self.scan(cursor)?;
+        if scan.loaded {
+            return Ok(());
+        }
+        let size = scan.cursor.record_size()? as usize;
+        if size > most {
+            return Err(ErrorKind::Limit("the bytes of a row").into());
+        }
+        let record = scan.cursor.record()?.ok_or_else(|| internal("no row"))?;
+        scan.record.clear();
+        scan.record.extend_from_slice(&record);
+        let started = scan.places.start(&scan.record);
+        started.map_err(|error| Error::from(ErrorKind::Record(error)))?;
+        scan.loaded = true;
+        self.spend(size)
+    }
+
+    /// Whether a value counts as true.
+    fn truth(&mut self, register: Register) -> Result<Option<bool>> {
+        let value = self.get(register)?;
+        let (truth, size) = (value.truth(), value.size());
+        self.spend(size)?;
+        Ok(truth)
+    }
+
+    fn calculate(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        match instruction {
+            I::Calculate {
+                operator: Binary::Concat,
+                left,
+                right,
+                to,
+            } => {
+                let value = joined(self.get(left)?, self.get(right)?, self.limits.length);
+                let value = value.ok_or(ErrorKind::Limit("the bytes of a value"))?;
+                self.set(to, value)
+            }
+            I::Calculate {
+                operator,
+                left,
+                right,
+                to,
+            } => {
+                let (left, right) = (self.get(left)?, self.get(right)?);
+                let size = left.size().saturating_add(right.size());
+                let value = arithmetic(operator, left, right);
+                self.spend(size)?;
+                self.give(to, value)
+            }
+            I::Compare {
+                operator,
+                how,
+                left,
+                right,
+                to,
+            } => {
+                let (left, right) = (self.get(left)?, self.get(right)?);
+                let size = left.size().min(right.size());
+                let nulls = *left == OwnedValue::Null || *right == OwnedValue::Null;
+                let exact = matches!(operator, Binary::Is | Binary::IsNot);
+                let truth = if nulls && !exact {
+                    None
+                } else {
+                    let order = left.compared(right, how);
+                    Some(match operator {
+                        Binary::Equal | Binary::Is => order.is_eq(),
+                        Binary::NotEqual | Binary::IsNot => order.is_ne(),
+                        Binary::Less => order.is_lt(),
+                        Binary::LessEqual => order.is_le(),
+                        Binary::Greater => order.is_gt(),
+                        _ => order.is_ge(),
+                    })
+                };
+                self.spend(size)?;
+                self.give(to, truth.into())
+            }
+            I::Logic {
+                and,
+                left,
+                right,
+                to,
+            } => {
+                let (left, right) = (self.truth(left)?, self.truth(right)?);
+                let decides = Some(!and);
+                let truth = if left == decides || right == decides {
+                    decides
+                } else {
+                    left.and(right)
+                };
+                self.give(to, truth.into())
+            }
+            I::Not { value, to } => {
+                let truth = self.truth(value)?.map(|truth| !truth);
+                self.give(to, truth.into())
+            }
+            I::BitNot { value, to } => {
+                let value = self.get(value)?;
+                let (size, value) = (value.size(), value.inverted());
+                self.spend(size)?;
+                self.give(to, value)
+            }
+            I::Minus { value, to } => {
+                let value = self.get(value)?;
+                let (size, value) = (value.size(), value.negated());
+                self.spend(size)?;
+                self.give(to, value)
+            }
+            I::IsNull { value, negated, to } => {
+                let null = *self.get(value)? == OwnedValue::Null;
+                self.give(to, Some(null != negated).into())
+            }
+            I::IsTruth {
+                value,
+                truth,
+                negated,
+                to,
+            } => {
+                let is = self.truth(value)? == Some(truth);
+                self.give(to, Some(is != negated).into())
+            }
+            I::Cast { value, affinity } => self.change(value, |value| value.cast(affinity)),
+            I::Convert { value, affinity } => self.change(value, |value| value.converted(affinity)),
+            I::Call {
+                function,
+                first,
+                count,
+                to,
+            } => {
+                let end = first.saturating_add(count);
+                let arguments = self.registers.get(first as usize..end as usize);
+                let arguments = arguments.ok_or_else(|| internal("arguments"))?;
+                let mut arguments: Vec<_> =
+                    arguments.iter().map(|slot| slot.value.clone()).collect();
+                match (function, &mut arguments[..]) {
+                    (Builtin::TypeOf, [value]) => {
+                        let name = match value {
+                            OwnedValue::Null => "null",
+                            OwnedValue::Integer(_) => "integer",
+                            OwnedValue::Real(_) => "real",
+                            OwnedValue::Text(_) => "text",
+                            OwnedValue::Blob(_) => "blob",
+                        };
+                        self.give(to, OwnedValue::text(name))
+                    }
+                    (Builtin::Like, [pattern, text]) => {
+                        self.matching(pattern, text, Wildcards::LIKE, to)
+                    }
+                    (Builtin::Glob, [pattern, text]) => {
+                        self.matching(pattern, text, Wildcards::GLOB, to)
+                    }
+                    (Builtin::Like, [pattern, text, escape]) => {
+                        self.pattern_fits(pattern)?;
+                        if *escape == OwnedValue::Null {
+                            return self.give(to, OwnedValue::Null);
+                        }
+                        let escape = single(&std::mem::take(escape).into_bytes());
+                        let why = "ESCAPE expression must be a single character";
+                        let escape = escape.ok_or_else(|| invalid(why))?;
+                        self.matching(pattern, text, Wildcards::escaped(escape), to)
+                    }
+                    _ => Err(internal("arguments")),
+                }
+            }
+            _ => Err(internal("a calculation")),
+        }
+    }
+
+    fn pattern_fits(&self, pattern: &mut OwnedValue) -> Result<()> {
+        if *pattern != OwnedValue::Null {
+            *pattern = OwnedValue::Text(std::mem::take(pattern).into_bytes());
+        }
+        if pattern.size() > self.limits.pattern {
+            return Err(ErrorKind::Limit("the bytes of a pattern").into());
+        }
+        Ok(())
+    }
+
+    fn matching(
+        &mut self,
+        pattern: &mut OwnedValue,
+        text: &mut OwnedValue,
+        wildcards: Wildcards,
+        to: Register,
+    ) -> Result<()> {
+        self.pattern_fits(pattern)?;
+        if *pattern == OwnedValue::Null || *text == OwnedValue::Null {
+            return self.give(to, OwnedValue::Null);
+        }
+        let pattern = std::mem::take(pattern).into_bytes();
+        let text = std::mem::take(text).into_bytes();
+        self.spend(text.len())?;
+        // A character is less than an instruction.
+        let mut characters = 0_u32;
+        let fits = matches(&pattern, &text, wildcards, || {
+            characters = characters.wrapping_add(1);
+            if characters.is_multiple_of(16) {
+                self.spend(0)
+            } else {
+                Ok(())
+            }
+        })?;
+        self.give(to, Some(fits).into())
+    }
+}

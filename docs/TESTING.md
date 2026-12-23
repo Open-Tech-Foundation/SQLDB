@@ -50,6 +50,7 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 | `referee/tests/journal.rs` | SQLite's unfinished transactions, with their journals whole, cut and damaged: undoing them gives the same bytes as SQLite does, at every page size |
 | `referee/tests/lock.rs` | SQLite in another program, on real files: each keeps the other out, and SQLite reads what a killed program of ours had committed |
 | `referee/tests/resolve.rs` | Chosen and random queries and statements that write, with random triggers: both accept the same ones and refuse the rest for the same reason, give the result the same names and types, and read and write the same columns, as SQLite's authorizer tells. `referee resolve` runs more. The differences it passes over are those of SPEC §2.4, and it counts them |
+| `referee/tests/results.rs` | Chosen and random queries of one table, with values that conversions treat in ways of their own, on tables of every kind and with rows older than a column: the same rows in the same order, each value of the same type and to the last bit. `referee results` runs more |
 | `referee/tests/check.rs` | The structural check's verdict on a file is that of SQLite's `integrity_check`, both ways: on files with every kind of schema, page size and `auto_vacuum`, and after changing bytes, header numbers or whole pages |
 | `referee/consumers.sh` | The suites of ES-Runtime and its Drizzle, Prisma and Kysely adapters |
 
@@ -66,8 +67,8 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 - `referee/tests/findings` holds what was found in other engines, as scripts
   that SQLite must pass.
 
-**Fuzz targets** are in `fuzz/`: one for each parser, and `change`, which edits
-the database it is given. `tsr fuzz` starts them from
+**Fuzz targets** are in `fuzz/`: one for each parser, `change`, which edits
+the database it is given, and `run`, which runs queries. `tsr fuzz` starts them from
 pieces of a database SQLite makes, and from statements of every kind.
 
 **Speed** is measured with a committed benchmark against SQLite on the same

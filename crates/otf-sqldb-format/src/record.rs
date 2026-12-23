@@ -122,47 +122,113 @@ pub struct Values<'a> {
     failed: bool,
 }
 
+const RESERVED: Error = Error::Corrupt("a reserved record type");
+const CUT: Error = Error::Corrupt("a record type cut short");
+const SHORT: Error = Error::Corrupt("a record shorter than its values");
+const LONG: Error = Error::Corrupt("a record longer than its values");
+
+/// How many bytes a value of this type has.
+fn size(kind: u64) -> Result<usize> {
+    let size = match kind {
+        0 | 8 | 9 => 0,
+        1..=4 => kind,
+        5 => 6,
+        6 | 7 => 8,
+        10 | 11 => return Err(RESERVED),
+        _ => kind.saturating_sub(12) / 2,
+    };
+    usize::try_from(size).map_err(|_| SHORT)
+}
+
+/// The value of this type that has these bytes.
+fn decode(kind: u64, bytes: &[u8]) -> Value<'_> {
+    match kind {
+        1..=6 => Value::Integer(integer(bytes)),
+        7 => {
+            let real = f64::from_bits(integer(bytes).cast_unsigned());
+            if real.is_nan() {
+                Value::Null
+            } else {
+                Value::Real(real)
+            }
+        }
+        8 => Value::Integer(0),
+        9 => Value::Integer(1),
+        0 | 10 | 11 => Value::Null,
+        _ if kind.is_multiple_of(2) => Value::Blob(bytes),
+        _ => Value::Text(bytes),
+    }
+}
+
 impl<'a> Values<'a> {
     fn read(&mut self) -> Result<Value<'a>> {
-        let cut = Error::Corrupt("a record type cut short");
-        let short = Error::Corrupt("a record shorter than its values");
-        let (kind, length) = varint::read(self.types).ok_or(cut)?;
-        self.types = split(self.types, length).ok_or(cut)?.1;
-        let mut take = |size: u64| {
-            let size = usize::try_from(size).map_err(|_| short)?;
-            let (bytes, rest) = split(self.body, size).ok_or(short)?;
-            self.body = rest;
-            Ok(bytes)
-        };
-        let value = match kind {
-            0 => Value::Null,
-            1..=4 => Value::Integer(integer(take(kind)?)),
-            5 => Value::Integer(integer(take(6)?)),
-            6 => Value::Integer(integer(take(8)?)),
-            7 => {
-                let real = f64::from_bits(integer(take(8)?).cast_unsigned());
-                if real.is_nan() {
-                    Value::Null
-                } else {
-                    Value::Real(real)
-                }
-            }
-            8 => Value::Integer(0),
-            9 => Value::Integer(1),
-            10 | 11 => return Err(Error::Corrupt("a reserved record type")),
-            _ => {
-                let bytes = take(kind.saturating_sub(12) / 2)?;
-                if kind.is_multiple_of(2) {
-                    Value::Blob(bytes)
-                } else {
-                    Value::Text(bytes)
-                }
-            }
-        };
+        let (kind, length) = varint::read(self.types).ok_or(CUT)?;
+        self.types = split(self.types, length).ok_or(CUT)?.1;
+        let (bytes, rest) = split(self.body, size(kind)?).ok_or(SHORT)?;
+        self.body = rest;
         if self.types.is_empty() && !self.body.is_empty() {
-            return Err(Error::Corrupt("a record longer than its values"));
+            return Err(LONG);
         }
-        Ok(value)
+        Ok(decode(kind, bytes))
+    }
+}
+
+/// Where the values of a record are, found as they are asked for. For reading
+/// some of many, in any order. It does not keep the record itself.
+#[derive(Debug, Clone, Default)]
+pub struct Places {
+    /// The type and the first byte of each value met so far.
+    found: Vec<(u64, usize)>,
+    /// The next type, and where the types end.
+    next: usize,
+    end: usize,
+    /// The first byte of the next value.
+    body: usize,
+}
+
+impl Places {
+    /// Starts on another record.
+    ///
+    /// # Errors
+    ///
+    /// As [`Record::parse`].
+    pub fn start(&mut self, payload: &[u8]) -> Result<()> {
+        let record = Record::parse(payload)?;
+        self.found.clear();
+        self.end = payload.len().saturating_sub(record.body.len());
+        self.next = self.end.saturating_sub(record.types.len());
+        self.body = self.end;
+        Ok(())
+    }
+
+    /// A value of the record it was started on, by its place. `None` if the record
+    /// has fewer. Checks those before it too, and none after.
+    ///
+    /// # Errors
+    ///
+    /// When the record is damaged up to there.
+    pub fn value<'a>(&mut self, payload: &'a [u8], place: usize) -> Result<Option<Value<'a>>> {
+        while self.found.len() <= place && self.next < self.end {
+            let types = payload.get(self.next..self.end).ok_or(CUT)?;
+            let (kind, length) = varint::read(types).ok_or(CUT)?;
+            let end = self.body.checked_add(size(kind)?).ok_or(SHORT)?;
+            if end > payload.len() {
+                return Err(SHORT);
+            }
+            let next = self.next.saturating_add(length);
+            if next >= self.end && end < payload.len() {
+                return Err(LONG);
+            }
+            self.found.push((kind, self.body));
+            self.next = next;
+            self.body = end;
+        }
+        let Some((kind, start)) = self.found.get(place).copied() else {
+            return Ok(None);
+        };
+        let rest = payload.get(start..).ok_or(SHORT)?;
+        let (bytes, _) = split(rest, size(kind)?).ok_or(SHORT)?;
+        Ok(Some(decode(kind, bytes)))
     }
 }
 
@@ -300,5 +366,53 @@ mod tests {
         let record = Record::parse(&[4, 1, 8, 8]).unwrap();
         let found: Vec<_> = record.values().collect();
         assert!(found.len() == 1 && found[0].is_err());
+    }
+
+    #[test]
+    fn places_give_the_values_in_any_order() {
+        let values = [
+            Value::Integer(-70_000),
+            Value::Text(b"text"),
+            Value::Null,
+            Value::Integer(1),
+            Value::Real(2.5),
+            Value::Blob(b"\0\xff"),
+        ];
+        let record = write_record(&values);
+        let mut places = Places::default();
+        for order in [[0, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [3, 3, 0, 5, 1, 2]] {
+            places.start(&record).unwrap();
+            for place in order {
+                let value = places.value(&record, place).unwrap();
+                assert_eq!(value, Some(values[place]));
+            }
+            assert_eq!(places.value(&record, 6), Ok(None));
+        }
+    }
+
+    #[test]
+    fn places_judge_damage_as_values_do() {
+        let whole = write_record(&[Value::Integer(300), Value::Text(b"abc"), Value::Real(0.5)]);
+        let mut places = Places::default();
+        for at in 0..whole.len() {
+            for byte in 0..=255 {
+                let mut record = whole.clone();
+                record[at] = byte;
+                let started = places.start(&record);
+                let Ok(parsed) = Record::parse(&record) else {
+                    assert!(started.is_err());
+                    continue;
+                };
+                started.unwrap();
+                for (place, value) in parsed.values().enumerate() {
+                    assert_eq!(places.value(&record, place).transpose(), Some(value));
+                }
+            }
+        }
+        // What was never asked for is not looked at.
+        let cut = &whole[..whole.len() - 1];
+        places.start(cut).unwrap();
+        assert_eq!(places.value(cut, 1), Ok(Some(Value::Text(b"abc"))));
+        assert!(places.value(cut, 2).is_err());
     }
 }

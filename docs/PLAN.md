@@ -64,7 +64,7 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] Resolver for queries, with the permission check
 - [x] Resolver for statements that write, for checks, defaults, generated columns,
   indexes and triggers; the ready-made policies
-- [ ] Compiler, verifier, machine, limits, cancelling
+- [x] Compiler, verifier, machine, limits, cancelling, for queries of one table
 - [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints
 - [ ] Joins, aggregates, sorting, subqueries
 - [ ] Core and date functions; schema pragmas

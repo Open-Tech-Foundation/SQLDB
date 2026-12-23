@@ -617,7 +617,8 @@ impl Resolved {
                         SourceKind::Table(table) => {
                             let column = table.columns.get(*column);
                             match column.and_then(|column| column.collation.as_deref()) {
-                                None => Ok(None),
+                                // It has one all the same, before that of the other side.
+                                None => Ok(Some(Collation::Binary)),
                                 Some(name) => collation(name)
                                     .map(Some)
                                     .ok_or_else(|| unknown_collation(name).into()),
@@ -625,7 +626,8 @@ impl Resolved {
                         }
                         SourceKind::Query(query) | SourceKind::Recursive(query) => {
                             let column = self.query(*query).columns.get(*column);
-                            Ok(column.and_then(|column| column.collation))
+                            let own = column.and_then(|column| column.collation);
+                            Ok(Some(own.unwrap_or_default()))
                         }
                         SourceKind::Row(_) => Ok(None),
                     };
