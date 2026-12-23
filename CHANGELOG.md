@@ -22,6 +22,10 @@ versioning: [SemVer](https://semver.org/).
 - `Storage`, the trait a host implements, with in-memory and file versions.
 - `tsr referee:crash:sqldb`, power cuts at every write of SQLDB on real files, and
   `tsr bench:storage`, its speed beside SQLite.
+- `otf-sqldb-syntax`: the SQL parser, which reads all statements that SQLite does,
+  within limits, and writes a tree as SQL again. `ATTACH`, `DETACH`, `VACUUM INTO`
+  and `BEGIN CONCURRENT` are errors that name them.
+- `tsr referee:syntax`, our parser beside SQLite's.
 - Faster large transactions: entries are changed in place, and a transaction larger
   than the cache writes over its own frames in the WAL, which no longer grows with
   every change.

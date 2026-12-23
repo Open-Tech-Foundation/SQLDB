@@ -25,6 +25,7 @@ otf-sqldb-sim = { path = "../crates/otf-sqldb-sim" }
 otf-sqldb-format = { path = "../crates/otf-sqldb-format" }
 otf-sqldb-os = { path = "../crates/otf-sqldb-os" }
 otf-sqldb-storage = { path = "../crates/otf-sqldb-storage" }
+otf-sqldb-syntax = { path = "../crates/otf-sqldb-syntax" }
 # SQLite itself, compiled in, so every machine compares with the same version.
 rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
 # The SQL Logic Test corpus records long results as MD5.

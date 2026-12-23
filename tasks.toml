@@ -97,6 +97,17 @@ deps = ["slt:fetch"]
 run = "./orm-files.sh ../target/referee/orm && cargo run --release --quiet -- read --cases 6000 --scripts ../target/slt/corpus/test --files ../target/referee/orm/files,../target/referee/consumers/tmp --report ../target/referee/read.md"
 dir = "referee"
 
+# Our parser beside SQLite's, on broken statements and random expressions.
+[tasks."referee:syntax"]
+run = "cargo run --release --quiet -- syntax --seconds 30"
+dir = "referee"
+
+# The same, and every statement of the SQL Logic Test corpus.
+[tasks."referee:syntax:all"]
+deps = ["slt:fetch"]
+run = "cargo run --release --quiet -- syntax --seconds 60 --scripts ../target/slt/corpus/test"
+dir = "referee"
+
 # Power cuts at every write. Needs strace.
 [tasks."referee:crash"]
 run = "cargo run --release --quiet -- crash sqlite --commits 100"

@@ -1035,6 +1035,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "otf-sqldb-syntax"
+version = "0.0.0"
+
+[[package]]
 name = "owo-colors"
 version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1528,6 +1532,7 @@ dependencies = [
  "otf-sqldb-os",
  "otf-sqldb-sim",
  "otf-sqldb-storage",
+ "otf-sqldb-syntax",
  "rusqlite",
  "turso_core",
 ]

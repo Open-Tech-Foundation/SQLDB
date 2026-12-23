@@ -105,3 +105,7 @@ with tempfile.TemporaryDirectory() as folder:
 
 seed("record", "types", bytes([8, 0, 1, 2, 8, 9, 17, 14, 255, 1, 2]) + b"hi!")
 seed("record", "real", bytes([2, 7, 64, 4, 0, 0, 0, 0, 0, 0]))
+statements = pathlib.Path(__file__).parent.parent / "referee/src/syntax.sql"
+for number, line in enumerate(statements.read_text().splitlines()):
+    seed("sql", str(number), line.encode())
+seed("sql", "generated-twice", b"CREATE TABLE n (a, e AS (0)AS (1), f text AS (2))")

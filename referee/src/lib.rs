@@ -18,3 +18,4 @@ pub mod read;
 pub mod shrink;
 pub mod slt;
 pub mod speed;
+pub mod syntax;

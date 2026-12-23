@@ -38,6 +38,8 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 | `referee slt` | The SQL Logic Test corpus, by the rules of the original runner. `tsr slt:fetch` downloads it at a pinned commit and hash |
 | `referee crash` | Runs the engine unmodified under `strace` (so on Linux only) and replays its writes on the simulated disk, with a power cut at every one. SQLite then opens what is left. For SQLDB, which has no SQL yet, SQLite in memory says which rows each transaction changes, and SQLDB opens what is left too |
 | `referee read` | Whole databases read by SQLDB: every row of every table, every entry of every index, in order and both ways, compared with SQLite, along with the verdict of the structural check. The databases are random ones of every kind, those the SQL Logic Test corpus makes, and copies of the files that the ES-Runtime and ORM suites leave (`referee/orm-files.sh`) |
+| `referee syntax` | Our parser beside SQLite's. Statements of every kind (`referee/src/syntax.sql`), broken at random, must be read by both or refused by both, and for the same kind of reason. Random expressions, written again from our tree with every operator in brackets, must give the same rows, which shows what each operator binds. With `--scripts`, every statement of the SQL Logic Test corpus is read |
+| `referee/tests/syntax.rs` | A short run of the same, and every keyword in about 110 places where it may or may not be a name |
 | `referee/edb.sh` | The same for edb, which opens and checks its own files |
 | `referee/tests/format.rs` | Reads files SQLite wrote with `otf-sqldb-format` alone: every row and index entry in order, and every page accounted for. Then changes single bytes: where SQLite's `integrity_check` finds nothing wrong, reading must succeed and agree |
 | `referee/tests/cursor.rs` | The same for cursors: scans both ways, and seeks to row numbers and keys, at the place SQLite counts to. Also that any two values compare as in SQLite |
@@ -64,7 +66,7 @@ found, 2 that the tool itself could not run. `tsr --list` shows the tasks.
 
 **Fuzz targets** are in `fuzz/`: one for each parser, and `change`, which edits
 the database it is given. `tsr fuzz` starts them from
-pieces of a database SQLite makes.
+pieces of a database SQLite makes, and from statements of every kind.
 
 **Speed** is measured with a committed benchmark against SQLite on the same
 machine. The release target is in [PLAN.md](PLAN.md#m6-first-release).

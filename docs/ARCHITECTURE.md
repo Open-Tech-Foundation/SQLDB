@@ -68,8 +68,10 @@ These rules make the guarantees of SPEC §6.2 hold.
   arithmetic in the storage and SQL crates. Sizes from a file use checked
   conversion.
 - **No recursion that input controls,** in parsing, planning, running or freeing.
-  The parser keeps its own stack. Syntax trees are arrays of nodes addressed by
-  number, so building, walking and freeing them are loops.
+  The parser keeps its own stack: its functions are `async`, and one that needs a
+  nested part awaits it from a loop that holds the unfinished ones in a `Vec`. The
+  compiler refuses an `async fn` that calls itself. Syntax trees are arrays of
+  nodes addressed by number, so building, walking and freeing them are loops.
 - **Files are checked on every read:** page numbers, offsets, lengths, cell
   counts, record headers, serial types. B-trees have a depth
   limit, a scan may not load more pages than the database has, and an overflow

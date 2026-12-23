@@ -59,7 +59,7 @@ and SQLite's `integrity_check` passes on every resulting file.
 
 ## M3: Core SQL
 
-- [ ] Tokeniser, parser, syntax tree
+- [x] Tokeniser, parser, syntax tree
 - [ ] Resolver, with the permission check
 - [ ] Compiler, verifier, machine, limits, cancelling
 - [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints

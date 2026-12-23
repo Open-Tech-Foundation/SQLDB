@@ -80,6 +80,7 @@ dependencies = [
  "libfuzzer-sys",
  "otf-sqldb-format",
  "otf-sqldb-storage",
+ "otf-sqldb-syntax",
 ]
 
 [[package]]
@@ -88,6 +89,10 @@ version = "0.0.0"
 dependencies = [
  "otf-sqldb-format",
 ]
+
+[[package]]
+name = "otf-sqldb-syntax"
+version = "0.0.0"
 
 [[package]]
 name = "r-efi"

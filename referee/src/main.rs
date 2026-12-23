@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sqldb_referee::engine::Kind;
 use sqldb_referee::pool::unescape;
-use sqldb_referee::{crash, diff, generate, read, slt, speed};
+use sqldb_referee::{crash, diff, generate, read, slt, speed, syntax};
 
 const USAGE: &str = "\
 referee diff <engine> [--seed N] [--cases N] [--seconds N] [--jobs N] [--report FILE]
@@ -21,6 +21,10 @@ referee crash <engine> [--seed N] [--commits N] [--random N] [--jobs N] [--repor
 referee read [--cases N] [--seed N] [--scripts DIR] [--files DIR] [--jobs N] [--report FILE]
     Databases read by SQLDB: random ones, those the scripts of the corpus make,
     and copies of those found in each DIR, which are separated by commas.
+
+referee syntax [--seed N] [--seconds N] [--scripts DIR] [--every N] [--jobs N] [--report FILE]
+    Our parser beside SQLite's: broken statements, random expressions, and the
+    statements of the corpus.
 
 referee speed --files DIR [--rounds N] [--millis N] [--rows N] [--report FILE]
     Commits and rows per second beside SQLite. DIR must be on a real disk.
@@ -106,9 +110,25 @@ fn read_files(options: &Options<'_>) -> Result<bool, String> {
     Ok(summary.findings.is_empty())
 }
 
+fn read_syntax(options: &Options<'_>) -> Result<bool, String> {
+    let mut scripts = Vec::new();
+    if let Some(root) = options.text("--scripts")? {
+        let every = usize::try_from(options.number("--every", 1)?).unwrap_or(1);
+        scripts = slt::scripts(&PathBuf::from(root), every)?;
+    }
+    let time = Duration::from_secs(options.number("--seconds", 20)?);
+    let jobs = usize::try_from(options.number("--jobs", jobs())?).unwrap_or(1);
+    let summary = syntax::many(options.number("--seed", 0)?, time, &scripts, jobs)?;
+    options.report(&syntax::summarize(&summary))?;
+    Ok(summary.findings.is_empty())
+}
+
 fn run(arguments: &[String]) -> Result<bool, String> {
     if arguments.first().is_some_and(|command| command == "read") {
         return read_files(&Options(&arguments[1..]));
+    }
+    if arguments.first().is_some_and(|command| command == "syntax") {
+        return read_syntax(&Options(&arguments[1..]));
     }
     if arguments.first().is_some_and(|command| command == "speed") {
         let options = Options(&arguments[1..]);

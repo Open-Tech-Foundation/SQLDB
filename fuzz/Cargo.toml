@@ -16,6 +16,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4.13"
 otf-sqldb-format = { path = "../crates/otf-sqldb-format" }
 otf-sqldb-storage = { path = "../crates/otf-sqldb-storage" }
+otf-sqldb-syntax = { path = "../crates/otf-sqldb-syntax" }
 
 [[bin]]
 name = "header"
@@ -76,6 +77,13 @@ bench = false
 [[bin]]
 name = "journal"
 path = "fuzz_targets/journal.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sql"
+path = "fuzz_targets/sql.rs"
 test = false
 doc = false
 bench = false
