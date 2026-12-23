@@ -10,15 +10,18 @@ use otf_sqldb_syntax::{
     Binary, Compound, Expr as Written, ExprId as WrittenId, Literal, Quote, Tree, Unary,
 };
 
+use crate::access::{self, Access, Edge, Equal, Planner, describe, is_table, membership};
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result};
-use crate::program::{Builtin, CursorId, Instruction, Program, Register, calculates, compares};
+use crate::program::{
+    Builtin, CursorId, Instruction, KeyOrder, Program, Register, calculates, compares,
+};
 use crate::resolve::QueryLimits;
 use crate::resolved::{
     Comparison, Expr, ExprId, Item, Part, Query, Resolved, Select, SourceId, SourceKind,
     TableExprs, collation, unknown_collation,
 };
-use crate::table::{Generated, Indexed, Origin, Table, TableKind, same_name};
+use crate::table::{Generated, Index, IndexPart, Indexed, Origin, Table, TableKind, same_name};
 use crate::value::{OwnedValue, PLAIN};
 
 /// A place in the program that is not known yet, by its number.
@@ -66,6 +69,7 @@ struct Routine {
 
 struct Compiler<'a> {
     resolved: &'a Resolved,
+    planner: Planner,
     most: usize,
     program: Program,
     /// Where each label is, once known.
@@ -78,17 +82,39 @@ struct Compiler<'a> {
     known: BTreeMap<(SourceId, usize), usize>,
 }
 
+/// A loop over rows: the cursor that moves, where it goes on with the next row, and
+/// where it goes after the last.
+struct Loop {
+    cursor: CursorId,
+    top: Label,
+    over: Label,
+}
+
 /// Compiles a statement.
 ///
 /// # Errors
 ///
 /// When it needs something that SQLDB does not have yet, or too many instructions.
 pub fn compile(resolved: &Resolved, limits: &QueryLimits) -> Result<Program> {
+    compile_with(resolved, limits, Planner::default())
+}
+
+/// The same, with a choice of what the planner may do.
+///
+/// # Errors
+///
+/// As [`compile`].
+pub fn compile_with(
+    resolved: &Resolved,
+    limits: &QueryLimits,
+    planner: Planner,
+) -> Result<Program> {
     let Some(query) = resolved.root() else {
         return Err(unsupported("statements that write, for now"));
     };
     let mut compiler = Compiler {
         resolved,
+        planner,
         most: limits.instructions,
         program: Program {
             columns: resolved.names().to_vec(),
@@ -344,14 +370,7 @@ impl<'a> Compiler<'a> {
         };
         let (next, done) = (self.label()?, self.label()?);
         let scan = match source {
-            Some(source) => {
-                let (cursor, list) = self.open(source)?;
-                let top = self.label()?;
-                self.emit(Instruction::First { cursor, at: done })?;
-                self.here(top)?;
-                self.emit(Instruction::Clear { list })?;
-                Some((cursor, top))
-            }
+            Some(source) => Some(self.enter(source, select.filter, done)?),
             None => None,
         };
         if let Some(filter) = select.filter {
@@ -363,10 +382,309 @@ impl<'a> Compiler<'a> {
         }
         self.row(&select.columns, first, limits, (next, end))?;
         self.here(next)?;
-        if let Some((cursor, top)) = scan {
+        if let Some(Loop { cursor, top, over }) = scan {
             self.emit(Instruction::Next { cursor, at: top })?;
+            if over != done {
+                self.emit(Instruction::Jump { at: over })?;
+            }
         }
         self.here(done)
+    }
+
+    /// Starts to go through the rows of a source for which `filter` can be true, and
+    /// after the last goes on at `done`.
+    fn enter(&mut self, id: SourceId, filter: Option<ExprId>, done: Label) -> Result<Loop> {
+        let (cursor, list) = self.open(id)?;
+        let source = self.resolved.source(id);
+        let SourceKind::Table(table) = &source.kind else {
+            return Err(internal("a table"));
+        };
+        let access = access::choose(self.resolved, id, source, table, filter, self.planner)?;
+        self.program.plan.push(describe(table, &access));
+        let index = access.index.and_then(|place| table.indexes.get(place));
+        let inside = match index {
+            Some(index) => self.by_key(cursor, table, index, &access, done)?,
+            // The key of a table is an index of it too, but it need not be chosen.
+            None => self.by_row(cursor, &access, done)?,
+        };
+        self.emit(Instruction::Clear { list })?;
+        Ok(inside)
+    }
+
+    /// Goes through rows by number.
+    fn by_row(&mut self, cursor: CursorId, access: &Access<'a>, done: Label) -> Result<Loop> {
+        let order = KeyOrder {
+            collation: PLAIN.collation,
+            descending: false,
+        };
+        let edge = |value, high, exclusive, at| Instruction::RowEdge {
+            value,
+            high,
+            exclusive,
+            at,
+        };
+        let (mut low, mut high, mut over) = (None, None, done);
+        if access.equal.is_empty() {
+            for (end, register, is_high) in [
+                (access.low, &mut low, false),
+                (access.high, &mut high, true),
+            ] {
+                if let Some(end) = end {
+                    let value = self.edge(end)?;
+                    self.emit(edge(value, is_high, end.exclusive, done))?;
+                    *register = Some(value);
+                }
+            }
+        } else {
+            let (keys, outside) = self.equal(&access.equal, &[order], done)?;
+            over = outside;
+            let given = keys.first().ok_or_else(|| internal("a row number"))?.0;
+            for (register, is_high) in [(&mut low, false), (&mut high, true)] {
+                let value = self.take(1)?;
+                self.emit(Instruction::Copy {
+                    from: given,
+                    to: value,
+                })?;
+                self.emit(edge(value, is_high, false, over))?;
+                *register = Some(value);
+            }
+        }
+        self.emit(match low {
+            Some(value) => Instruction::SeekRow {
+                cursor,
+                value,
+                at: over,
+            },
+            None => Instruction::First { cursor, at: over },
+        })?;
+        let top = self.label()?;
+        self.here(top)?;
+        if let Some(value) = high {
+            self.emit(Instruction::PastRow {
+                cursor,
+                value,
+                at: over,
+            })?;
+        }
+        Ok(Loop { cursor, top, over })
+    }
+
+    /// Goes through the entries of an index, and from each to its row in the table.
+    fn by_key(
+        &mut self,
+        table_cursor: CursorId,
+        table: &Table,
+        index: &Index,
+        access: &Access<'a>,
+        done: Label,
+    ) -> Result<Loop> {
+        let own = is_table(table, index);
+        let cursor = if own {
+            table_cursor
+        } else {
+            let cursor = self.program.cursors;
+            self.program.cursors = cursor.saturating_add(1);
+            self.emit(Instruction::Open {
+                cursor,
+                root: index.root.ok_or_else(|| internal("an index not stored"))?,
+                keyed: true,
+            })?;
+            cursor
+        };
+        let orders = index.parts.iter().map(key_order).collect::<Vec<_>>();
+        let next = orders.get(access.equal.len()).copied();
+        // What is less than anything but `NULL`, which no range holds.
+        let ranged = access.low.is_some() || access.high.is_some();
+        let low = match access.low {
+            Some(edge) => Some((self.not_null(edge, done)?, edge.exclusive)),
+            None if ranged => {
+                let to = self.take(1)?;
+                let constant = self.constant(OwnedValue::Null)?;
+                self.emit(Instruction::Constant { constant, to })?;
+                Some((to, true))
+            }
+            None => None,
+        };
+        let high = match access.high {
+            Some(edge) => Some((self.not_null(edge, done)?, edge.exclusive)),
+            None => None,
+        };
+        let (keys, over) = self.equal(&access.equal, &orders, done)?;
+        let (start, end) = match next {
+            Some(order) if order.descending => (high, low),
+            _ => (low, high),
+        };
+        let with = |value: Register| -> Result<Vec<(Register, KeyOrder)>> {
+            let order = next.ok_or_else(|| internal("a part of an index"))?;
+            Ok(keys.iter().copied().chain([(value, order)]).collect())
+        };
+        let start = match start {
+            Some((value, exclusive)) => Some((with(value)?, exclusive)),
+            None => (!keys.is_empty()).then(|| (keys.clone(), false)),
+        };
+        let end = match end {
+            Some((value, exclusive)) => Some((with(value)?, exclusive)),
+            None => (!keys.is_empty()).then(|| (keys.clone(), false)),
+        };
+        let first = match start {
+            Some((key, after)) => Instruction::Seek {
+                cursor,
+                key: self.key(key)?,
+                after,
+                at: over,
+            },
+            None => Instruction::First { cursor, at: over },
+        };
+        self.emit(first)?;
+        let top = self.label()?;
+        self.here(top)?;
+        if let Some((key, equal)) = end {
+            let key = self.key(key)?;
+            self.emit(Instruction::Past {
+                cursor,
+                key,
+                equal,
+                at: over,
+            })?;
+        }
+        if !own {
+            self.find(cursor, index, table_cursor, table)?;
+        }
+        Ok(Loop { cursor, top, over })
+    }
+
+    /// Moves from an entry of an index to its row.
+    fn find(
+        &mut self,
+        from: CursorId,
+        index: &Index,
+        cursor: CursorId,
+        table: &Table,
+    ) -> Result<()> {
+        let missing = self.constant(OwnedValue::Null)?;
+        let read = |compiler: &mut Self, place: Option<usize>| -> Result<Register> {
+            let to = compiler.take(1)?;
+            compiler.emit(Instruction::Column {
+                cursor: from,
+                place: count(place.ok_or_else(|| internal("the row of an entry"))?)?,
+                missing,
+                to,
+            })?;
+            Ok(to)
+        };
+        if !table.without_rowid() {
+            let mut parts = index.parts.iter();
+            let value = read(self, parts.position(|part| part.value == Indexed::Rowid))?;
+            return self.emit(Instruction::FindRow { cursor, value });
+        }
+        let mut keys = table.indexes.iter();
+        let own = keys.find(|index| is_table(table, index));
+        let own = own.ok_or_else(|| internal("a table without a key"))?;
+        let mut key = Vec::new();
+        for part in own.parts.iter().take(own.key) {
+            // Under any collation it is the same value.
+            let mut parts = index.parts.iter();
+            let value = read(self, parts.position(|other| other.value == part.value))?;
+            key.push((value, key_order(part)));
+        }
+        let key = self.key(key)?;
+        self.emit(Instruction::Find { cursor, key })
+    }
+
+    fn key(&mut self, key: Vec<(Register, KeyOrder)>) -> Result<u32> {
+        let place = count(self.program.keys.len())?;
+        self.program.keys.push(key);
+        Ok(place)
+    }
+
+    /// Calculates an end of a range.
+    fn edge(&mut self, edge: Edge) -> Result<Register> {
+        let to = self.take(1)?;
+        self.value(edge.value, to)?;
+        self.adapt(to, edge.affinity)?;
+        Ok(to)
+    }
+
+    fn not_null(&mut self, edge: Edge, done: Label) -> Result<Register> {
+        let value = self.edge(edge)?;
+        self.emit(Instruction::JumpIfNull { value, at: done })?;
+        Ok(value)
+    }
+
+    fn adapt(&mut self, value: Register, affinity: Option<Affinity>) -> Result<()> {
+        match affinity {
+            Some(affinity) => self.emit(Instruction::Adapt { value, affinity }),
+            None => Ok(()),
+        }
+    }
+
+    /// Calculates what the first parts of a key must equal. For several values it
+    /// starts a loop, and returns where that goes on.
+    fn equal(
+        &mut self,
+        equal: &[Equal<'a>],
+        orders: &[KeyOrder],
+        done: Label,
+    ) -> Result<(Vec<(Register, KeyOrder)>, Label)> {
+        let mut keys = Vec::new();
+        let mut loops = Vec::new();
+        for (equal, order) in equal.iter().zip(orders) {
+            let to = self.take(1)?;
+            keys.push((to, *order));
+            match equal {
+                Equal::Null => {
+                    let constant = self.constant(OwnedValue::Null)?;
+                    self.emit(Instruction::Constant { constant, to })?;
+                }
+                Equal::One {
+                    value,
+                    affinity,
+                    nulls,
+                } => {
+                    self.value(*value, to)?;
+                    self.adapt(to, *affinity)?;
+                    if !nulls {
+                        self.emit(Instruction::JumpIfNull {
+                            value: to,
+                            at: done,
+                        })?;
+                    }
+                }
+                Equal::Any { values, affinity } => {
+                    let first = self.take(values.len())?;
+                    for (value, to) in values.iter().zip(first..) {
+                        self.value(*value, to)?;
+                        self.adapt(to, *affinity)?;
+                    }
+                    let count = count(values.len())?;
+                    self.emit(Instruction::Gather {
+                        first,
+                        count,
+                        order: *order,
+                    })?;
+                    loops.push((first, count, to));
+                }
+            }
+        }
+        let mut over = done;
+        for (first, count, to) in loops {
+            let given = self.take(1)?;
+            self.emit(Instruction::Integer {
+                value: 0,
+                to: given,
+            })?;
+            let next = self.label()?;
+            self.here(next)?;
+            self.emit(Instruction::Item {
+                first,
+                count,
+                given,
+                to,
+                at: over,
+            })?;
+            over = next;
+        }
+        Ok((keys, over))
     }
 
     /// Opens a cursor on a table.
@@ -669,7 +987,8 @@ impl<'a> Compiler<'a> {
                 value: inner,
                 list,
             } => {
-                let how = self.membership(*inner)?;
+                self.narrow(*inner)?;
+                let how = membership(self.resolved, *inner)?;
                 let first = self.take(2)?;
                 let other = first.saturating_add(1);
                 let end = self.label()?;
@@ -927,15 +1246,14 @@ impl<'a> Compiler<'a> {
         let how = self.resolved.comparisons(left, right)?;
         how.first().copied().ok_or_else(|| internal("a comparison"))
     }
+}
 
-    /// How `IN` compares: only its left side counts.
-    fn membership(&self, value: ExprId) -> Result<Comparison> {
-        self.narrow(value)?;
-        let affinity = self.resolved.affinity(value);
-        Ok(Comparison {
-            affinity: affinity.filter(|affinity| *affinity != Affinity::Blob),
-            collation: self.resolved.collation(value)?.unwrap_or_default(),
-        })
+/// How a part of an index is ordered. A name that is no collation is not used.
+fn key_order(part: &IndexPart) -> KeyOrder {
+    let name = part.collation.as_deref();
+    KeyOrder {
+        collation: name.and_then(collation).unwrap_or_default(),
+        descending: part.descending,
     }
 }
 

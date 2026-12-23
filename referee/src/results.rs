@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use otf_sqldb_engine::{
-    AllowAll, ErrorKind, OwnedValue, QueryLimits, RunLimits, Schema, compile, resolve,
+    AllowAll, ErrorKind, OwnedValue, Planner, QueryLimits, RunLimits, Schema, compile_with, resolve,
 };
 use otf_sqldb_sim::Rng;
 use otf_sqldb_storage::{MemoryStorage, Reader};
@@ -137,6 +137,10 @@ struct Writer {
     rng: Rng,
     /// The columns that a query can name.
     columns: Vec<String>,
+    /// The indexes that `INDEXED BY` can name.
+    indexes: Vec<String>,
+    /// A few values that it uses more than others, so that conditions meet rows.
+    common: Vec<String>,
 }
 
 impl Writer {
@@ -145,6 +149,9 @@ impl Writer {
     }
 
     fn value(&mut self) -> String {
+        if !self.common.is_empty() && self.rng.percent(70) {
+            return self.common[self.rng.index(self.common.len())].clone();
+        }
         match self.rng.below(12) {
             0 => format!("{:?}", f64::from_bits(self.rng.bits()))
                 .replace("inf", "9e999")
@@ -350,10 +357,86 @@ impl Writer {
             self.columns.push("z".to_owned());
             rows(self, &mut made);
         }
+        for number in 0..self.rng.below(4) {
+            made.push(self.index(number, strict));
+        }
         if !keyed {
             self.columns.push("rowid".to_owned());
         }
         made
+    }
+
+    fn index(&mut self, number: u64, strict: bool) -> String {
+        let mut parts = Vec::new();
+        for _ in 0..=self.rng.below(3) {
+            let part = if self.rng.percent(6) {
+                self.expression(1).replace('?', "1")
+            } else {
+                self.column()
+            };
+            let order = match self.rng.below(8) {
+                0 | 1 => " DESC",
+                2 => " COLLATE nocase",
+                3 if !strict => " COLLATE rtrim DESC",
+                _ => "",
+            };
+            parts.push(part + order);
+        }
+        // Mostly fails, and then there is none.
+        let unique = if self.rng.percent(15) { "UNIQUE " } else { "" };
+        let filter = if self.rng.percent(8) {
+            format!(" WHERE {}", self.expression(1).replace('?', "1"))
+        } else {
+            self.indexes.push(format!("i{number}"));
+            String::new()
+        };
+        let parts = parts.join(", ");
+        format!("CREATE {unique}INDEX i{number} ON t({parts}){filter}")
+    }
+
+    /// Conditions that an index may answer.
+    fn conditions(&mut self) -> String {
+        let count = 1 + self.rng.below(3);
+        let all: Vec<_> = (0..count).map(|_| self.condition()).collect();
+        all.join(" AND ")
+    }
+
+    fn condition(&mut self) -> String {
+        let mut column = self.column();
+        if self.rng.percent(12) {
+            column += self.one(&[" COLLATE nocase", " COLLATE rtrim", " COLLATE binary"]);
+        }
+        let value = |writer: &mut Self| match writer.rng.below(8) {
+            0 => writer.expression(1),
+            1 => format!("?{}", 1 + writer.rng.below(5)),
+            2 => {
+                let kind = writer.one(&["TEXT", "INTEGER", "REAL", "BLOB"]);
+                format!("CAST({} AS {kind})", writer.value())
+            }
+            _ => writer.value(),
+        };
+        let one = value(self);
+        match self.rng.below(12) {
+            0..=3 => format!("{column} = {one}"),
+            4 | 5 => {
+                let operator = self.one(&["<", "<=", ">", ">="]);
+                format!("{column} {operator} {one}")
+            }
+            6 => {
+                let operator = self.one(&["=", "<", "<=", ">", ">=", "IS"]);
+                format!("{one} {operator} {column}")
+            }
+            7 => format!("{column} BETWEEN {one} AND {}", value(self)),
+            8 | 9 => {
+                let mut list = vec![one];
+                for _ in 0..self.rng.below(5) {
+                    list.push(value(self));
+                }
+                format!("{column} IN ({})", list.join(", "))
+            }
+            10 => format!("{column} IS {one}"),
+            _ => format!("{column} IS NULL"),
+        }
     }
 
     fn query(&mut self) -> String {
@@ -375,10 +458,23 @@ impl Writer {
             } else {
                 core += &format!("SELECT {}", row(self));
                 if shape > 1 {
-                    // An index would change the order of the rows.
-                    core += self.one(&[" FROM t NOT INDEXED", " FROM (t NOT INDEXED)"]);
+                    core += match self.rng.below(12) {
+                        0 => " FROM (t NOT INDEXED)".to_owned(),
+                        1 if !self.indexes.is_empty() => {
+                            let index = self.rng.index(self.indexes.len());
+                            format!(" FROM t INDEXED BY {}", self.indexes[index])
+                        }
+                        2..=4 => " FROM t NOT INDEXED".to_owned(),
+                        _ => " FROM t".to_owned(),
+                    }
+                    .as_str();
                 }
-                if self.rng.percent(50) {
+                if shape > 1 && self.rng.percent(60) {
+                    core += &format!(" WHERE {}", self.conditions());
+                    if self.rng.percent(15) {
+                        core += &format!(" AND {}", self.expression(2));
+                    }
+                } else if self.rng.percent(50) {
                     core += &format!(" WHERE {}", self.expression(3));
                 }
             }
@@ -415,6 +511,8 @@ pub struct Summary {
     pub answered: u64,
     /// The rows of their results.
     pub rows: u64,
+    /// Those for which we looked rows up, by number or in an index.
+    pub searched: u64,
     /// Those that SQLDB does not support yet.
     pub unsupported: u64,
     /// The table with the query, and what differs.
@@ -495,21 +593,27 @@ impl Table {
         })
     }
 
-    fn our_rows(&self, sql: &str) -> Result<Vec<Row>, otf_sqldb_engine::Error> {
+    /// Our rows, and whether they were looked up.
+    fn our_rows(
+        &self,
+        sql: &str,
+        planner: Planner,
+    ) -> Result<(Vec<Row>, bool), otf_sqldb_engine::Error> {
         let parsed = parse(sql, 0, &Options::default())?;
         let Some(parsed) = parsed else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         let limits = QueryLimits::default();
         let resolved = resolve(&parsed, sql, &self.schema, &AllowAll, &limits)?;
-        let program = compile(&resolved, &limits)?;
+        let program = compile_with(&resolved, &limits, planner)?;
+        let searched = program.plan().iter().any(|line| line.starts_with("SEARCH"));
         let given = parameters().map(|(ours, _)| ours);
         let mut running = program.run(&self.reader, &given, RunLimits::default(), None);
         let mut rows = Vec::new();
         while let Some(row) = running.next()? {
             rows.push(row.map(ours).collect());
         }
-        Ok(rows)
+        Ok((rows, searched))
     }
 
     fn their_rows(&self, sql: &str) -> rusqlite::Result<Vec<Row>> {
@@ -529,44 +633,70 @@ impl Table {
         Ok(found)
     }
 
-    /// Compares the results of a query.
+    /// Compares the results of a query, found with and without looking rows up.
     pub fn compare(&self, sql: &str, summary: &mut Summary) -> Result<(), String> {
         summary.queries += 1;
-        let ours = self.our_rows(sql);
-        if let Err(error) = &ours
-            && matches!(error.kind, ErrorKind::Unsupported(_))
-        {
-            summary.unsupported += 1;
+        let theirs = self.their_rows(sql);
+        for lookups in [true, false] {
+            let ours = self.our_rows(sql, Planner { lookups });
+            if let Err(error) = &ours
+                && matches!(error.kind, ErrorKind::Unsupported(_))
+            {
+                summary.unsupported += 1;
+                return Ok(());
+            }
+            let ours = match (ours, &theirs) {
+                (Ok(ours), Ok(_)) => ours,
+                (Err(_), Err(_)) => return Ok(()),
+                (Err(ours), Ok(_)) => return Err(format!("we say: {ours}")),
+                (Ok(_), Err(theirs)) => return Err(format!("SQLite says: {theirs}")),
+            };
+            if lookups {
+                summary.answered += 1;
+                summary.rows += ours.0.len() as u64;
+                summary.searched += u64::from(ours.1);
+            }
+            let theirs = theirs.as_ref().map_err(ToString::to_string)?;
+            let how = if ours.1 { "a lookup" } else { "a scan" };
+            self.same(sql, ours.0, theirs)
+                .map_err(|what| format!("by {how}: {what}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether two results are the same, but for an order that nothing defines.
+    fn same(&self, sql: &str, mut ours: Vec<Row>, theirs: &[Row]) -> Result<(), String> {
+        if ours == theirs {
             return Ok(());
         }
-        match (ours, self.their_rows(sql)) {
-            (Ok(mut ours), Ok(mut theirs)) => {
-                summary.answered += 1;
-                summary.rows += ours.len() as u64;
-                let count = (ours.len(), theirs.len());
-                if ours != theirs && count.0 == count.1 {
-                    // With `rowid IN (…)` it goes from value to value.
-                    if sql.contains("LIMIT") && (sql.contains("rowid") || sql.contains("id")) {
-                        return Ok(());
-                    }
-                    ours.sort();
-                    theirs.sort();
-                }
-                if ours == theirs {
-                    return Ok(());
-                }
-                let place = ours.iter().zip(&theirs).position(|(one, two)| one != two);
-                let place = place.unwrap_or(count.0.min(count.1));
-                Err(format!(
-                    "{count:?} rows; we have {:?}, SQLite {:?}",
-                    ours.get(place),
-                    theirs.get(place)
-                ))
-            }
-            (Err(_), Err(_)) => Ok(()),
-            (Err(ours), Ok(_)) => Err(format!("we say: {ours}")),
-            (Ok(_), Err(theirs)) => Err(format!("SQLite says: {theirs}")),
+        let mut theirs = theirs.to_vec();
+        let count = (ours.len(), theirs.len());
+        ours.sort();
+        if let Some(limit) = sql.rfind(" LIMIT ")
+            && count.0 == count.1
+        {
+            // Which rows it gives is not defined, only of what.
+            theirs = self
+                .their_rows(&sql[..limit])
+                .map_err(|error| error.to_string())?;
+            theirs.sort();
+            let mut all = theirs.iter();
+            return match ours.iter().find(|row| !all.any(|other| other == *row)) {
+                Some(row) => Err(format!("{row:?} is not in the result without LIMIT")),
+                None => Ok(()),
+            };
         }
+        theirs.sort();
+        if ours == theirs {
+            return Ok(());
+        }
+        let place = ours.iter().zip(&theirs).position(|(one, two)| one != two);
+        let place = place.unwrap_or(count.0.min(count.1));
+        Err(format!(
+            "{count:?} rows; we have {:?}, SQLite {:?}",
+            ours.get(place),
+            theirs.get(place)
+        ))
     }
 }
 
@@ -579,7 +709,13 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
     let mut writer = Writer {
         rng: Rng::new(seed),
         columns: Vec::new(),
+        indexes: Vec::new(),
+        common: Vec::new(),
     };
+    for _ in 0..writer.rng.below(3) * 6 {
+        let value = writer.value();
+        writer.common.push(value);
+    }
     let made = writer.table();
     let table = Table::new(directory, &made).map_err(|error| format!("seed {seed}: {error}"))?;
     // A column whose default does not suit a `STRICT` table was refused.
@@ -587,6 +723,10 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
     writer
         .columns
         .retain(|name| name == "rowid" || own.is_some_and(|table| table.column(name).is_some()));
+    // Nor is every index made.
+    writer.indexes.retain(|name| {
+        own.is_some_and(|table| table.indexes.iter().any(|own| *own.name == **name))
+    });
     let mut summary = Summary::default();
     let mut differ = Vec::new();
     for _ in 0..150 {
@@ -655,6 +795,7 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
             all.queries += found.queries;
             all.answered += found.answered;
             all.rows += found.rows;
+            all.searched += found.searched;
             all.unsupported += found.unsupported;
             all.findings.extend(found.findings);
         }
@@ -679,11 +820,13 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
 #[must_use]
 pub fn summarize(summary: &Summary) -> String {
     let mut text = format!(
-        "{} queries compared with SQLite, {} answered by both with {} rows, {} not supported \
+        "{} queries compared with SQLite, {} answered by both with {} rows, {} with a \
+         lookup, {} not supported \
          yet, {} differences.",
         summary.queries,
         summary.answered,
         summary.rows,
+        summary.searched,
         summary.unsupported,
         summary.findings.len()
     );

@@ -1123,7 +1123,16 @@ impl Parser<'_> {
         };
         if let Some((operator, level)) = unary {
             self.advance();
-            let value = self.at_level(level).await;
+            let mut value = self.at_level(level).await;
+            if matches!(operator, Unary::Minus | Unary::Plus) {
+                // One sign replaces a plus after it, as in SQLite: `-(+0.0)` is -0.0.
+                let growing = self.tree.borrow();
+                if let Some(Expr::Unary(Unary::Plus, inner)) =
+                    growing.tree.exprs.get(value.0 as usize)
+                {
+                    value = *inner;
+                }
+            }
             return if operator == Unary::Minus {
                 self.negate(start, value)
             } else {

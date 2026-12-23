@@ -9,7 +9,7 @@ use libfuzzer_sys::fuzz_target;
 use otf_sqldb_engine::{
     AllowAll, ErrorKind, Limits, OwnedValue, QueryLimits, RunLimits, Schema, compile, resolve,
 };
-use otf_sqldb_format::{PageNumber, Value, write_record};
+use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value, write_record};
 use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage, Reader};
 use otf_sqldb_syntax::{Options, parse};
 
@@ -29,6 +29,37 @@ static DATABASE: LazyLock<(Reader<MemoryStorage>, Schema)> = LazyLock::new(|| {
     ];
     let schema = write_record(&schema);
     transaction.put_row(PageNumber::MIN, 1, &schema).unwrap();
+    // Entries in and out of order, with and without a row.
+    let index = transaction.create_index().unwrap();
+    let schema = write_record(&[
+        Value::Text(b"index"),
+        Value::Text(b"i"),
+        Value::Text(b"t"),
+        Value::Integer(index.get().into()),
+        Value::Text(b"CREATE INDEX i ON t(a, b)"),
+    ]);
+    transaction.put_row(PageNumber::MIN, 2, &schema).unwrap();
+    for (place, entry) in [
+        vec![Value::Null, Value::Null, Value::Integer(0)],
+        vec![Value::Integer(5), Value::Null, Value::Integer(1)],
+        vec![Value::Integer(4), Value::Text(b"x"), Value::Integer(-1)],
+        vec![Value::Integer(6), Value::Text(b"x"), Value::Integer(77)],
+        vec![Value::Text(b"cut"), Value::Null, Value::Text(b"no")],
+        vec![Value::Text(b"e")],
+    ]
+    .iter()
+    .enumerate()
+    {
+        // They are all put at the end.
+        let last = KeyPart {
+            value: Value::Blob(&[255; 9][..=place]),
+            collation: Collation::Binary,
+            descending: false,
+        };
+        transaction
+            .put_entry(index, &[last], &write_record(entry))
+            .unwrap();
+    }
     let mut rows = [
         write_record(&[
             Value::Null,

@@ -1,7 +1,7 @@
 //! What a statement is compiled to: a flat list of instructions that work on
 //! registers and cursors.
 
-use otf_sqldb_format::PageNumber;
+use otf_sqldb_format::{Collation, PageNumber};
 use otf_sqldb_syntax::Binary;
 
 use crate::affinity::Affinity;
@@ -145,6 +145,73 @@ pub(crate) enum Instruction {
         cursor: CursorId,
         at: Place,
     },
+    /// Moves to the first row whose number is not below a register's. Jumps if there
+    /// is none.
+    SeekRow {
+        cursor: CursorId,
+        value: Register,
+        at: Place,
+    },
+    /// Jumps if the number of the current row is above a register's.
+    PastRow {
+        cursor: CursorId,
+        value: Register,
+        at: Place,
+    },
+    /// Moves to the row with this number, which an index says is there.
+    FindRow {
+        cursor: CursorId,
+        value: Register,
+    },
+    /// Moves to the first entry that is not before a key, or `after` all those that
+    /// start with it. Jumps if there is none.
+    Seek {
+        cursor: CursorId,
+        key: u32,
+        after: bool,
+        at: Place,
+    },
+    /// Jumps if the current entry is after a key, or `equal` to it as far as that
+    /// goes.
+    Past {
+        cursor: CursorId,
+        key: u32,
+        equal: bool,
+        at: Place,
+    },
+    /// Moves to the entry with this key, which an index says is there.
+    Find {
+        cursor: CursorId,
+        key: u32,
+    },
+    /// Changes a value to what a comparison with a column of this kind sees.
+    Adapt {
+        value: Register,
+        affinity: Affinity,
+    },
+    /// Makes an end of a range of row numbers a whole number that is inside. Jumps
+    /// if there can be no such row.
+    RowEdge {
+        value: Register,
+        high: bool,
+        exclusive: bool,
+        at: Place,
+    },
+    /// Sorts registers, and makes those `NULL` that repeat another.
+    Gather {
+        first: Register,
+        count: u32,
+        order: KeyOrder,
+    },
+    /// Copies the next of these registers. Jumps if there is no more, or a `NULL`.
+    Item {
+        first: Register,
+        count: u32,
+        /// How many it has given.
+        given: Register,
+        to: Register,
+        at: Place,
+    },
     /// A value of the current row, or if its record is too short a constant.
     Column {
         cursor: CursorId,
@@ -181,6 +248,13 @@ pub(crate) enum Instruction {
     Halt,
 }
 
+/// How a part of a key is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KeyOrder {
+    pub collation: Collation,
+    pub descending: bool,
+}
+
 /// A function the machine calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Builtin {
@@ -198,6 +272,10 @@ pub struct Program {
     pub(crate) constants: Vec<OwnedValue>,
     /// For [`Instruction::Clear`].
     pub(crate) lists: Vec<Vec<Register>>,
+    /// The first parts of keys, each in a register.
+    pub(crate) keys: Vec<Vec<(Register, KeyOrder)>>,
+    /// How it finds the rows of each table.
+    pub(crate) plan: Vec<String>,
     pub(crate) registers: u32,
     pub(crate) cursors: u32,
     /// The registers of a row of the result.
@@ -210,6 +288,13 @@ impl Program {
     #[must_use]
     pub fn columns(&self) -> &[Box<str>] {
         &self.columns
+    }
+
+    /// How it finds the rows of each table it reads, as SQLite's `EXPLAIN QUERY PLAN`
+    /// would say.
+    #[must_use]
+    pub fn plan(&self) -> &[String] {
+        &self.plan
     }
 
     /// Checks that no instruction can use what the program does not have, so that
@@ -225,6 +310,10 @@ impl Program {
         let place = |place: &Place| (*place as usize) < self.code.len();
         let range = |first: &Register, count: usize| {
             u64::from(*first).saturating_add(count as u64) <= u64::from(self.registers)
+        };
+        let key = |key: &u32| {
+            let key = self.keys.get(*key as usize);
+            key.is_some_and(|key| key.iter().all(|(value, _)| register(value)))
         };
         for (at, instruction) in self.code.iter().enumerate() {
             use Instruction as I;
@@ -267,6 +356,7 @@ impl Program {
                 } => register(value) && register(to),
                 I::Cast { value, affinity: _ }
                 | I::Convert { value, affinity: _ }
+                | I::Adapt { value, affinity: _ }
                 | I::WholeNumber { value } => register(value),
                 I::Call {
                     function,
@@ -287,7 +377,52 @@ impl Program {
                 | I::JumpIf { value, at }
                 | I::Decide { and: _, value, at }
                 | I::Skip { value, at }
-                | I::Count { value, at } => register(value) && place(at),
+                | I::Count { value, at }
+                | I::RowEdge {
+                    value,
+                    high: _,
+                    exclusive: _,
+                    at,
+                } => register(value) && place(at),
+                I::SeekRow {
+                    cursor: id,
+                    value,
+                    at,
+                }
+                | I::PastRow {
+                    cursor: id,
+                    value,
+                    at,
+                } => cursor(id) && register(value) && place(at),
+                I::FindRow { cursor: id, value } => cursor(id) && register(value),
+                I::Seek {
+                    cursor: id,
+                    key: of,
+                    after: _,
+                    at,
+                }
+                | I::Past {
+                    cursor: id,
+                    key: of,
+                    equal: _,
+                    at,
+                } => cursor(id) && key(of) && place(at),
+                I::Find {
+                    cursor: id,
+                    key: of,
+                } => cursor(id) && key(of),
+                I::Gather {
+                    first,
+                    count,
+                    order: _,
+                } => range(first, *count as usize),
+                I::Item {
+                    first,
+                    count,
+                    given,
+                    to,
+                    at,
+                } => range(first, *count as usize) && register(given) && register(to) && place(at),
                 I::Open {
                     cursor: id,
                     root: _,
@@ -369,7 +504,13 @@ impl Instruction {
             | I::Skip { at, .. }
             | I::Count { at, .. }
             | I::First { at, .. }
-            | I::Next { at, .. } => Some(at),
+            | I::Next { at, .. }
+            | I::SeekRow { at, .. }
+            | I::PastRow { at, .. }
+            | I::Seek { at, .. }
+            | I::Past { at, .. }
+            | I::RowEdge { at, .. }
+            | I::Item { at, .. } => Some(at),
             _ => None,
         }
     }
@@ -379,11 +520,18 @@ impl Instruction {
 mod tests {
     use super::*;
 
+    const ORDER: KeyOrder = KeyOrder {
+        collation: Collation::Binary,
+        descending: false,
+    };
+
     fn program(code: &[Instruction]) -> Program {
         Program {
             code: code.to_vec(),
             constants: vec![OwnedValue::Null],
             lists: vec![vec![0, 1], vec![2]],
+            keys: vec![vec![(1, ORDER)], vec![(2, ORDER)]],
+            plan: Vec::new(),
             registers: 2,
             cursors: 1,
             first: 1,
@@ -410,6 +558,17 @@ mod tests {
                 to: 1,
             },
             I::First { cursor: 0, at: 5 },
+            I::Seek {
+                cursor: 0,
+                key: 0,
+                after: true,
+                at: 5,
+            },
+            I::Gather {
+                first: 0,
+                count: 2,
+                order: ORDER,
+            },
         ];
         for instruction in right {
             program(&[I::Row, I::Row, I::Row, I::Row, instruction, I::Halt])
@@ -461,6 +620,56 @@ mod tests {
                 keyed: false,
             },
             I::Next { cursor: 1, at: 0 },
+            I::SeekRow {
+                cursor: 0,
+                value: 2,
+                at: 0,
+            },
+            I::PastRow {
+                cursor: 0,
+                value: 0,
+                at: 2,
+            },
+            I::FindRow {
+                cursor: 1,
+                value: 0,
+            },
+            I::Seek {
+                cursor: 0,
+                key: 0,
+                after: false,
+                at: 2,
+            },
+            // A key with a register that is not there, and no key.
+            I::Past {
+                cursor: 0,
+                key: 1,
+                equal: false,
+                at: 0,
+            },
+            I::Find { cursor: 0, key: 2 },
+            I::Adapt {
+                value: 2,
+                affinity: Affinity::Text,
+            },
+            I::RowEdge {
+                value: 0,
+                high: false,
+                exclusive: false,
+                at: 2,
+            },
+            I::Gather {
+                first: 1,
+                count: 2,
+                order: ORDER,
+            },
+            I::Item {
+                first: 0,
+                count: 1,
+                given: 0,
+                to: 2,
+                at: 0,
+            },
             I::Next { cursor: 0, at: 2 },
             I::Column {
                 cursor: 0,

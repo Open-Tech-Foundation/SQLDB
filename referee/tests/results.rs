@@ -13,18 +13,20 @@ fn chosen_queries_give_the_same() {
     let summary = these(&directory("results-chosen"), QUERIES).unwrap();
     assert!(summary.findings.is_empty(), "{}", summarize(&summary));
     // Or nothing was compared.
-    assert!(summary.answered > 42, "{}", summarize(&summary));
+    assert!(summary.answered > 85, "{}", summarize(&summary));
     assert_eq!(summary.unsupported, 0);
 }
 
 #[test]
 fn random_queries_give_the_same() {
     let directory = directory("results-random");
-    let mut rows = 0;
+    let (mut rows, mut searched) = (0, 0);
     for seed in 1_000_000..1_000_050 {
         let summary = round(&directory, seed).unwrap();
         assert_eq!(summary.findings, [], "seed {seed}");
         rows += summary.rows;
+        searched += summary.searched;
     }
-    assert!(rows > 20_000, "{rows}");
+    assert!(rows > 10_000, "{rows}");
+    assert!(searched > 1000, "{searched}");
 }

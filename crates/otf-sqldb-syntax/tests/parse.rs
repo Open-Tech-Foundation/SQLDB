@@ -132,6 +132,7 @@ fn values() {
         ),
         ("-9223372036854775808", Literal::Integer(i64::MIN)),
         ("-(9223372036854775808)", Literal::Integer(i64::MIN)),
+        ("-(+ + +9223372036854775808)", Literal::Integer(i64::MIN)),
         ("1.", Literal::Real(1.0)),
         (".5e1", Literal::Real(5.0)),
         ("1e999", Literal::Real(f64::INFINITY)),

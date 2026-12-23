@@ -37,6 +37,9 @@ versioning: [SemVer](https://semver.org/).
 - `compile` and `Program::run`: queries of one table, with every operator, `CASE`,
   `LIKE`, `GLOB`, `LIMIT` and `UNION ALL`, within limits on size, memory and work,
   and stopped when the host asks. What is missing is an error that names it.
+- A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
+  rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
+  followed. `Program::plan` says what was chosen.
 - `tsr referee:results`, the answers to random queries beside SQLite's.
 - `tsr referee:resolve`, what random queries and writes mean to us and to SQLite.
 - `tsr referee:syntax`, our parser beside SQLite's.

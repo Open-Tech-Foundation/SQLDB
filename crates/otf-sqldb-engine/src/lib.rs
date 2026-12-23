@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod access;
 mod affinity;
 mod compile;
 mod error;
@@ -21,8 +22,9 @@ mod schema;
 mod table;
 mod value;
 
+pub use access::Planner;
 pub use affinity::Affinity;
-pub use compile::compile;
+pub use compile::{compile, compile_with};
 pub use error::{Error, ErrorKind, Result};
 pub use functions::{Function, FunctionKind};
 pub use machine::{Rows, RunLimits, Stop};

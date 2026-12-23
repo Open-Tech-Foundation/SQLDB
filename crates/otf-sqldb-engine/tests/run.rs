@@ -6,10 +6,10 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use otf_sqldb_engine::{
-    AllowAll, Error, ErrorKind, Limits, OwnedValue, Program, QueryLimits, RunLimits, Schema,
-    compile, resolve,
+    AllowAll, Error, ErrorKind, Limits, OwnedValue, Planner, Program, QueryLimits, RunLimits,
+    Schema, compile, compile_with, resolve,
 };
-use otf_sqldb_format::{PageNumber, Value, write_record};
+use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value, write_record};
 use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage, Reader};
 use otf_sqldb_syntax::{Options, parse};
 
@@ -51,6 +51,93 @@ fn program(schema: &Schema, sql: &str) -> Result<Program, Error> {
     let limits = QueryLimits::default();
     let parsed = parse(sql, 0, &Options::default())?.unwrap();
     compile(&resolve(&parsed, sql, schema, &AllowAll, &limits)?, &limits)
+}
+
+/// The numbers 1 to `count` as `a`, half of each as `b` and its text as `c`, with
+/// indexes. The entry of row 3 in `gone` leads to no row.
+fn indexed(count: i64) -> (Reader<MemoryStorage>, Schema) {
+    let database = Database::open(MemoryStorage::new(), Storage::default()).unwrap();
+    let mut transaction = database.write(Duration::ZERO).unwrap();
+    let table = transaction.create_table().unwrap();
+    let mut roots = vec![(
+        "t",
+        "CREATE TABLE t(a INT, b INT, c TEXT, d REAL, id INTEGER PRIMARY KEY)",
+        table,
+    )];
+    for (name, sql) in [
+        ("a", "CREATE UNIQUE INDEX a ON t(a)"),
+        ("b", "CREATE INDEX b ON t(b, c COLLATE nocase DESC)"),
+        ("part", "CREATE INDEX part ON t(d) WHERE a > 1"),
+        ("gone", "CREATE INDEX gone ON t(c)"),
+        ("nulls", "CREATE INDEX nulls ON t(d)"),
+    ] {
+        roots.push((name, sql, transaction.create_index().unwrap()));
+    }
+    for (rowid, (name, sql, root)) in (1..).zip(&roots) {
+        let row = write_record(&[
+            Value::Text(if *name == "t" { b"table" } else { b"index" }),
+            Value::Text(name.as_bytes()),
+            Value::Text(b"t"),
+            Value::Integer(root.get().into()),
+            Value::Text(sql.as_bytes()),
+        ]);
+        transaction.put_row(PageNumber::MIN, rowid, &row).unwrap();
+    }
+    for rowid in 1..=count {
+        let half = Value::Integer(rowid / 2);
+        let text = rowid.to_string();
+        let (number, text) = (Value::Integer(rowid), Value::Text(text.as_bytes()));
+        let row = write_record(&[number, half, text, Value::Null, Value::Null]);
+        transaction.put_row(table, rowid, &row).unwrap();
+        let lost = if rowid == 3 {
+            Value::Integer(-3)
+        } else {
+            number
+        };
+        for (root, values, order) in [
+            (
+                roots[1].2,
+                vec![number, number],
+                &[(Collation::Binary, false); 2][..],
+            ),
+            (
+                roots[2].2,
+                vec![half, text, number],
+                &[
+                    (Collation::Binary, false),
+                    (Collation::NoCase, true),
+                    (Collation::Binary, false),
+                ],
+            ),
+            (
+                roots[4].2,
+                vec![text, lost],
+                &[(Collation::Binary, false); 2],
+            ),
+            (
+                roots[5].2,
+                vec![Value::Null, number],
+                &[(Collation::Binary, false); 2],
+            ),
+        ] {
+            let key: Vec<_> = values
+                .iter()
+                .zip(order)
+                .map(|(value, (collation, descending))| KeyPart {
+                    value: *value,
+                    collation: *collation,
+                    descending: *descending,
+                })
+                .collect();
+            transaction
+                .put_entry(root, &key, &write_record(&values))
+                .unwrap();
+        }
+    }
+    transaction.commit().unwrap();
+    let reader = database.read();
+    let schema = Schema::read(&reader, 4, Limits::default(), &Options::default()).unwrap();
+    (reader, schema)
 }
 
 fn text(value: &OwnedValue) -> String {
@@ -307,4 +394,231 @@ fn what_is_missing_is_named() {
         );
         assert!(error.to_string().contains(what), "{sql}: {error}");
     }
+}
+
+#[test]
+fn a_condition_leads_to_its_rows() {
+    let database = indexed(3000);
+    for (condition, plan, rows) in [
+        (
+            "id = 70",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+            &["70"][..],
+        ),
+        (
+            "rowid IN (9, '7', 7.0, 7.5, NULL, 'x', 8000)",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+            &["7", "9"],
+        ),
+        (
+            "id > 2998.5",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid>?)",
+            &["2999", "3000"],
+        ),
+        (
+            "3 > rowid",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid<?)",
+            &["1", "2"],
+        ),
+        (
+            "id BETWEEN 5 AND 6",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid>? AND rowid<?)",
+            &["5", "6"],
+        ),
+        (
+            "id = 1.5",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+            &[],
+        ),
+        ("a = '12'", "SEARCH t USING INDEX a (a=?)", &["12"]),
+        (
+            "likely(a = ?1) AND d IS NULL",
+            "SEARCH t USING INDEX a (a=?)",
+            &["7"],
+        ),
+        ("a = NULL", "SEARCH t USING INDEX a (a=?)", &[]),
+        ("a IS NULL", "SEARCH t USING INDEX a (a=?)", &[]),
+        (
+            "a IN (4, 5, 4) AND id > 4",
+            "SEARCH t USING INDEX a (a=? AND rowid>?)",
+            &["5"],
+        ),
+        ("a < 3", "SEARCH t USING INDEX a (a<?)", &["1", "2"]),
+        // It goes past all the `NULL`s, or to none.
+        ("d < 5", "SEARCH t USING INDEX nulls (d<?)", &[]),
+        ("d = NULL", "SEARCH t USING INDEX nulls (d=?)", &[]),
+        ("d <= NULL", "SEARCH t USING INDEX nulls (d<?)", &[]),
+        // The least for a whole key: `b` alone would find two.
+        ("b = 10 AND a = 21", "SEARCH t USING INDEX a (a=?)", &["21"]),
+        // The larger text comes first.
+        ("b = 10", "SEARCH t USING INDEX b (b=?)", &["21", "20"]),
+        (
+            "b = 10 AND c COLLATE nocase < '21'",
+            "SEARCH t USING INDEX b (b=? AND c<?)",
+            &["20"],
+        ),
+        (
+            "b = 10 AND c COLLATE nocase >= '21'",
+            "SEARCH t USING INDEX b (b=? AND c>?)",
+            &["21"],
+        ),
+        // This collation is not the one of the index.
+        (
+            "b = 10 AND c < '21' AND c > '1'",
+            "SEARCH t USING INDEX b (b=?)",
+            &["20"],
+        ),
+        (
+            "b IN (10, 1) AND c COLLATE nocase = '20'",
+            "SEARCH t USING INDEX b (b=? AND c=?)",
+            &["20"],
+        ),
+    ] {
+        let sql = format!("SELECT id FROM t WHERE {condition}");
+        assert_eq!(
+            program(&database.1, &sql).unwrap().plan(),
+            [plan],
+            "{condition}"
+        );
+        // Far less than it takes to read all of the table.
+        let limits = RunLimits {
+            steps: Some(300),
+            ..RunLimits::default()
+        };
+        assert_eq!(run(&database, &sql, limits).unwrap(), rows, "{condition}");
+    }
+}
+
+#[test]
+fn what_no_index_can_answer_reads_all_rows() {
+    let (_, schema) = indexed(1);
+    for condition in [
+        "a + 0 = 1",
+        "+a = 1",
+        "a = b",
+        "a = 1 OR b = 2",
+        "NOT a = 1",
+        "a <> 1",
+        "a NOT IN (1, 2)",
+        "b NOT BETWEEN 1 AND 2",
+        "a IN (1, b)",
+        "a IS NOT NULL",
+        // In a comparison with a number the texts are numbers.
+        "c = CAST(1 AS INT)",
+        // It must fail for no row, or not at all.
+        "a = (1 LIKE 2 ESCAPE 'long')",
+    ] {
+        let sql = format!("SELECT 1 FROM t WHERE {condition}");
+        let program = program(&schema, &sql).unwrap();
+        assert_eq!(program.plan(), ["SCAN t"], "{condition}");
+    }
+}
+
+#[test]
+fn a_statement_can_choose_the_index() {
+    let database = indexed(20);
+    for (from, plan) in [
+        ("t NOT INDEXED WHERE a = 5", "SCAN t"),
+        (
+            "t NOT INDEXED WHERE a = 5 AND id = 5",
+            "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)",
+        ),
+        ("t INDEXED BY b WHERE a = 5", "SCAN t USING INDEX b"),
+        (
+            "t INDEXED BY b WHERE a = 5 AND b = 2 AND id = 5",
+            "SEARCH t USING INDEX b (b=?)",
+        ),
+    ] {
+        let sql = format!("SELECT id FROM t {from}").replace("t t", "t");
+        assert_eq!(program(&database.1, &sql).unwrap().plan(), [plan], "{from}");
+        assert_eq!(all(&database, &sql), ["5"], "{from}");
+    }
+    let error = program(&database.1, "SELECT 1 FROM t INDEXED BY part").unwrap_err();
+    assert!(error.to_string().contains("a partial index"), "{error}");
+}
+
+#[test]
+fn an_entry_without_its_row_is_damage() {
+    let database = indexed(5);
+    let query = |c: &str| format!("SELECT id FROM t WHERE c = '{c}'");
+    assert_eq!(all(&database, &query("2")), ["2"]);
+    let error = run(&database, &query("3"), RunLimits::default()).unwrap_err();
+    assert!(matches!(error.kind, ErrorKind::Record(_)), "{error}");
+    // The table itself is sound.
+    let limits = QueryLimits::default();
+    let sql = query("3");
+    let parsed = parse(&sql, 0, &Options::default()).unwrap().unwrap();
+    let resolved = resolve(&parsed, &sql, &database.1, &AllowAll, &limits).unwrap();
+    let program = compile_with(&resolved, &limits, Planner { lookups: false }).unwrap();
+    let mut rows = program.run(&database.0, &[], RunLimits::default(), None);
+    let row = rows
+        .next()
+        .unwrap()
+        .map(|row| row.map(text).collect::<Vec<_>>());
+    assert_eq!(row, Some(vec!["3".to_owned()]));
+}
+
+#[test]
+fn long_lists_are_looked_up_within_the_limits() {
+    let database = indexed(100);
+    let list = (0..5000)
+        .rev()
+        .map(|n| (n % 1000).to_string())
+        .collect::<Vec<_>>();
+    let sql = format!("SELECT count FROM (t) WHERE a IN ({})", list.join(", "));
+    let sql = sql.replace("count", "a");
+    assert_eq!(all(&database, &sql).len(), 100);
+    let steps = RunLimits {
+        steps: Some(6000),
+        ..RunLimits::default()
+    };
+    let error = run(&database, &sql, steps).unwrap_err();
+    assert_eq!(error.to_string(), "over the limit: instructions run");
+}
+
+#[test]
+fn values_to_look_up_count_as_memory() {
+    let database = indexed(20);
+    let sql = "SELECT id FROM t WHERE c IN ('12' || '', '1' || '1', '1' || '2')";
+    let limited = |memory| {
+        let limits = RunLimits {
+            memory,
+            ..RunLimits::default()
+        };
+        run(&database, sql, limits).map_err(|error| error.to_string())
+    };
+    // Two of the three are left, and what the condition itself calculates.
+    assert_eq!(limited(16).unwrap(), ["11", "12"]);
+    assert_eq!(limited(9).unwrap_err(), "over the limit: memory");
+}
+
+#[test]
+fn a_short_row_of_a_table_that_is_an_index_is_found() {
+    let database = Database::open(MemoryStorage::new(), Storage::default()).unwrap();
+    let mut transaction = database.write(Duration::ZERO).unwrap();
+    let root = transaction.create_index().unwrap();
+    // The row is older than `b`.
+    let sql = "CREATE TABLE t(a PRIMARY KEY, b DEFAULT 5) WITHOUT ROWID";
+    let schema = write_record(&[
+        Value::Text(b"table"),
+        Value::Text(b"t"),
+        Value::Text(b"t"),
+        Value::Integer(root.get().into()),
+        Value::Text(sql.as_bytes()),
+    ]);
+    transaction.put_row(PageNumber::MIN, 1, &schema).unwrap();
+    let key = KeyPart {
+        value: Value::Integer(1),
+        collation: Collation::Binary,
+        descending: false,
+    };
+    let row = write_record(&[Value::Integer(1)]);
+    transaction.put_entry(root, &[key], &row).unwrap();
+    transaction.commit().unwrap();
+    let reader = database.read();
+    let schema = Schema::read(&reader, 4, Limits::default(), &Options::default()).unwrap();
+    let sql = "SELECT a, b FROM t WHERE a = 1 AND b = 5";
+    let plan = program(&schema, sql).unwrap();
+    assert_eq!(plan.plan(), ["SEARCH t USING PRIMARY KEY (a=?)"]);
+    assert_eq!(all(&(reader, schema), sql), ["1 5"]);
 }

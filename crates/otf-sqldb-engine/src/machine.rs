@@ -2,13 +2,13 @@
 
 use std::fmt;
 
-use otf_sqldb_format::Places;
+use otf_sqldb_format::{KeyPart, Places, Record};
 use otf_sqldb_storage::{Cursor, Source};
 use otf_sqldb_syntax::Binary;
 
 use crate::error::{Error, ErrorKind, Result, invalid};
 use crate::pattern::{Wildcards, matches, single};
-use crate::program::{Builtin, Instruction, Place, Program, Register};
+use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
 use crate::value::{OwnedValue, arithmetic, joined};
 
 /// The most that a statement may use while it runs.
@@ -133,6 +133,28 @@ impl Program {
 const PATIENCE: u64 = 1000;
 /// So many bytes count as one instruction.
 const BYTES: usize = 64;
+
+/// An index has an entry for a row that is not there.
+fn lost() -> Error {
+    ErrorKind::Record(otf_sqldb_format::Error::Corrupt(
+        "an index entry without a row",
+    ))
+    .into()
+}
+
+fn key_parts<'k>(program: &Program, registers: &'k [Slot], key: u32) -> Result<Vec<KeyPart<'k>>> {
+    let key = program.keys.get(key as usize);
+    let key = key.ok_or_else(|| internal("a key"))?.iter();
+    key.map(|(register, order)| {
+        let slot = registers.get(*register as usize);
+        Ok(KeyPart {
+            value: slot.ok_or_else(|| internal("a register"))?.value.borrowed(),
+            collation: order.collation,
+            descending: order.descending,
+        })
+    })
+    .collect()
+}
 
 fn internal(what: &str) -> Error {
     ErrorKind::Internal(what.to_owned()).into()
@@ -286,6 +308,7 @@ impl<'a, S: Source> Rows<'a, S> {
             | I::IsTruth { .. }
             | I::Cast { .. }
             | I::Convert { .. }
+            | I::Adapt { .. }
             | I::Call { .. } => self.calculate(instruction),
             I::Jump { at } => {
                 self.at = at;
@@ -359,6 +382,15 @@ impl<'a, S: Source> Rows<'a, S> {
                 self.jump_if(found, at);
                 Ok(())
             }
+            I::SeekRow { .. }
+            | I::PastRow { .. }
+            | I::FindRow { .. }
+            | I::Seek { .. }
+            | I::Past { .. }
+            | I::Find { .. }
+            | I::RowEdge { .. }
+            | I::Gather { .. }
+            | I::Item { .. } => self.look_up(instruction),
             I::Column {
                 cursor,
                 place,
@@ -407,6 +439,170 @@ impl<'a, S: Source> Rows<'a, S> {
             }
             I::Row | I::Halt => Err(internal("a step")),
         }
+    }
+
+    /// The instructions that find rows by number or key.
+    fn look_up(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        match instruction {
+            I::SeekRow { cursor, value, at } => {
+                let number = self.integer(value)?;
+                let scan = self.scan(cursor)?;
+                scan.loaded = false;
+                scan.cursor.seek_row(number)?;
+                let found = scan.cursor.is_on_entry();
+                self.jump_if(!found, at);
+                Ok(())
+            }
+            I::PastRow { cursor, value, at } => {
+                let most = self.integer(value)?;
+                let number = self.scan(cursor)?.cursor.rowid()?;
+                let number = number.ok_or_else(|| internal("a row without a number"))?;
+                self.jump_if(number > most, at);
+                Ok(())
+            }
+            I::FindRow { cursor, value } => {
+                let OwnedValue::Integer(number) = *self.get(value)? else {
+                    return Err(lost());
+                };
+                let scan = self.scan(cursor)?;
+                scan.loaded = false;
+                if scan.cursor.seek_row(number)? {
+                    Ok(())
+                } else {
+                    Err(lost())
+                }
+            }
+            I::Seek {
+                cursor,
+                key,
+                after,
+                at,
+            } => {
+                self.seek(cursor, key, after)?;
+                let found = self.scan(cursor)?.cursor.is_on_entry();
+                self.jump_if(!found, at);
+                Ok(())
+            }
+            I::Past {
+                cursor,
+                key,
+                equal,
+                at,
+            } => {
+                self.load(cursor)?;
+                let key = key_parts(self.program, &self.registers, key)?;
+                let scan = self.scans.get(cursor as usize).and_then(Option::as_ref);
+                let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
+                let order = Record::parse(&scan.record).and_then(|record| record.compare(&key));
+                let order = order.map_err(|error| Error::from(ErrorKind::Record(error)))?;
+                self.jump_if(order.is_gt() || (equal && order.is_eq()), at);
+                Ok(())
+            }
+            I::Find { cursor, key } => {
+                if self.seek(cursor, key, false)? {
+                    Ok(())
+                } else {
+                    Err(lost())
+                }
+            }
+            I::RowEdge {
+                value,
+                high,
+                exclusive,
+                at,
+            } => match self.get(value)?.row_edge(high, exclusive) {
+                Some(number) => self.give(value, OwnedValue::Integer(number)),
+                None => {
+                    self.at = at;
+                    Ok(())
+                }
+            },
+            I::Gather {
+                first,
+                count,
+                order,
+            } => self.gather(first, count, order),
+            I::Item {
+                first,
+                count,
+                given,
+                to,
+                at,
+            } => {
+                let next = self.integer(given)?;
+                let place = u32::try_from(next).ok().filter(|place| *place < count);
+                let slot = place.and_then(|place| {
+                    let register = first.checked_add(place)?;
+                    self.registers.get(register as usize).cloned()
+                });
+                match slot {
+                    Some(slot) if slot.value != OwnedValue::Null => {
+                        self.give(given, OwnedValue::Integer(next.saturating_add(1)))?;
+                        self.put(to, slot)
+                    }
+                    _ => {
+                        self.at = at;
+                        Ok(())
+                    }
+                }
+            }
+            _ => Err(internal("a way to find rows")),
+        }
+    }
+
+    fn integer(&self, register: Register) -> Result<i64> {
+        match self.get(register)? {
+            OwnedValue::Integer(number) => Ok(*number),
+            _ => Err(internal("a number")),
+        }
+    }
+
+    /// Moves to the first entry that is not before a key, or `after` those with it.
+    /// Returns whether it starts with the key.
+    fn seek(&mut self, cursor: u32, key: u32, after: bool) -> Result<bool> {
+        let key = key_parts(self.program, &self.registers, key)?;
+        let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
+        let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
+        scan.loaded = false;
+        Ok(if after {
+            scan.cursor.seek_after(&key)?;
+            false
+        } else {
+            scan.cursor.seek_key(&key)?
+        })
+    }
+
+    /// Sorts registers as a part of a key is, `NULL`s and what repeats at the end.
+    fn gather(&mut self, first: Register, count: u32, order: KeyOrder) -> Result<()> {
+        let end = first.saturating_add(count) as usize;
+        let place = self.registers.get_mut(first as usize..end);
+        let place = place.ok_or_else(|| internal("values to sort"))?;
+        let mut slots: Vec<_> = place.iter_mut().map(std::mem::take).collect();
+        let made = |slots: &[Slot]| slots.iter().map(|slot| slot.made).sum::<usize>();
+        let before = made(&slots);
+        slots.retain(|slot| slot.value != OwnedValue::Null);
+        let compare = |one: &Slot, two: &Slot| {
+            let (one, two) = (one.value.borrowed(), two.value.borrowed());
+            let ordering = one.compare(&two, order.collation);
+            if order.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            }
+        };
+        slots.sort_by(compare);
+        slots.dedup_by(|one, two| compare(one, two).is_eq());
+        let bytes = slots.iter().map(|slot| slot.value.size()).sum::<usize>();
+        let after = made(&slots);
+        for (to, slot) in place.iter_mut().zip(slots) {
+            *to = slot;
+        }
+        self.memory = self.memory.saturating_sub(before).saturating_add(after);
+        // Each is compared about so often.
+        let rounds = (count.max(2).ilog2() as usize).saturating_add(1);
+        let bytes = bytes.saturating_add((count as usize).saturating_mul(BYTES));
+        self.spend(bytes.saturating_mul(rounds))
     }
 
     /// Takes one from a number above 0. Returns what is left.
@@ -546,6 +742,7 @@ impl<'a, S: Source> Rows<'a, S> {
                 self.give(to, Some(is != negated).into())
             }
             I::Cast { value, affinity } => self.change(value, |value| value.cast(affinity)),
+            I::Adapt { value, affinity } => self.change(value, |value| value.adapted(affinity)),
             I::Convert { value, affinity } => self.change(value, |value| value.converted(affinity)),
             I::Call {
                 function,

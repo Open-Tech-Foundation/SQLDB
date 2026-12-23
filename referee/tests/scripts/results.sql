@@ -40,6 +40,7 @@ SELECT 1 << 63, 1 << 64, 1 << -1, -1 >> 70, -1 >> 1, 1 >> -2, 5 & '3x', 5 | 2.9,
 SELECT 1 || 2, 1.0 || '', 1e100 || '', x'61' || 'b', NULL || 1, typeof(x'61' || x'62'), 9e999 || ''
 SELECT 1e15 || '', 1e16 || '', 1e17 || '', 1e-4 || '', 1e-5 || '', 0.1 + 0.2 || '', 1504391922655377.1271 || '', 130658835204.5678 || ''
 SELECT '-0' / 2.5, '-0' * 1, '-0' * 1.0, x'2d30' * 1.0, '9223372036854775807' + 1, '9007199254740993' * 1.0
+SELECT -(+0.0), - + + 0.0, + - 0.0, typeof(-(+9223372036854775808)), - - 0.0
 SELECT -0.0, - 0.0, 0.0 || '', -0.0 || '', 0 - 0.0
 SELECT CAST('12abc' AS INT), CAST('1e3' AS INT), CAST('1e3' AS NUMERIC), CAST('1.0' AS NUMERIC), CAST('abc' AS REAL)
 SELECT CAST(9e999 AS INT), CAST(-9e999 AS INT), CAST(1.9 AS INT), CAST('9223372036854775808' AS INT), CAST(9223372036854775807.0 AS INT)
@@ -71,3 +72,64 @@ SELECT a FROM t LIMIT NULL
 VALUES (1, 2), (3, 4) UNION ALL SELECT a, b FROM t UNION ALL SELECT 5, 6 LIMIT 6 OFFSET 1
 SELECT e, d, f, s, e || d FROM g WHERE d <> 'x1' OR d IS NULL
 SELECT type, name FROM sqlite_schema WHERE name = 'g'
+-- Through indexes, whose order is not always that of the comparison.
+CREATE TABLE x(n INT, s TEXT, y TEXT COLLATE nocase, r REAL, z, id INTEGER PRIMARY KEY, v AS (n * 2))
+INSERT INTO x VALUES (1, '1', 'a', 1, 1, 1), (2, '10', 'A', 2.5, '1', 2), (NULL, NULL, NULL, NULL, NULL, 3), ('x', '9', 'b', 'y', x'31', 4), (9007199254740993, '1.0', 'B', 9007199254740993, 1.0, 5), (1, 'a', 'a ', 0.1, 'a', -6)
+CREATE INDEX xn ON x(n, s DESC)
+CREATE INDEX xs ON x(s)
+CREATE INDEX xy ON x(y, n)
+CREATE INDEX xr ON x(r DESC)
+CREATE INDEX xz ON x(z)
+CREATE INDEX xv ON x(v)
+CREATE TABLE w(a INT, b TEXT COLLATE nocase, c, PRIMARY KEY (b DESC, a)) WITHOUT ROWID
+INSERT INTO w VALUES (1, 'a', 3), (2, 'B', 3), (1, 'b', 4), (3, 'c', NULL)
+CREATE INDEX wc ON w(c, a)
+SELECT id FROM x WHERE n = '1'
+SELECT id FROM x WHERE n = 1 AND s < 5
+SELECT id FROM x WHERE n = 1 AND s > '1'
+SELECT id FROM x WHERE n > 1
+SELECT id FROM x WHERE n < 'x'
+SELECT id FROM x WHERE n IS NULL
+SELECT id FROM x WHERE n IS ?5
+SELECT id FROM x WHERE n = ?5
+SELECT id FROM x WHERE n IN (1, 1.0, '1', NULL, 9007199254740992)
+SELECT id FROM x WHERE n > NULL
+SELECT id FROM x WHERE s = 1
+SELECT id FROM x WHERE s = 1.0
+SELECT id FROM x WHERE s < 5
+SELECT id FROM x WHERE s = CAST('1' AS INT)
+SELECT id FROM x WHERE s IN (1, '10', 1.0)
+SELECT id FROM x WHERE s = 'A' COLLATE nocase
+SELECT id FROM x WHERE y = 'A'
+SELECT id FROM x WHERE y IN ('a', 'A', 'b') AND n IN (1, 2)
+SELECT id FROM x WHERE y = 'a' COLLATE binary
+SELECT id FROM x WHERE y COLLATE rtrim = 'a'
+SELECT id FROM x WHERE r = 9007199254740993
+SELECT id FROM x WHERE r > '2'
+SELECT id FROM x WHERE r BETWEEN 0 AND 3
+SELECT id FROM x WHERE r < 1
+SELECT id FROM x WHERE z = 1
+SELECT id FROM x WHERE z = '1'
+SELECT id FROM x WHERE z = CAST('1' AS INT)
+SELECT id FROM x WHERE z = CAST(1 AS TEXT)
+SELECT id FROM x WHERE z > 1
+SELECT id FROM x WHERE v = 2 AND id < 1
+SELECT id FROM x WHERE id > -6.5 AND id < '2'
+SELECT id FROM x WHERE id = 'x' OR 0
+SELECT id FROM x WHERE id < 'x' AND rowid >= 4.0
+SELECT id FROM x WHERE id > x''
+SELECT id FROM x WHERE id > 9e999
+SELECT id FROM x WHERE id >= -9223372036854775808 AND id <= 9223372036854775807
+SELECT * FROM w WHERE b = 'B'
+SELECT * FROM w WHERE b > 'a' AND b < 'C'
+SELECT * FROM w WHERE b = 'b' AND a > 1
+SELECT * FROM w WHERE c = 3
+SELECT * FROM w WHERE c = 3 AND a = 2
+SELECT * FROM w INDEXED BY wc
+SELECT * FROM w NOT INDEXED WHERE c > 3
+SELECT * FROM w WHERE b IN ('b', 'x', 'A', 'B') AND a IN (3, 1, 2, 1)
+SELECT * FROM w WHERE b IN ('b', 'A') AND a >= 1 AND a < 2
+-- A row from before a column was added to a table that is its own index.
+ALTER TABLE w ADD COLUMN late INT DEFAULT 5
+SELECT * FROM w WHERE b = 'a' AND a = 1 AND c = 3 AND late = 5
+SELECT * FROM w WHERE b = 'a' AND a = 1 AND c IS 3 AND late > 4

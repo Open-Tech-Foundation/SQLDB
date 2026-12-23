@@ -65,8 +65,11 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] Resolver for statements that write, for checks, defaults, generated columns,
   indexes and triggers; the ready-made policies
 - [x] Compiler, verifier, machine, limits, cancelling, for queries of one table
+- [x] A basic planner: rows by number, by key and in an index, for `=`, `IN`, `IS`
+  and ranges
 - [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints
-- [ ] Joins, aggregates, sorting, subqueries
+- [ ] Sorting, `DISTINCT`, aggregates, with the order of an index where it serves
+- [ ] Joins, subqueries
 - [ ] Core and date functions; schema pragmas
 - [ ] The rest of `integrity_check`, which needs the schema's SQL
   (ARCHITECTURE §3.4)

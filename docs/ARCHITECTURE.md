@@ -277,6 +277,13 @@ read, and shown as it was written.
 - *Join order:* a cost-based search that keeps the best few partial orders, so
   time stays bounded up to 64 tables.
 - *Costs* come from `sqlite_stat1`, read and written in SQLite's format.
+- *So far* (`access.rs`): one table, by row number or in one index, chosen by fixed
+  guesses of how many rows a condition leaves. Not yet partial indexes, those on
+  expressions, or covering ones.
+- *The whole condition is still asked of each row found*, so a lookup can only leave
+  rows out by mistake, never add any. An index is used only where its order is that
+  of the comparison: the same collation, and values that the comparison would not
+  change.
 - Every rewrite can be switched off in tests. Results must be the same with any
   combination ([TESTING](TESTING.md)).
 

@@ -446,6 +446,47 @@ impl OwnedValue {
         }
     }
 
+    /// What a comparison with a column of this kind makes of it.
+    pub(crate) fn adapted(self, affinity: Affinity) -> Self {
+        match (affinity, &self) {
+            (Affinity::Text, Self::Integer(_) | Self::Real(_)) => Self::Text(self.into_bytes()),
+            (Affinity::Numeric | Affinity::Integer | Affinity::Real, Self::Text(bytes)) => {
+                Self::from_text(bytes, false).map_or(self, Self::from)
+            }
+            _ => self,
+        }
+    }
+
+    /// The last row number in a range that ends at this value: the least, or with
+    /// `high` the greatest. `None` if there is none.
+    pub(crate) fn row_edge(&self, high: bool, exclusive: bool) -> Option<i64> {
+        match self {
+            Self::Null => None,
+            Self::Integer(value) => match (exclusive, high) {
+                (false, _) => Some(*value),
+                (true, false) => value.checked_add(1),
+                (true, true) => value.checked_sub(1),
+            },
+            Self::Real(value) => {
+                // 2⁶³, the first real above every integer.
+                let limit = 9_223_372_036_854_775_808.0;
+                let within = if high { value.floor() } else { value.ceil() };
+                if within >= limit {
+                    return high.then_some(i64::MAX);
+                }
+                if within < -limit {
+                    return (!high).then_some(i64::MIN);
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let whole = within as i64;
+                let exclusive = exclusive && within == *value;
+                Self::Integer(whole).row_edge(high, exclusive)
+            }
+            // They are above every number.
+            Self::Text(_) | Self::Blob(_) => high.then_some(i64::MAX),
+        }
+    }
+
     /// Its order beside another, after what the comparison changes both to.
     pub(crate) fn compared(&self, other: &Self, how: Comparison) -> Ordering {
         let changed = |value: &Self| match (how.affinity, value) {
@@ -595,6 +636,37 @@ mod tests {
             ("-9223372036854775809", i64::MIN, Fit::TooLarge),
         ] {
             assert_eq!(scan_integer(text.as_bytes()), (value, fit), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn ranges_of_row_numbers_end_inside() {
+        let real = OwnedValue::Real;
+        let whole = OwnedValue::Integer;
+        let (least, most) = (Some(i64::MIN), Some(i64::MAX));
+        // Above, from, below and up to a value.
+        for (value, edges) in [
+            (OwnedValue::Null, [None; 4]),
+            (whole(5), [Some(6), Some(5), Some(4), Some(5)]),
+            (whole(i64::MAX), [None, most, Some(i64::MAX - 1), most]),
+            (whole(i64::MIN), [Some(i64::MIN + 1), least, None, least]),
+            (real(5.0), [Some(6), Some(5), Some(4), Some(5)]),
+            (real(1.5), [Some(2), Some(2), Some(1), Some(1)]),
+            (real(-1.5), [Some(-1), Some(-1), Some(-2), Some(-2)]),
+            (real(-0.0), [Some(1), Some(0), Some(-1), Some(0)]),
+            (real(9_223_372_036_854_775_808.0), [None, None, most, most]),
+            (
+                real(-9_223_372_036_854_775_808.0),
+                [Some(i64::MIN + 1), least, None, least],
+            ),
+            (real(f64::INFINITY), [None, None, most, most]),
+            (real(f64::NEG_INFINITY), [least, least, None, None]),
+            (OwnedValue::text("5"), [None, None, most, most]),
+            (OwnedValue::Blob([].into()), [None, None, most, most]),
+        ] {
+            let found = [(false, true), (false, false), (true, true), (true, false)];
+            let found = found.map(|(high, exclusive)| value.row_edge(high, exclusive));
+            assert_eq!(found, edges, "{value:?}");
         }
     }
 

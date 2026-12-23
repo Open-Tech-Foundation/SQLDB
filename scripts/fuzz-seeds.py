@@ -132,3 +132,7 @@ queries = pathlib.Path(__file__).parent.parent / "referee/tests/scripts/results.
 for number, line in enumerate(queries.read_text().splitlines()):
     if line.startswith(("SELECT", "VALUES")):
         seed("run", str(number), line.encode())
+for number, condition in enumerate(
+    ("a = 5", "a IN (6, 4)", "a > 3 AND a <= 6", "id > -1 AND id < 2", "a = 5 AND b IS NULL")
+):
+    seed("run", f"index-{number}", f"SELECT id, a, b FROM t WHERE {condition}".encode())
