@@ -119,7 +119,7 @@ exactly.
 | A view's row number can be given a value, which is lost | An error |
 | `RETURNING` on a view that no trigger lets you write to is accepted, and does nothing | An error |
 | The alias of a view that is written to is unknown in `WHERE` | Known |
-| `sqlite_sequence` and the statistics tables can be written to | An error (§6.2) |
+| Statistics tables other than `sqlite_stat1` can be written to | An error (§6.2) |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates; kept for existing ones |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
@@ -290,8 +290,10 @@ someone who swaps in an older copy of an encrypted file; timing attacks.
 6. **A schema is data, not code.** Views, triggers, defaults, checks, generated
    columns and indexes can call only built-in functions without side effects. A
    function the host adds is unavailable to them unless the host marks it safe.
-7. **SQL cannot corrupt the file.** Schema, sequence and statistics tables, and
-   an extension's own tables, are protected.
+7. **SQL cannot corrupt the file.** The schema table and an extension's own
+   tables are protected. `sqlite_sequence` and `sqlite_stat1` can be written to,
+   so that a dump can be restored: a wrong value there changes the next row
+   numbers, or the speed of a query, and never its result.
 8. **No leftover memory** is ever returned as data.
 9. **Errors do not leak values.** They name tables, columns and constraints. The
    offending value is a separate field, for the host to use or drop.

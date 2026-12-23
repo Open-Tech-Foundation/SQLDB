@@ -182,10 +182,14 @@ impl<'a> Resolver<'a> {
             (None, None) => &*name.name.text,
         };
         let why = if table.is_some() {
-            // The user makes none with such a name.
+            // The user makes none with such a name. A dump of SQLite's fills these
+            // two (D20).
             let system = own
                 .get(..7)
-                .is_some_and(|start| same_name(start, "sqlite_"));
+                .is_some_and(|start| same_name(start, "sqlite_"))
+                && !["sqlite_sequence", "sqlite_stat1"]
+                    .iter()
+                    .any(|open| same_name(own, open));
             system.then(|| format!("table {own} may not be modified"))
         } else {
             let mut triggers = self.schema.triggers_on(own);

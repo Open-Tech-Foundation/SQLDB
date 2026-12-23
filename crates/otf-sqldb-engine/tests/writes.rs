@@ -147,11 +147,26 @@ fn tables_beside_an_update_are_joined_first() {
 }
 
 #[test]
+fn what_a_dump_fills_can_be_written() {
+    let stat = "CREATE TABLE sqlite_stat1(tbl, idx, stat)";
+    for sql in [
+        "DELETE FROM sqlite_sequence",
+        "INSERT INTO sqlite_sequence VALUES ('t', 1)",
+        "UPDATE SQLite_Sequence SET seq = 0 WHERE name = 't'",
+        "INSERT INTO sqlite_stat1 VALUES ('t', 'i', '2 1')",
+    ] {
+        resolve(&[stat], sql);
+    }
+}
+
+#[test]
 fn system_tables_are_protected() {
+    let other = "CREATE TABLE sqlite_stat4(tbl, idx)";
+    refused(&[other], "DELETE FROM sqlite_stat4", "may not be modified");
     for sql in [
         "DELETE FROM sqlite_schema",
         "UPDATE sqlite_master SET sql = 1",
-        "INSERT INTO sqlite_sequence VALUES ('t', 1)",
+        "INSERT INTO sqlite_schema VALUES (1, 2, 3, 4, 5)",
     ] {
         refused(&[], sql, "may not be modified");
     }

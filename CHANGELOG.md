@@ -33,6 +33,7 @@ versioning: [SemVer](https://semver.org/).
 - `resolve` for `INSERT`, `UPDATE` and `DELETE`, with upserts, `RETURNING`, the
   triggers they set off, and the defaults, checks, generated columns and index
   values of their tables. The `ReadOnly` and `NoSchemaChanges` policies.
+  `sqlite_sequence` and `sqlite_stat1` can be written to, as dumps do.
 - `tsr referee:resolve`, what random queries and writes mean to us and to SQLite.
 - `tsr referee:syntax`, our parser beside SQLite's.
 - Faster large transactions: entries are changed in place, and a transaction larger

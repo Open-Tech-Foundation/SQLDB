@@ -140,6 +140,14 @@ It brings `bitflags` and `linux-raw-sys`, and for other processors `errno` and
 *Rejected:* only the standard library's lock, which leaves SQLite in; `libc` or
 `nix`, where we would write `unsafe` (D3) or take in more code.
 
+## D20: SQL can write to `sqlite_sequence` and `sqlite_stat1`
+2026-12-23. The file format has both tables, so they stay as SQLite has them. A dump
+of SQLite's fills them with ordinary SQL, and could not be restored otherwise. No
+value in them can damage a file, and the host's policy is still asked.
+*Rejected:* tables of our own, which SQLite would not keep up to date, and without
+`sqlite_sequence` it takes a file for damaged; refusing the writes, the first plan.
+*Accepted cost:* what they hold is never to be trusted.
+
 ---
 
 ## Open questions
