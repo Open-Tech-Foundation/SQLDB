@@ -112,6 +112,7 @@ exactly.
 | Before an outer join, `ON` can use a table to its right through the name of a result | An error, as it is by the column's own name |
 | An aggregate in `VALUES` with several rows is accepted before `UNION` | An error, as it is alone |
 | The permission check is not asked about every column of `USING` | It is |
+| Beside `max(DISTINCT x)` or `min(DISTINCT x)`, other columns can be of a row without that value | Of a row that has it |
 | A refused column can read as `NULL` | The statement is an error |
 | The permission check is not asked about what a generated column reads | It is, when the column is read |
 | Names and shapes after `ON CONFLICT … DO UPDATE` are not checked where nothing can conflict, nor for a second clause on one constraint | Always checked |

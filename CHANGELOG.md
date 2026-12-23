@@ -40,6 +40,10 @@ versioning: [SemVer](https://semver.org/).
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
   followed. `Program::plan` says what was chosen.
+- `ORDER BY`, `DISTINCT`, `GROUP BY`, `HAVING`, and the aggregates `count`, `sum`,
+  `total`, `avg`, `min`, `max` and `group_concat`, with `DISTINCT`, `FILTER` and
+  `ORDER BY` inside. An index gives the order where it can; sorting stays within the
+  memory limit.
 - `tsr referee:results`, the answers to random queries beside SQLite's.
 - `tsr referee:resolve`, what random queries and writes mean to us and to SQLite.
 - `tsr referee:syntax`, our parser beside SQLite's.

@@ -133,3 +133,48 @@ SELECT * FROM w WHERE b IN ('b', 'A') AND a >= 1 AND a < 2
 ALTER TABLE w ADD COLUMN late INT DEFAULT 5
 SELECT * FROM w WHERE b = 'a' AND a = 1 AND c = 3 AND late = 5
 SELECT * FROM w WHERE b = 'a' AND a = 1 AND c IS 3 AND late > 4
+-- Sorting: ties stay in the order of the table, and `NULL` goes where it is told.
+SELECT id, r FROM x ORDER BY r, id
+SELECT id, r FROM x ORDER BY r DESC NULLS LAST, id DESC
+SELECT id, y FROM x ORDER BY y COLLATE nocase, id
+SELECT id AS m FROM x ORDER BY -m
+SELECT id FROM x ORDER BY 1 DESC LIMIT 2 OFFSET 1
+SELECT id FROM x ORDER BY id LIMIT 0
+SELECT id FROM x ORDER BY id LIMIT 2 OFFSET -1
+SELECT id FROM x UNION ALL SELECT a FROM w ORDER BY 1
+SELECT y FROM x UNION ALL SELECT b FROM w ORDER BY 1 COLLATE binary DESC, 1
+VALUES (3), (1), (NULL), (2) ORDER BY 1 DESC
+SELECT a, b FROM w ORDER BY b, a
+SELECT a, b FROM w ORDER BY b DESC, a DESC
+SELECT DISTINCT typeof(r) FROM x ORDER BY 1
+SELECT DISTINCT b COLLATE nocase IS 'a' AS k FROM w ORDER BY k
+SELECT DISTINCT a FROM w ORDER BY a LIMIT 1 OFFSET 1
+-- Groups.
+SELECT count(*), count(r), min(r), max(r), typeof(sum(r)) FROM x
+SELECT max(id), y FROM x
+SELECT min(id), y, r FROM x
+SELECT min(r), max(r), count(DISTINCT typeof(r)) FROM x WHERE 0
+SELECT y, count(*) FROM x WHERE 0
+SELECT typeof(r), count(*) AS n FROM x GROUP BY 1 ORDER BY 1
+SELECT typeof(r) AS k, count(*) FROM x GROUP BY k HAVING count(*) > 1 ORDER BY k
+SELECT b, count(*) FROM w GROUP BY b ORDER BY count(*) DESC, b
+SELECT 1 FROM w GROUP BY 'x'
+SELECT count(*) FROM w HAVING 0
+SELECT DISTINCT count(*) > 0 FROM w GROUP BY b
+SELECT group_concat(a, '-' ORDER BY a DESC) FROM w
+SELECT string_agg(b, a ORDER BY b, a) FROM w
+SELECT group_concat(DISTINCT a) FROM w NOT INDEXED WHERE a = 1
+SELECT count(*) FILTER (WHERE a > 1), count(*) FROM w
+SELECT sum(9223372036854775807), total(9223372036854775807) FROM w WHERE a = 1 LIMIT 0
+SELECT min(a), max(c), b FROM w NOT INDEXED
+SELECT max(c), min(a), min(a) + 1, b FROM w NOT INDEXED
+SELECT max(NULL), id FROM x NOT INDEXED
+SELECT b, max(a), c FROM w NOT INDEXED GROUP BY b
+SELECT CAST(x'610062' AS TEXT) = CAST(x'410063' AS TEXT) COLLATE nocase
+SELECT CAST(x'610062' AS TEXT) < CAST(x'41006161' AS TEXT) COLLATE nocase
+-- An index of which only the start can give an order.
+CREATE TABLE e(a, b)
+INSERT INTO e VALUES (1, 3), (1, 2), (1, 1), (0, 4)
+CREATE INDEX ee ON e(a, a + 1)
+SELECT b FROM e INDEXED BY ee ORDER BY a, b
+SELECT b FROM e INDEXED BY ee ORDER BY a DESC, b DESC

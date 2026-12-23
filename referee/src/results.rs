@@ -133,6 +133,17 @@ const TYPES: &[&str] = &[
     "COLLATE nocase",
 ];
 
+/// What SQL says about the result of a query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Defined {
+    /// All of it.
+    Order,
+    /// Which rows there are, in any order.
+    Rows,
+    /// As that, but of equal values it can show any, such as `a` for `A`.
+    Values,
+}
+
 struct Writer {
     rng: Rng,
     /// The columns that a query can name.
@@ -141,6 +152,8 @@ struct Writer {
     indexes: Vec<String>,
     /// A few values that it uses more than others, so that conditions meet rows.
     common: Vec<String>,
+    /// An order in which no two rows are equal.
+    unique: String,
 }
 
 impl Writer {
@@ -360,9 +373,12 @@ impl Writer {
         for number in 0..self.rng.below(4) {
             made.push(self.index(number, strict));
         }
-        if !keyed {
+        self.unique = if keyed {
+            "a COLLATE binary, b COLLATE binary".to_owned()
+        } else {
             self.columns.push("rowid".to_owned());
-        }
+            "rowid".to_owned()
+        };
         made
     }
 
@@ -439,7 +455,164 @@ impl Writer {
         }
     }
 
-    fn query(&mut self) -> String {
+    fn query(&mut self) -> (String, Defined) {
+        match self.rng.below(100) {
+            0..=24 => (self.ordered(), Defined::Order),
+            25..=34 => (self.distinct(), Defined::Values),
+            35..=59 => (self.grouped(), Defined::Values),
+            _ => (self.plain(), Defined::Rows),
+        }
+    }
+
+    fn filter(&mut self) -> String {
+        match self.rng.below(10) {
+            0..=4 => String::new(),
+            5..=7 => format!(" WHERE {}", self.conditions()),
+            _ => format!(" WHERE {}", self.expression(2)),
+        }
+    }
+
+    fn term(&mut self, width: u64) -> String {
+        let mut term = match self.rng.below(8) {
+            0 => (1 + self.rng.below(width)).to_string(),
+            1 => self.expression(2),
+            _ => self.column(),
+        };
+        if self.rng.percent(15) {
+            term += self.one(&[" COLLATE nocase", " COLLATE rtrim", " COLLATE binary"]);
+        }
+        let ways = [
+            "",
+            "",
+            "",
+            " DESC",
+            " DESC",
+            " ASC",
+            " NULLS LAST",
+            " DESC NULLS FIRST",
+        ];
+        term + self.one(&ways)
+    }
+
+    fn ordered(&mut self) -> String {
+        let width = 1 + self.rng.below(3);
+        let columns: Vec<_> = (0..width)
+            .map(|_| match self.rng.below(3) {
+                0 => self.expression(2),
+                _ => self.column(),
+            })
+            .collect();
+        let filter = self.filter();
+        let mut terms: Vec<_> = (0..self.rng.below(3)).map(|_| self.term(width)).collect();
+        let way = self.one(&["", " DESC"]);
+        terms.push(self.unique.replace(',', &format!("{way},")) + way);
+        let mut query = format!(
+            "SELECT {} FROM t{filter} ORDER BY {}",
+            columns.join(", "),
+            terms.join(", ")
+        );
+        if self.rng.percent(40) {
+            query += &format!(" LIMIT {}", self.limit());
+            if self.rng.percent(40) {
+                query += &format!(" OFFSET {}", self.limit());
+            }
+        }
+        query
+    }
+
+    fn distinct(&mut self) -> String {
+        let width = 1 + self.rng.below(2);
+        let columns: Vec<_> = (0..width).map(|_| self.column()).collect();
+        let filter = self.filter();
+        let order = self.one(&["", " ORDER BY 1", " ORDER BY 1 DESC"]);
+        format!(
+            "SELECT DISTINCT {} FROM t{filter}{order}",
+            columns.join(", ")
+        )
+    }
+
+    fn aggregate(&mut self, in_order: bool) -> String {
+        let value = match self.rng.below(4) {
+            0 => self.expression(1),
+            _ => self.column(),
+        };
+        // The others give another result for the rows in another order.
+        let names: &[&str] = if in_order {
+            &["count", "min", "max", "sum", "total", "avg", "group_concat"]
+        } else {
+            &["count", "min", "max"]
+        };
+        let name = self.one(names);
+        let mut call = if name == "count" && self.rng.percent(40) {
+            "count(*)".to_owned()
+        } else if name == "group_concat" && self.rng.percent(50) {
+            let between = self.one(&["'-'", "''", "NULL", "a"]);
+            let order = match self.rng.below(2) {
+                0 => format!(" ORDER BY {}, {}", self.term(0), self.unique),
+                _ => String::new(),
+            };
+            format!("group_concat({value}, {between}{order})")
+        } else {
+            let distinct = self.one(&["", "", "DISTINCT "]);
+            format!("{name}({distinct}{value})")
+        };
+        if self.rng.percent(15) {
+            call += &format!(" FILTER (WHERE {})", self.expression(1));
+        }
+        call
+    }
+
+    fn grouped(&mut self) -> String {
+        let in_order = self.rng.percent(75);
+        let keys: Vec<_> = (0..self.rng.below(3))
+            .map(|_| match self.rng.below(5) {
+                0 => self.expression(1),
+                1 => self.column() + self.one(&[" COLLATE nocase", " COLLATE rtrim"]),
+                _ => self.column(),
+            })
+            .collect();
+        let mut columns = keys.clone();
+        for _ in 0..=self.rng.below(3) {
+            let call = self.aggregate(in_order);
+            // The least of `0` and `0.0` can be either, and as a text they differ.
+            columns.push(match self.rng.below(5) {
+                0 if in_order => format!("{call} || '.'"),
+                _ => call,
+            });
+        }
+        // Of the row that has the least or the greatest value. With `DISTINCT` SQLite can
+        // take another, and which of several calls decides is not clear if there are more
+        // than two or one leaves the row out.
+        let calls = columns.concat();
+        let deciding = calls.matches("min(").count() + calls.matches("max(").count();
+        let bare = in_order && !calls.contains("DISTINCT") && deciding < 3;
+        let bare = bare && (deciding < 2 || !calls.contains("FILTER"));
+        // A table that is its own index is read from either end, so of equal values each
+        // can come first.
+        let numbered = self.columns.iter().any(|name| name == "rowid");
+        let bare = bare && numbered && self.rng.percent(30);
+        if bare {
+            columns.push(self.column());
+        }
+        let from = if in_order { "t NOT INDEXED" } else { "t" };
+        let mut query = format!("SELECT {} FROM {from}", columns.join(", "));
+        // Rows by number would come in another order.
+        query += &match self.filter() {
+            filter if in_order && (filter.contains("id")) => String::new(),
+            filter => filter,
+        };
+        if !keys.is_empty() {
+            // Not what may be the number of a column.
+            let keys: Vec<_> = keys.iter().map(|key| format!("({key})")).collect();
+            query += &format!(" GROUP BY {}", keys.join(", "));
+        }
+        if !bare && self.rng.percent(20) {
+            query += &format!(" HAVING {} > {}", self.aggregate(in_order), self.value());
+        }
+        query
+    }
+
+    fn plain(&mut self) -> String {
         let columns = std::mem::take(&mut self.columns);
         let mut parts = Vec::new();
         let width = 1 + self.rng.below(4);
@@ -494,7 +667,10 @@ impl Writer {
 
     fn limit(&mut self) -> String {
         match self.rng.below(8) {
-            0 => self.expression(1),
+            // No column: SQLite takes `LIMIT a IN ()`, which means nothing.
+            0 => self
+                .one(&["2.0", "1 + 1", "?1", "?3", "NULL", "'x'", "1.5", "- -3"])
+                .to_owned(),
             1 => "-1".to_owned(),
             2 => "'2'".to_owned(),
             _ => self.rng.below(9).to_string(),
@@ -515,6 +691,8 @@ pub struct Summary {
     pub searched: u64,
     /// Those that SQLDB does not support yet.
     pub unsupported: u64,
+    /// Those that SQLite answers in our way only without its index.
+    pub contradicted: u64,
     /// The table with the query, and what differs.
     pub findings: Vec<(String, String)>,
 }
@@ -543,6 +721,27 @@ fn theirs(value: ValueRef<'_>) -> String {
         ValueRef::Real(value) => format!("{value:?} real"),
         ValueRef::Text(bytes) => format!("'{}'", text(bytes)),
         ValueRef::Blob(bytes) => format!("x'{}'", text(bytes)),
+    }
+}
+
+/// Alike for values that some collation takes for equal.
+fn folded(value: &str) -> String {
+    if let Some(real) = value.strip_suffix(" real") {
+        let real: f64 = real.parse().unwrap_or(f64::NAN);
+        return if real == 0.0 {
+            "0".to_owned()
+        } else if real.fract() == 0.0 && real.abs() < 9.3e18 {
+            format!("{real:.0}")
+        } else {
+            value.to_owned()
+        };
+    }
+    match value
+        .strip_prefix('\'')
+        .and_then(|text| text.strip_suffix('\''))
+    {
+        Some(text) => format!("'{}'", text.trim_end_matches(' ').to_ascii_lowercase()),
+        None => value.to_owned(),
     }
 }
 
@@ -634,7 +833,11 @@ impl Table {
     }
 
     /// Compares the results of a query, found with and without looking rows up.
-    pub fn compare(&self, sql: &str, summary: &mut Summary) -> Result<(), String> {
+    pub fn compare(
+        &self,
+        (sql, defined): (&str, Defined),
+        summary: &mut Summary,
+    ) -> Result<(), String> {
         summary.queries += 1;
         let theirs = self.their_rows(sql);
         for lookups in [true, false] {
@@ -658,19 +861,56 @@ impl Table {
             }
             let theirs = theirs.as_ref().map_err(ToString::to_string)?;
             let how = if ours.1 { "a lookup" } else { "a scan" };
-            self.same(sql, ours.0, theirs)
-                .map_err(|what| format!("by {how}: {what}"))?;
+            let Err(what) = self.same(sql, defined, ours.0.clone(), theirs) else {
+                continue;
+            };
+            // From an index SQLite can read `-9223372036854775808`, where the table has
+            // that as a real. If it agrees with us when it reads the table, it is at odds
+            // with itself.
+            let scan = sql.replacen(" FROM t", " FROM t NOT INDEXED", 1);
+            if !sql.contains("INDEXED")
+                && let Ok(theirs) = self.their_rows(&scan)
+                && self.same(&scan, defined, ours.0, &theirs).is_ok()
+            {
+                summary.contradicted += 1;
+                return Ok(());
+            }
+            return Err(format!("by {how}: {what}"));
         }
         Ok(())
     }
 
     /// Whether two results are the same, but for an order that nothing defines.
-    fn same(&self, sql: &str, mut ours: Vec<Row>, theirs: &[Row]) -> Result<(), String> {
+    fn same(
+        &self,
+        sql: &str,
+        defined: Defined,
+        mut ours: Vec<Row>,
+        theirs: &[Row],
+    ) -> Result<(), String> {
         if ours == theirs {
             return Ok(());
         }
         let mut theirs = theirs.to_vec();
         let count = (ours.len(), theirs.len());
+        match defined {
+            Defined::Order => {
+                let mut both = ours.iter().zip(&theirs);
+                let place = both.position(|(one, two)| one != two);
+                let place = place.unwrap_or(count.0.min(count.1));
+                return Err(format!(
+                    "{count:?} rows; in place {place} we have {:?}, SQLite {:?}",
+                    ours.get(place),
+                    theirs.get(place)
+                ));
+            }
+            Defined::Rows => {}
+            Defined::Values => {
+                for value in ours.iter_mut().chain(&mut theirs).flatten() {
+                    *value = folded(value);
+                }
+            }
+        }
         ours.sort();
         if let Some(limit) = sql.rfind(" LIMIT ")
             && count.0 == count.1
@@ -711,6 +951,7 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
         columns: Vec::new(),
         indexes: Vec::new(),
         common: Vec::new(),
+        unique: String::new(),
     };
     for _ in 0..writer.rng.below(3) * 6 {
         let value = writer.value();
@@ -731,7 +972,7 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
     let mut differ = Vec::new();
     for _ in 0..150 {
         let query = writer.query();
-        if let Err(what) = table.compare(&query, &mut summary) {
+        if let Err(what) = table.compare((&query.0, query.1), &mut summary) {
             differ.push((query, what));
         }
     }
@@ -742,13 +983,13 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
         for place in (1..made.len()).rev() {
             let left_out = made.remove(place);
             let again = Table::new(directory, &made)
-                .map(|table| table.compare(&query, &mut Summary::default()));
+                .map(|table| table.compare((&query.0, query.1), &mut Summary::default()));
             match again {
                 Ok(Err(still)) => what = still,
                 _ => made.insert(place, left_out),
             }
         }
-        let sql = format!("{};\n{query}", made.join(";\n"));
+        let sql = format!("{};\n{}", made.join(";\n"), query.0);
         summary.findings.push((sql, what));
     }
     Ok(summary)
@@ -770,7 +1011,12 @@ pub fn these(directory: &Path, script: &str) -> Result<Summary, String> {
     let table = Table::new(directory, &made)?;
     let mut summary = Summary::default();
     for query in queries {
-        if let Err(what) = table.compare(query, &mut summary) {
+        let defined = if query.contains("ORDER BY") {
+            Defined::Order
+        } else {
+            Defined::Rows
+        };
+        if let Err(what) = table.compare((query, defined), &mut summary) {
             summary.findings.push((query.to_owned(), what));
         }
     }
@@ -797,6 +1043,7 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
             all.rows += found.rows;
             all.searched += found.searched;
             all.unsupported += found.unsupported;
+            all.contradicted += found.contradicted;
             all.findings.extend(found.findings);
         }
         Ok(())
@@ -821,13 +1068,14 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
 pub fn summarize(summary: &Summary) -> String {
     let mut text = format!(
         "{} queries compared with SQLite, {} answered by both with {} rows, {} with a \
-         lookup, {} not supported \
-         yet, {} differences.",
+         lookup, {} not supported yet, {} that SQLite answers in two ways, \
+         {} differences.",
         summary.queries,
         summary.answered,
         summary.rows,
         summary.searched,
         summary.unsupported,
+        summary.contradicted,
         summary.findings.len()
     );
     let mut findings: Vec<_> = summary.findings.iter().collect();

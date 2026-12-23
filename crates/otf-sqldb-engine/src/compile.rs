@@ -6,21 +6,24 @@
 
 use std::collections::BTreeMap;
 
+use otf_sqldb_format::Collation;
 use otf_sqldb_syntax::{
     Binary, Compound, Expr as Written, ExprId as WrittenId, Literal, Quote, Tree, Unary,
 };
 
 use crate::access::{self, Access, Edge, Equal, Planner, describe, is_table, membership};
 use crate::affinity::Affinity;
+use crate::aggregate::{Aggregate, Function, Grouping};
 use crate::error::{ErrorKind, Result};
 use crate::program::{
     Builtin, CursorId, Instruction, KeyOrder, Program, Register, calculates, compares,
 };
 use crate::resolve::QueryLimits;
 use crate::resolved::{
-    Comparison, Expr, ExprId, Item, Part, Query, Resolved, Select, SourceId, SourceKind,
+    Comparison, Expr, ExprId, Item, Key, Part, Query, Resolved, Select, SourceId, SourceKind,
     TableExprs, collation, unknown_collation,
 };
+use crate::sort::{SortOrder, Sorting};
 use crate::table::{Generated, Index, IndexPart, Indexed, Origin, Table, TableKind, same_name};
 use crate::value::{OwnedValue, PLAIN};
 
@@ -79,6 +82,8 @@ struct Compiler<'a> {
     next: Register,
     stored: BTreeMap<SourceId, Stored<'a>>,
     routines: Vec<Routine>,
+    /// What is in a register already: the aggregates and the columns of a group.
+    ready: Vec<(&'a Expr, Register)>,
     known: BTreeMap<(SourceId, usize), usize>,
 }
 
@@ -88,6 +93,35 @@ struct Loop {
     cursor: CursorId,
     top: Label,
     over: Label,
+    /// Whether it goes from the last to the first.
+    back: bool,
+    /// Whether the rows come in the order that was wanted.
+    sorted: bool,
+}
+
+/// What a query is sorted by.
+#[derive(Debug, Clone, Copy)]
+enum SortKey {
+    Expr(ExprId),
+    /// A column of the result.
+    Column(usize),
+}
+
+/// Where the rows of a query go.
+#[derive(Debug, Clone)]
+struct Output {
+    /// The registers of a row, and how many they are.
+    first: Register,
+    width: usize,
+    limit: Option<Register>,
+    offset: Option<Register>,
+    /// Where to go when `LIMIT` is reached.
+    end: Label,
+    order_by: Vec<(SortKey, SortOrder)>,
+    /// What sorts them, unless they come sorted.
+    sorter: Option<u32>,
+    /// The rows there were, for `DISTINCT`.
+    set: Option<u32>,
 }
 
 /// Compiles a statement.
@@ -125,6 +159,7 @@ pub fn compile_with(
         next: 0,
         stored: BTreeMap::new(),
         routines: Vec::new(),
+        ready: Vec::new(),
         known: BTreeMap::new(),
     };
     compiler.query(query)?;
@@ -269,9 +304,6 @@ impl<'a> Compiler<'a> {
     }
 
     fn query(&mut self, query: &'a Query) -> Result<()> {
-        if !query.order_by.is_empty() {
-            return Err(unsupported("ORDER BY, for now"));
-        }
         if query.recursive.is_some() {
             return Err(unsupported("recursive common table expressions, for now"));
         }
@@ -295,66 +327,191 @@ impl<'a> Compiler<'a> {
             }
             None => None,
         };
-        let first = self.take(query.columns.len())?;
-        self.program.first = first;
-        for (compound, part) in &query.parts {
-            match compound {
-                None | Some(Compound::UnionAll) => {}
-                Some(Compound::Union) => return Err(unsupported("UNION, for now")),
-                Some(Compound::Intersect) => return Err(unsupported("INTERSECT, for now")),
-                Some(Compound::Except) => return Err(unsupported("EXCEPT, for now")),
+        let width = query.columns.len();
+        let mut parts = query.parts.iter();
+        if parts.any(|(compound, _)| !matches!(compound, None | Some(Compound::UnionAll))) {
+            return Err(unsupported("UNION, INTERSECT and EXCEPT, for now"));
+        }
+        let mut order_by = Vec::new();
+        for order in &query.order_by {
+            let (key, collation) = match order.key {
+                Key::Expr(expr) => (SortKey::Expr(expr), self.own_collation(expr)?),
+                Key::Column(column, collation) => {
+                    let own = query
+                        .columns
+                        .get(column)
+                        .and_then(|column| column.collation);
+                    let collation = collation.or(own).unwrap_or_default();
+                    (SortKey::Column(column), collation)
+                }
+            };
+            let order = SortOrder {
+                collation,
+                descending: order.descending,
+                nulls_first: order.nulls_first,
+            };
+            order_by.push((key, order));
+        }
+        let mut out = Output {
+            first: 0,
+            width,
+            limit,
+            offset,
+            end,
+            order_by,
+            sorter: None,
+            set: None,
+        };
+        // Whether an index can give the order is known only once the table is opened.
+        let single = match &query.parts[..] {
+            [(_, Part::Select(select))]
+                if !select.grouped
+                    && out
+                        .order_by
+                        .iter()
+                        .all(|(key, _)| matches!(key, SortKey::Expr(_))) =>
+            {
+                Some(select)
             }
+            _ => None,
+        };
+        // The result, and behind it what else it is sorted by.
+        out.first = self.take(width.saturating_add(out.order_by.len()))?;
+        self.program.first = out.first;
+        if single.is_none() {
+            self.sorter(&mut out)?;
+        }
+        for (_, part) in &query.parts {
             match part {
                 Part::Values(rows) => {
                     for row in rows {
                         let next = self.label()?;
-                        self.row(row, first, (limit, offset), (next, end))?;
+                        self.row(row, &out, next)?;
                         self.here(next)?;
                     }
                 }
-                Part::Select(select) => self.select(select, first, (limit, offset), end)?,
+                Part::Select(select) => self.select(select, &mut out)?,
             }
+        }
+        if let Some(sorter) = out.sorter {
+            self.emit(Instruction::SortEnd { sorter })?;
+            let top = self.label()?;
+            let row = self.label()?;
+            self.here(top)?;
+            self.emit(Instruction::SortNext {
+                sorter,
+                first: out.first,
+                at: row,
+            })?;
+            self.emit(Instruction::Jump { at: end })?;
+            self.here(row)?;
+            self.give(&out, top)?;
+            self.emit(Instruction::Jump { at: top })?;
         }
         self.here(end)
     }
 
-    /// Gives one row, unless `OFFSET` skips it. Then, and after it, goes on at
-    /// `next`, or if `LIMIT` is reached at `end`.
-    fn row(
-        &mut self,
-        values: &[ExprId],
-        first: Register,
-        (limit, offset): (Option<Register>, Option<Register>),
-        (next, end): (Label, Label),
-    ) -> Result<()> {
-        if let Some(value) = offset {
-            self.emit(Instruction::Skip { value, at: next })?;
+    /// The collation that an expression is sorted and grouped by.
+    fn own_collation(&self, expr: ExprId) -> Result<Collation> {
+        self.narrow(expr)?;
+        Ok(self.resolved.collation(expr)?.unwrap_or_default())
+    }
+
+    /// Lets the rows of a query be sorted, if it has an order.
+    fn sorter(&mut self, out: &mut Output) -> Result<()> {
+        if out.order_by.is_empty() {
+            return Ok(());
         }
-        for (value, to) in values.iter().zip(first..) {
-            self.value(*value, to)?;
+        let mut by = Vec::new();
+        for (place, (key, order)) in out.order_by.iter().enumerate() {
+            let place = match key {
+                SortKey::Column(column) => *column,
+                SortKey::Expr(_) => out.width.saturating_add(place),
+            };
+            by.push((count(place)?, *order));
         }
-        self.emit(Instruction::Row)?;
-        if let Some(value) = limit {
-            self.emit(Instruction::Count { value, at: end })?;
-        }
+        let sorter = count(self.program.sorters.len())?;
+        self.program.sorters.push(Sorting {
+            by,
+            width: count(out.width.saturating_add(out.order_by.len()))?,
+        });
+        self.program
+            .plan
+            .push("USE TEMP B-TREE FOR ORDER BY".to_owned());
+        self.emit(Instruction::Sort {
+            sorter,
+            limit: out.limit,
+            offset: out.offset,
+        })?;
+        out.sorter = Some(sorter);
         Ok(())
     }
 
-    fn select(
-        &mut self,
-        select: &'a Select,
-        first: Register,
-        limits: (Option<Register>, Option<Register>),
-        end: Label,
-    ) -> Result<()> {
-        if select.grouped || !select.aggregates.is_empty() {
-            return Err(unsupported("aggregates and GROUP BY, for now"));
+    /// Finds one row, and then goes on at `next`.
+    fn row(&mut self, values: &[ExprId], out: &Output, next: Label) -> Result<()> {
+        let early = out.set.is_none() && out.sorter.is_none();
+        if early && let Some(value) = out.offset {
+            // It need not be calculated.
+            self.emit(Instruction::Skip { value, at: next })?;
         }
+        for (value, to) in values.iter().zip(out.first..) {
+            self.value(*value, to)?;
+        }
+        if let Some(set) = out.set {
+            self.emit(Instruction::Seen {
+                set,
+                first: out.first,
+                at: next,
+            })?;
+        }
+        let Some(sorter) = out.sorter else {
+            if early {
+                self.emit(Instruction::Row)?;
+                return self.counted(out);
+            }
+            return self.give(out, next);
+        };
+        let keys = out.first.saturating_add(count(out.width)?);
+        for ((key, _), to) in out.order_by.iter().zip(keys..) {
+            let SortKey::Expr(expr) = *key else {
+                continue;
+            };
+            // Often it is a column of the result.
+            let same = values
+                .iter()
+                .zip(out.first..)
+                .find(|(value, _)| **value == expr);
+            match same {
+                Some((_, from)) => self.emit(Instruction::Copy { from, to })?,
+                None => self.value(expr, to)?,
+            }
+        }
+        self.emit(Instruction::SortAdd {
+            sorter,
+            first: out.first,
+        })
+    }
+
+    /// Gives the host the row that is ready, unless `OFFSET` skips it. If `LIMIT` is
+    /// reached that was the last.
+    fn give(&mut self, out: &Output, next: Label) -> Result<()> {
+        if let Some(value) = out.offset {
+            self.emit(Instruction::Skip { value, at: next })?;
+        }
+        self.emit(Instruction::Row)?;
+        self.counted(out)
+    }
+
+    fn counted(&mut self, out: &Output) -> Result<()> {
+        match out.limit {
+            Some(value) => self.emit(Instruction::Count { value, at: out.end }),
+            None => Ok(()),
+        }
+    }
+
+    fn select(&mut self, select: &'a Select, out: &mut Output) -> Result<()> {
         if !select.windows.is_empty() {
             return Err(unsupported("window functions, for now"));
-        }
-        if select.distinct {
-            return Err(unsupported("DISTINCT, for now"));
         }
         // Brackets around one table mean nothing.
         let mut from = &select.from;
@@ -368,43 +525,316 @@ impl<'a> Compiler<'a> {
                 _ => return Err(unsupported("joins, for now")),
             }
         };
+        out.set = None;
+        if select.distinct {
+            let orders = select.columns.iter();
+            let orders = orders.map(|column| Ok(SortOrder::plain(self.own_collation(*column)?)));
+            let orders = orders.collect::<Result<Vec<_>>>()?;
+            out.set = Some(count(self.program.sets.len())?);
+            self.program.sets.push(orders.into());
+        }
+        if select.grouped {
+            return self.grouped(select, source, out);
+        }
         let (next, done) = (self.label()?, self.label()?);
+        // A sorter that others share is there already.
+        let mut wanted = Vec::new();
+        if out.sorter.is_none() {
+            for (key, order) in &out.order_by {
+                if let SortKey::Expr(expr) = key {
+                    wanted.push((*expr, *order));
+                }
+            }
+        }
         let scan = match source {
-            Some(source) => Some(self.enter(source, select.filter, done)?),
-            None => None,
+            Some(source) => Some(self.enter(source, select.filter, Some(&wanted), done, out)?),
+            None => {
+                if out.sorter.is_none() {
+                    self.sorter(out)?;
+                }
+                None
+            }
         };
-        if let Some(filter) = select.filter {
+        if select.distinct {
+            self.program
+                .plan
+                .push("USE TEMP B-TREE FOR DISTINCT".to_owned());
+        }
+        self.filter(select.filter, next)?;
+        self.row(&select.columns, out, next)?;
+        self.here(next)?;
+        self.leave(scan.as_ref(), done)?;
+        self.here(done)
+    }
+
+    /// Goes on at `next` with a row for which the condition is not true.
+    fn filter(&mut self, filter: Option<ExprId>, next: Label) -> Result<()> {
+        if let Some(filter) = filter {
             let before = self.next;
             let value = self.take(1)?;
             self.value(filter, value)?;
             self.emit(Instruction::JumpUnless { value, at: next })?;
             self.next = before;
         }
-        self.row(&select.columns, first, limits, (next, end))?;
-        self.here(next)?;
-        if let Some(Loop { cursor, top, over }) = scan {
-            self.emit(Instruction::Next { cursor, at: top })?;
-            if over != done {
-                self.emit(Instruction::Jump { at: over })?;
+        Ok(())
+    }
+
+    /// The end of a loop over rows.
+    fn leave(&mut self, scan: Option<&Loop>, done: Label) -> Result<()> {
+        if let Some(scan) = scan {
+            self.emit(Instruction::Next {
+                cursor: scan.cursor,
+                back: scan.back,
+                at: scan.top,
+            })?;
+            if scan.over != done {
+                self.emit(Instruction::Jump { at: scan.over })?;
             }
         }
-        self.here(done)
+        Ok(())
+    }
+
+    /// `GROUP BY`, or aggregates without it.
+    fn grouped(
+        &mut self,
+        select: &'a Select,
+        source: Option<SourceId>,
+        out: &mut Output,
+    ) -> Result<()> {
+        let resolved = self.resolved;
+        let grouping = count(self.program.groupings.len())?;
+        let keys = select.group_by.iter();
+        let keys = keys.map(|key| Ok(SortOrder::plain(self.own_collation(*key)?)));
+        let keys = keys.collect::<Result<Vec<_>>>()?;
+        let mut calls = Vec::new();
+        for expr in &select.aggregates {
+            let Expr::Aggregate(call) = resolved.expr(*expr) else {
+                return Err(internal("an aggregate"));
+            };
+            calls.push(&**call);
+        }
+        let mut aggregates = Vec::new();
+        for call in &calls {
+            let name = call.function.name;
+            let function = Function::named(name)
+                .ok_or_else(|| unsupported(format!("the function {name}(), for now")))?;
+            let own = match call.arguments.first() {
+                Some(argument) => self.own_collation(*argument)?,
+                None => PLAIN.collation,
+            };
+            let mut by = Vec::new();
+            for (order, place) in call.order_by.iter().zip(call.arguments.len()..) {
+                let Key::Expr(expr) = order.key else {
+                    return Err(internal("the order of an aggregate"));
+                };
+                by.push((
+                    count(place)?,
+                    SortOrder {
+                        collation: self.own_collation(expr)?,
+                        descending: order.descending,
+                        nulls_first: order.nulls_first,
+                    },
+                ));
+            }
+            aggregates.push(Aggregate {
+                function,
+                arguments: count(call.arguments.len())?,
+                distinct: call.distinct,
+                own: [SortOrder::plain(own)].into(),
+                sorting: Sorting {
+                    by,
+                    width: count(call.arguments.len().saturating_add(call.order_by.len()))?,
+                },
+            });
+        }
+        // Without groups, the first row in the order of an index is enough for one.
+        let wanted = match (&aggregates[..], &calls[..]) {
+            ([one], [call]) if one.chooses() && keys.is_empty() && call.filter.is_none() => {
+                let descending = one.function == Function::Greatest;
+                let order = one.own.first().map(|own| SortOrder {
+                    descending,
+                    nulls_first: !descending,
+                    ..*own
+                });
+                call.arguments.first().copied().zip(order)
+            }
+            _ => None,
+        };
+        let kept = self.columns_of_groups(select, out);
+        let key = self.take(keys.len())?;
+        let by_group = !keys.is_empty();
+        self.program.groupings.push(Grouping {
+            keys: keys.into(),
+            aggregates,
+            kept: count(kept.len())?,
+        });
+        let (next, done) = (self.label()?, self.label()?);
+        let mut first_only = false;
+        let scan = match source {
+            Some(source) => {
+                let mut none = Output {
+                    order_by: Vec::new(),
+                    ..out.clone()
+                };
+                let wanted = wanted.as_slice();
+                let wanted = (!wanted.is_empty()).then_some(wanted);
+                let scan = self.enter(source, select.filter, wanted, done, &mut none)?;
+                first_only = scan.sorted;
+                Some(scan)
+            }
+            None => None,
+        };
+        if by_group {
+            self.program
+                .plan
+                .push("USE TEMP B-TREE FOR GROUP BY".to_owned());
+        }
+        if select.distinct {
+            self.program
+                .plan
+                .push("USE TEMP B-TREE FOR DISTINCT".to_owned());
+        }
+        self.filter(select.filter, next)?;
+        for (expr, to) in select.group_by.iter().zip(key..) {
+            self.value(*expr, to)?;
+        }
+        self.emit(Instruction::Group {
+            first: key,
+            grouping,
+        })?;
+        let before = self.next;
+        let mut seen = None;
+        for (call, aggregate) in calls.iter().zip(0..) {
+            let skip = self.label()?;
+            self.filter(call.filter, skip)?;
+            let order = call.order_by.iter().filter_map(|order| match order.key {
+                Key::Expr(expr) => Some(expr),
+                Key::Column(..) => None,
+            });
+            let values: Vec<_> = call.arguments.iter().copied().chain(order).collect();
+            let first = self.take(values.len())?;
+            for (value, to) in values.iter().zip(first..) {
+                self.value(*value, to)?;
+            }
+            self.emit(Instruction::Step {
+                grouping,
+                aggregate,
+                first,
+            })?;
+            self.here(skip)?;
+            if first_only {
+                // Its value is needed once more.
+                seen = Some(first);
+            } else {
+                self.next = before;
+            }
+        }
+        if !kept.is_empty() {
+            let skip = self.label()?;
+            self.emit(Instruction::UnlessKept { grouping, at: skip })?;
+            let first = self.take(kept.len())?;
+            for (expr, to) in kept.iter().zip(first..) {
+                self.value(*expr, to)?;
+            }
+            self.emit(Instruction::Keep { grouping, first })?;
+            self.here(skip)?;
+        }
+        if let Some(value) = seen {
+            self.emit(Instruction::JumpIfNull { value, at: next })?;
+            self.emit(Instruction::Jump { at: done })?;
+        }
+        self.next = before;
+        self.here(next)?;
+        self.leave(scan.as_ref(), done)?;
+        self.here(done)?;
+        if !by_group {
+            // There is one group even without a row.
+            self.emit(Instruction::Group {
+                first: key,
+                grouping,
+            })?;
+        }
+        // Then a row for each group.
+        let width = calls.len().saturating_add(kept.len());
+        let first = self.take(width)?;
+        for (expr, to) in select.aggregates.iter().chain(&kept).zip(first..) {
+            let what = resolved.expr(*expr);
+            self.ready.push((what, to));
+        }
+        let (top, row, end) = (self.label()?, self.label()?, self.label()?);
+        self.here(top)?;
+        self.emit(Instruction::NextGroup {
+            grouping,
+            first,
+            at: row,
+        })?;
+        self.emit(Instruction::Jump { at: end })?;
+        self.here(row)?;
+        self.filter(select.having, top)?;
+        self.row(&select.columns, out, top)?;
+        self.emit(Instruction::Jump { at: top })?;
+        self.ready.clear();
+        self.here(end)
+    }
+
+    /// The columns that the results of a group use outside its aggregates.
+    fn columns_of_groups(&self, select: &Select, out: &Output) -> Vec<ExprId> {
+        let mut left: Vec<_> = select
+            .columns
+            .iter()
+            .chain(&select.having)
+            .copied()
+            .collect();
+        left.extend(out.order_by.iter().filter_map(|(key, _)| match key {
+            SortKey::Expr(expr) => Some(*expr),
+            SortKey::Column(_) => None,
+        }));
+        let mut found: Vec<ExprId> = Vec::new();
+        while let Some(expr) = left.pop() {
+            match self.resolved.expr(expr) {
+                Expr::Aggregate(_) => {}
+                column @ (Expr::Column(..) | Expr::Rowid(_)) => {
+                    let mut known = found.iter();
+                    if !known.any(|known| self.resolved.expr(*known) == column) {
+                        found.push(expr);
+                    }
+                }
+                other => other.values(&mut |value| left.push(value)),
+            }
+        }
+        found
     }
 
     /// Starts to go through the rows of a source for which `filter` can be true, and
-    /// after the last goes on at `done`.
-    fn enter(&mut self, id: SourceId, filter: Option<ExprId>, done: Label) -> Result<Loop> {
-        let (cursor, list) = self.open(id)?;
+    /// after the last goes on at `done`. If they do not come in the order that is
+    /// wanted, they will be sorted.
+    fn enter(
+        &mut self,
+        id: SourceId,
+        filter: Option<ExprId>,
+        order: Option<&[(ExprId, SortOrder)]>,
+        done: Label,
+        out: &mut Output,
+    ) -> Result<Loop> {
         let source = self.resolved.source(id);
-        let SourceKind::Table(table) = &source.kind else {
-            return Err(internal("a table"));
+        let (SourceKind::Table(table), Some(order)) = (&source.kind, order.or(Some(&[]))) else {
+            return Err(unsupported("subqueries and views, for now"));
         };
-        let access = access::choose(self.resolved, id, source, table, filter, self.planner)?;
+        if matches!(table.kind, TableKind::Virtual { .. }) {
+            return Err(unsupported("virtual tables, for now"));
+        }
+        let wanted = access::wanted(self.resolved, id, table, order);
+        let asked = !order.is_empty();
+        let wanted = asked.then_some(wanted.as_deref()).flatten();
+        let access = access::choose(self.resolved, id, table, filter, wanted, self.planner)?;
         self.program.plan.push(describe(table, &access));
+        if !access.sorted && out.sorter.is_none() {
+            self.sorter(out)?;
+        }
+        let (cursor, list) = self.open(id)?;
         let index = access.index.and_then(|place| table.indexes.get(place));
         let inside = match index {
             Some(index) => self.by_key(cursor, table, index, &access, done)?,
-            // The key of a table is an index of it too, but it need not be chosen.
             None => self.by_row(cursor, &access, done)?,
         };
         self.emit(Instruction::Clear { list })?;
@@ -449,24 +879,40 @@ impl<'a> Compiler<'a> {
                 *register = Some(value);
             }
         }
+        let back = access.back;
+        if back {
+            std::mem::swap(&mut low, &mut high);
+        }
         self.emit(match low {
             Some(value) => Instruction::SeekRow {
                 cursor,
+                back,
                 value,
                 at: over,
             },
-            None => Instruction::First { cursor, at: over },
+            None => Instruction::First {
+                cursor,
+                back,
+                at: over,
+            },
         })?;
         let top = self.label()?;
         self.here(top)?;
         if let Some(value) = high {
             self.emit(Instruction::PastRow {
                 cursor,
+                back,
                 value,
                 at: over,
             })?;
         }
-        Ok(Loop { cursor, top, over })
+        Ok(Loop {
+            cursor,
+            top,
+            over,
+            back,
+            sorted: access.sorted,
+        })
     }
 
     /// Goes through the entries of an index, and from each to its row in the table.
@@ -526,14 +972,26 @@ impl<'a> Compiler<'a> {
             Some((value, exclusive)) => Some((with(value)?, exclusive)),
             None => (!keys.is_empty()).then(|| (keys.clone(), false)),
         };
+        let back = access.back;
+        // Backwards it starts before what is behind the end.
+        let (start, end) = if back {
+            (end.map(|(key, exclusive)| (key, !exclusive)), start)
+        } else {
+            (start, end)
+        };
         let first = match start {
             Some((key, after)) => Instruction::Seek {
                 cursor,
+                back,
                 key: self.key(key)?,
                 after,
                 at: over,
             },
-            None => Instruction::First { cursor, at: over },
+            None => Instruction::First {
+                cursor,
+                back,
+                at: over,
+            },
         };
         self.emit(first)?;
         let top = self.label()?;
@@ -542,6 +1000,7 @@ impl<'a> Compiler<'a> {
             let key = self.key(key)?;
             self.emit(Instruction::Past {
                 cursor,
+                back,
                 key,
                 equal,
                 at: over,
@@ -550,7 +1009,13 @@ impl<'a> Compiler<'a> {
         if !own {
             self.find(cursor, index, table_cursor, table)?;
         }
-        Ok(Loop { cursor, top, over })
+        Ok(Loop {
+            cursor,
+            top,
+            over,
+            back,
+            sorted: access.sorted,
+        })
     }
 
     /// Moves from an entry of an index to its row.
@@ -804,7 +1269,18 @@ impl<'a> Compiler<'a> {
         let resolved = self.resolved;
         let before = self.next;
         let value = |expr: ExprId, to| Work::Value { expr, row, to };
-        match resolved.expr(expr) {
+        let written = resolved.expr(expr);
+        if matches!(
+            written,
+            Expr::Aggregate(_) | Expr::Column(..) | Expr::Rowid(_)
+        ) {
+            let mut ready = self.ready.iter();
+            // Two calls that are written alike give the same.
+            if let Some((_, from)) = ready.find(|(expr, _)| *expr == written) {
+                return self.emit(I::Copy { from: *from, to });
+            }
+        }
+        match written {
             Expr::Literal(Literal::Integer(value)) => self.emit(I::Integer { value: *value, to }),
             Expr::Literal(literal) => {
                 let constant = self.constant(literal_value(literal))?;

@@ -1,12 +1,16 @@
 //! What a statement is compiled to: a flat list of instructions that work on
 //! registers and cursors.
 
+use std::sync::Arc;
+
 use otf_sqldb_format::{Collation, PageNumber};
 use otf_sqldb_syntax::Binary;
 
 use crate::affinity::Affinity;
+use crate::aggregate::Grouping;
 use crate::error::{ErrorKind, Result};
 use crate::resolved::Comparison;
+use crate::sort::{SortOrder, Sorting};
 use crate::value::OwnedValue;
 
 /// The number of a register, which holds a value.
@@ -135,26 +139,31 @@ pub(crate) enum Instruction {
         root: PageNumber,
         keyed: bool,
     },
-    /// Moves to the first row. Jumps if there is none.
+    /// Moves to the first row, or `back`wards the last. Jumps if there is none.
     First {
         cursor: CursorId,
+        back: bool,
         at: Place,
     },
-    /// Moves to the next row. Jumps if there is one.
+    /// Moves to the next row in that direction. Jumps if there is one.
     Next {
         cursor: CursorId,
+        back: bool,
         at: Place,
     },
-    /// Moves to the first row whose number is not below a register's. Jumps if there
-    /// is none.
+    /// Moves to the first row whose number is not below a register's, or backwards
+    /// not above it. Jumps if there is none.
     SeekRow {
         cursor: CursorId,
+        back: bool,
         value: Register,
         at: Place,
     },
-    /// Jumps if the number of the current row is above a register's.
+    /// Jumps if the number of the current row is above a register's, or backwards
+    /// below it.
     PastRow {
         cursor: CursorId,
+        back: bool,
         value: Register,
         at: Place,
     },
@@ -164,17 +173,19 @@ pub(crate) enum Instruction {
         value: Register,
     },
     /// Moves to the first entry that is not before a key, or `after` all those that
-    /// start with it. Jumps if there is none.
+    /// start with it. Backwards, to the entry before that one. Jumps if there is none.
     Seek {
         cursor: CursorId,
+        back: bool,
         key: u32,
         after: bool,
         at: Place,
     },
-    /// Jumps if the current entry is after a key, or `equal` to it as far as that
-    /// goes.
+    /// Jumps if the current entry is after a key, or backwards before it, or `equal`
+    /// to it as far as that goes.
     Past {
         cursor: CursorId,
+        back: bool,
         key: u32,
         equal: bool,
         at: Place,
@@ -243,6 +254,63 @@ pub(crate) enum Instruction {
         at: Place,
     },
 
+    /// Starts to sort rows. Only as many are kept as `LIMIT` and `OFFSET` need, if
+    /// these registers hold them.
+    Sort {
+        sorter: u32,
+        limit: Option<Register>,
+        offset: Option<Register>,
+    },
+    /// Adds the row that starts in this register.
+    SortAdd {
+        sorter: u32,
+        first: Register,
+    },
+    /// Ends the adding.
+    SortEnd {
+        sorter: u32,
+    },
+    /// Takes the next row out, and jumps if there is one.
+    SortNext {
+        sorter: u32,
+        first: Register,
+        at: Place,
+    },
+    /// Jumps if the row in these registers was seen before.
+    Seen {
+        set: u32,
+        first: Register,
+        at: Place,
+    },
+    /// Goes to the group whose key starts in this register.
+    Group {
+        first: Register,
+        grouping: u32,
+    },
+    /// Lets an aggregate of the group see the values that start in this register.
+    Step {
+        grouping: u32,
+        aggregate: u32,
+        first: Register,
+    },
+    /// Jumps unless the group should keep the columns of the current row.
+    UnlessKept {
+        grouping: u32,
+        at: Place,
+    },
+    /// Keeps them.
+    Keep {
+        grouping: u32,
+        first: Register,
+    },
+    /// Takes the next group out, the results of its aggregates and what it kept, and
+    /// jumps if there is one.
+    NextGroup {
+        grouping: u32,
+        first: Register,
+        at: Place,
+    },
+
     /// Gives the host the row in the result registers.
     Row,
     Halt,
@@ -274,6 +342,12 @@ pub struct Program {
     pub(crate) lists: Vec<Vec<Register>>,
     /// The first parts of keys, each in a register.
     pub(crate) keys: Vec<Vec<(Register, KeyOrder)>>,
+    /// For [`Instruction::Sort`].
+    pub(crate) sorters: Vec<Sorting>,
+    /// For [`Instruction::Seen`]: how each value of a row is compared.
+    pub(crate) sets: Vec<Arc<[SortOrder]>>,
+    /// For [`Instruction::Group`].
+    pub(crate) groupings: Vec<Grouping>,
     /// How it finds the rows of each table.
     pub(crate) plan: Vec<String>,
     pub(crate) registers: u32,
@@ -315,6 +389,8 @@ impl Program {
             let key = self.keys.get(*key as usize);
             key.is_some_and(|key| key.iter().all(|(value, _)| register(value)))
         };
+        let sorting = |sorter: &u32| self.sorters.get(*sorter as usize);
+        let grouping = |of: &u32| self.groupings.get(*of as usize);
         for (at, instruction) in self.code.iter().enumerate() {
             use Instruction as I;
             let right = match instruction {
@@ -386,23 +462,27 @@ impl Program {
                 } => register(value) && place(at),
                 I::SeekRow {
                     cursor: id,
+                    back: _,
                     value,
                     at,
                 }
                 | I::PastRow {
                     cursor: id,
+                    back: _,
                     value,
                     at,
                 } => cursor(id) && register(value) && place(at),
                 I::FindRow { cursor: id, value } => cursor(id) && register(value),
                 I::Seek {
                     cursor: id,
+                    back: _,
                     key: of,
                     after: _,
                     at,
                 }
                 | I::Past {
                     cursor: id,
+                    back: _,
                     key: of,
                     equal: _,
                     at,
@@ -428,7 +508,16 @@ impl Program {
                     root: _,
                     keyed: _,
                 } => cursor(id),
-                I::First { cursor: id, at } | I::Next { cursor: id, at } => cursor(id) && place(at),
+                I::First {
+                    cursor: id,
+                    back: _,
+                    at,
+                }
+                | I::Next {
+                    cursor: id,
+                    back: _,
+                    at,
+                } => cursor(id) && place(at),
                 I::Column {
                     cursor: id,
                     place: _,
@@ -439,6 +528,51 @@ impl Program {
                 I::Clear { list } => {
                     let list = self.lists.get(*list as usize);
                     list.is_some_and(|list| list.iter().all(register))
+                }
+                I::Sort {
+                    sorter,
+                    limit,
+                    offset,
+                } => {
+                    let bounds = limit.iter().chain(offset).all(register);
+                    sorting(sorter).is_some() && bounds
+                }
+                I::SortEnd { sorter } => sorting(sorter).is_some(),
+                I::SortAdd { sorter, first } => {
+                    sorting(sorter).is_some_and(|of| range(first, of.width as usize))
+                }
+                I::SortNext { sorter, first, at } => {
+                    sorting(sorter).is_some_and(|of| range(first, of.width as usize)) && place(at)
+                }
+                I::Seen { set, first, at } => {
+                    let set = self.sets.get(*set as usize);
+                    set.is_some_and(|set| range(first, set.len())) && place(at)
+                }
+                I::Group {
+                    first,
+                    grouping: of,
+                } => grouping(of).is_some_and(|of| range(first, of.keys.len())),
+                I::Step {
+                    grouping: of,
+                    aggregate,
+                    first,
+                } => {
+                    let of = grouping(of).and_then(|of| of.aggregates.get(*aggregate as usize));
+                    of.is_some_and(|of| range(first, of.width()))
+                }
+                I::UnlessKept { grouping: of, at } => grouping(of).is_some() && place(at),
+                I::Keep {
+                    grouping: of,
+                    first,
+                } => grouping(of).is_some_and(|of| range(first, of.kept as usize)),
+                I::NextGroup {
+                    grouping: of,
+                    first,
+                    at,
+                } => {
+                    let width =
+                        |of: &Grouping| of.aggregates.len().saturating_add(of.kept as usize);
+                    grouping(of).is_some_and(|of| range(first, width(of))) && place(at)
                 }
                 I::Return | I::Row | I::Halt => true,
             };
@@ -510,7 +644,11 @@ impl Instruction {
             | I::Seek { at, .. }
             | I::Past { at, .. }
             | I::RowEdge { at, .. }
-            | I::Item { at, .. } => Some(at),
+            | I::Item { at, .. }
+            | I::SortNext { at, .. }
+            | I::Seen { at, .. }
+            | I::UnlessKept { at, .. }
+            | I::NextGroup { at, .. } => Some(at),
             _ => None,
         }
     }
@@ -531,6 +669,16 @@ mod tests {
             constants: vec![OwnedValue::Null],
             lists: vec![vec![0, 1], vec![2]],
             keys: vec![vec![(1, ORDER)], vec![(2, ORDER)]],
+            sorters: vec![Sorting {
+                by: Vec::new(),
+                width: 2,
+            }],
+            sets: vec![[SortOrder::plain(Collation::Binary); 2].into()],
+            groupings: vec![Grouping {
+                keys: [SortOrder::plain(Collation::Binary)].into(),
+                aggregates: Vec::new(),
+                kept: 2,
+            }],
             plan: Vec::new(),
             registers: 2,
             cursors: 1,
@@ -557,9 +705,14 @@ mod tests {
                 missing: 0,
                 to: 1,
             },
-            I::First { cursor: 0, at: 5 },
+            I::First {
+                cursor: 0,
+                back: false,
+                at: 5,
+            },
             I::Seek {
                 cursor: 0,
+                back: false,
                 key: 0,
                 after: true,
                 at: 5,
@@ -611,6 +764,50 @@ mod tests {
                 to: 0,
             },
             I::Jump { at: 2 },
+            I::Sort {
+                sorter: 0,
+                limit: Some(0),
+                offset: Some(2),
+            },
+            I::SortEnd { sorter: 1 },
+            I::SortAdd {
+                sorter: 0,
+                first: 1,
+            },
+            I::SortNext {
+                sorter: 0,
+                first: 0,
+                at: 2,
+            },
+            I::Seen {
+                set: 0,
+                first: 1,
+                at: 0,
+            },
+            I::Seen {
+                set: 1,
+                first: 0,
+                at: 0,
+            },
+            I::Group {
+                first: 2,
+                grouping: 0,
+            },
+            I::Step {
+                grouping: 0,
+                aggregate: 0,
+                first: 0,
+            },
+            I::UnlessKept { grouping: 1, at: 0 },
+            I::Keep {
+                grouping: 0,
+                first: 1,
+            },
+            I::NextGroup {
+                grouping: 0,
+                first: 1,
+                at: 0,
+            },
             I::Count { value: 2, at: 0 },
             I::Clear { list: 1 },
             I::Clear { list: 2 },
@@ -619,14 +816,20 @@ mod tests {
                 root: PageNumber::MIN,
                 keyed: false,
             },
-            I::Next { cursor: 1, at: 0 },
+            I::Next {
+                cursor: 1,
+                back: false,
+                at: 0,
+            },
             I::SeekRow {
                 cursor: 0,
+                back: false,
                 value: 2,
                 at: 0,
             },
             I::PastRow {
                 cursor: 0,
+                back: false,
                 value: 0,
                 at: 2,
             },
@@ -636,6 +839,7 @@ mod tests {
             },
             I::Seek {
                 cursor: 0,
+                back: false,
                 key: 0,
                 after: false,
                 at: 2,
@@ -643,6 +847,7 @@ mod tests {
             // A key with a register that is not there, and no key.
             I::Past {
                 cursor: 0,
+                back: false,
                 key: 1,
                 equal: false,
                 at: 0,
@@ -670,7 +875,11 @@ mod tests {
                 to: 2,
                 at: 0,
             },
-            I::Next { cursor: 0, at: 2 },
+            I::Next {
+                cursor: 0,
+                back: false,
+                at: 2,
+            },
             I::Column {
                 cursor: 0,
                 place: 0,

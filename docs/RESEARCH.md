@@ -62,6 +62,16 @@ report back. SQLDB always checks the whole file;
 `a_view_does_not_make_the_check_partial` in `referee/tests/check.rs` holds the
 case.
 
+### 1.6 Columns beside `max(DISTINCT …)`
+
+SQLite promises that a plain column beside one `min` or `max` is of a row that holds
+that value. With `DISTINCT` it can be of another row: a value seen before skips the
+aggregate, and with it the flag that says whether the row is the best so far, which
+keeps its last state. On 3.46.1 and 3.55.0, `max(DISTINCT a), n` over the rows (1, 1),
+(3, 2), (1, 3) gives 3 and 3, not 3 and 2.
+`columns_beside_an_aggregate_are_of_its_row` in
+`crates/otf-sqldb-engine/tests/run.rs` holds the case.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using

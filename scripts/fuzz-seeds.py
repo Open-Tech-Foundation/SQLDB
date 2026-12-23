@@ -136,3 +136,14 @@ for number, condition in enumerate(
     ("a = 5", "a IN (6, 4)", "a > 3 AND a <= 6", "id > -1 AND id < 2", "a = 5 AND b IS NULL")
 ):
     seed("run", f"index-{number}", f"SELECT id, a, b FROM t WHERE {condition}".encode())
+for number, query in enumerate(
+    (
+        "SELECT id, a FROM t ORDER BY a DESC, b LIMIT 3 OFFSET 1",
+        "SELECT DISTINCT a, b FROM t ORDER BY id DESC",
+        "SELECT a, count(*), sum(b), group_concat(b, a ORDER BY id DESC) FROM t GROUP BY a"
+        " HAVING max(id) > 1 ORDER BY 2",
+        "SELECT max(a), b, avg(DISTINCT id) FILTER (WHERE a > 3) FROM t",
+        "SELECT min(id) FROM t WHERE a > 4",
+    )
+):
+    seed("run", f"sorted-{number}", query.encode())

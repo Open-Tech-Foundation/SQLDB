@@ -1,14 +1,17 @@
 //! Runs programs.
 
 use std::fmt;
+use std::sync::Arc;
 
 use otf_sqldb_format::{KeyPart, Places, Record};
 use otf_sqldb_storage::{Cursor, Source};
 use otf_sqldb_syntax::Binary;
 
+use crate::aggregate::Groups;
 use crate::error::{Error, ErrorKind, Result, invalid};
 use crate::pattern::{Wildcards, matches, single};
 use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
+use crate::sort::{Row, RowKey, Seen, Sorter, search, size};
 use crate::value::{OwnedValue, arithmetic, joined};
 
 /// The most that a statement may use while it runs.
@@ -69,6 +72,19 @@ struct Scan<'a, S> {
     loaded: bool,
 }
 
+impl<S: Source> Scan<'_, S> {
+    /// To the last entry before the current one, or if it is behind them all, the
+    /// last.
+    fn step_back(&mut self) -> Result<()> {
+        if self.cursor.is_on_entry() {
+            self.cursor.backward()?;
+        } else {
+            self.cursor.last()?;
+        }
+        Ok(())
+    }
+}
+
 /// The rows of a running query.
 pub struct Rows<'a, S> {
     program: &'a Program,
@@ -80,6 +96,9 @@ pub struct Rows<'a, S> {
     registers: Vec<Slot>,
     scans: Vec<Option<Scan<'a, S>>>,
     returns: Vec<Place>,
+    sorters: Vec<Sorter>,
+    sets: Vec<Seen>,
+    groups: Vec<Groups>,
     memory: usize,
     /// All it has done, in instructions.
     steps: u64,
@@ -121,6 +140,9 @@ impl Program {
             registers: vec![Slot::default(); self.registers as usize],
             scans: (0..self.cursors).map(|_| None).collect(),
             returns: Vec::new(),
+            sorters: self.sorters.iter().map(|_| Sorter::default()).collect(),
+            sets: vec![Seen::new(); self.sets.len()],
+            groups: self.groupings.iter().map(|_| Groups::default()).collect(),
             memory: 0,
             steps: 0,
             ask: 0,
@@ -176,6 +198,9 @@ impl<'a, S: Source> Rows<'a, S> {
         self.done = true;
         if !self.advance()? {
             self.scans.clear();
+            self.sorters.clear();
+            self.sets.clear();
+            self.groups.clear();
             return Ok(None);
         }
         self.done = false;
@@ -368,17 +393,25 @@ impl<'a, S: Source> Rows<'a, S> {
                 });
                 Ok(())
             }
-            I::First { cursor, at } => {
+            I::First { cursor, back, at } => {
                 let scan = self.scan(cursor)?;
                 scan.loaded = false;
-                let found = scan.cursor.first()?;
+                let found = if back {
+                    scan.cursor.last()?
+                } else {
+                    scan.cursor.first()?
+                };
                 self.jump_if(!found, at);
                 Ok(())
             }
-            I::Next { cursor, at } => {
+            I::Next { cursor, back, at } => {
                 let scan = self.scan(cursor)?;
                 scan.loaded = false;
-                let found = scan.cursor.forward()?;
+                let found = if back {
+                    scan.cursor.backward()?
+                } else {
+                    scan.cursor.forward()?
+                };
                 self.jump_if(found, at);
                 Ok(())
             }
@@ -437,6 +470,16 @@ impl<'a, S: Source> Rows<'a, S> {
                 self.jump_if(left == Some(0), at);
                 Ok(())
             }
+            I::Sort { .. }
+            | I::SortAdd { .. }
+            | I::SortEnd { .. }
+            | I::SortNext { .. }
+            | I::Seen { .. } => self.order(instruction),
+            I::Group { .. }
+            | I::Step { .. }
+            | I::UnlessKept { .. }
+            | I::Keep { .. }
+            | I::NextGroup { .. } => self.group(instruction),
             I::Row | I::Halt => Err(internal("a step")),
         }
     }
@@ -445,20 +488,33 @@ impl<'a, S: Source> Rows<'a, S> {
     fn look_up(&mut self, instruction: Instruction) -> Result<()> {
         use Instruction as I;
         match instruction {
-            I::SeekRow { cursor, value, at } => {
+            I::SeekRow {
+                cursor,
+                back,
+                value,
+                at,
+            } => {
                 let number = self.integer(value)?;
                 let scan = self.scan(cursor)?;
                 scan.loaded = false;
-                scan.cursor.seek_row(number)?;
+                if !scan.cursor.seek_row(number)? && back {
+                    scan.step_back()?;
+                }
                 let found = scan.cursor.is_on_entry();
                 self.jump_if(!found, at);
                 Ok(())
             }
-            I::PastRow { cursor, value, at } => {
+            I::PastRow {
+                cursor,
+                back,
+                value,
+                at,
+            } => {
                 let most = self.integer(value)?;
                 let number = self.scan(cursor)?.cursor.rowid()?;
                 let number = number.ok_or_else(|| internal("a row without a number"))?;
-                self.jump_if(number > most, at);
+                let past = if back { number < most } else { number > most };
+                self.jump_if(past, at);
                 Ok(())
             }
             I::FindRow { cursor, value } => {
@@ -475,17 +531,22 @@ impl<'a, S: Source> Rows<'a, S> {
             }
             I::Seek {
                 cursor,
+                back,
                 key,
                 after,
                 at,
             } => {
                 self.seek(cursor, key, after)?;
+                if back {
+                    self.scan(cursor)?.step_back()?;
+                }
                 let found = self.scan(cursor)?.cursor.is_on_entry();
                 self.jump_if(!found, at);
                 Ok(())
             }
             I::Past {
                 cursor,
+                back,
                 key,
                 equal,
                 at,
@@ -496,7 +557,8 @@ impl<'a, S: Source> Rows<'a, S> {
                 let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
                 let order = Record::parse(&scan.record).and_then(|record| record.compare(&key));
                 let order = order.map_err(|error| Error::from(ErrorKind::Record(error)))?;
-                self.jump_if(order.is_gt() || (equal && order.is_eq()), at);
+                let past = if back { order.is_lt() } else { order.is_gt() };
+                self.jump_if(past || (equal && order.is_eq()), at);
                 Ok(())
             }
             I::Find { cursor, key } => {
@@ -549,6 +611,148 @@ impl<'a, S: Source> Rows<'a, S> {
             }
             _ => Err(internal("a way to find rows")),
         }
+    }
+
+    /// Copies registers side by side.
+    fn row(&self, first: Register, width: usize) -> Result<Row> {
+        let first = first as usize;
+        let slots = self.registers.get(first..first.saturating_add(width));
+        let slots = slots.ok_or_else(|| internal("a row"))?;
+        Ok(slots.iter().map(|slot| slot.value.clone()).collect())
+    }
+
+    /// Puts a row into registers side by side.
+    fn unpack(&mut self, first: Register, row: impl IntoIterator<Item = OwnedValue>) -> Result<()> {
+        for (to, value) in (first..).zip(row) {
+            let made = value.size();
+            self.put(to, Slot { value, made })?;
+        }
+        Ok(())
+    }
+
+    /// Counts what something holds now and did before as memory.
+    fn holds(&mut self, before: usize, after: usize) -> Result<()> {
+        self.memory = self.memory.saturating_sub(before).saturating_add(after);
+        if self.memory > self.limits.memory {
+            return Err(ErrorKind::Limit("memory").into());
+        }
+        Ok(())
+    }
+
+    /// The instructions that sort rows and leave out equal ones.
+    fn order(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        let program = self.program;
+        let (I::Sort { sorter, .. }
+        | I::SortAdd { sorter, .. }
+        | I::SortEnd { sorter }
+        | I::SortNext { sorter, .. }) = instruction
+        else {
+            let I::Seen { set, first, at } = instruction else {
+                return Err(internal("a way to order rows"));
+            };
+            let orders = program.sets.get(set as usize);
+            let orders = Arc::clone(orders.ok_or_else(|| internal("a set"))?);
+            let row = self.row(first, orders.len())?;
+            let count = self.sets.get(set as usize).map_or(0, Seen::len);
+            self.spend(search(&row, count))?;
+            let taken = size(&row);
+            let seen = self.sets.get_mut(set as usize);
+            let seen = seen.ok_or_else(|| internal("a set"))?;
+            if seen.insert(RowKey { row, orders }) {
+                return self.holds(0, taken);
+            }
+            self.at = at;
+            return Ok(());
+        };
+        let sorting = program.sorters.get(sorter as usize);
+        let sorting = sorting.ok_or_else(|| internal("a sorter"))?;
+        // Taken out, so that it can count its work.
+        let place = self.sorters.get_mut(sorter as usize);
+        let mut own = std::mem::take(place.ok_or_else(|| internal("a sorter"))?);
+        let before = own.held();
+        match instruction {
+            I::Sort { limit, offset, .. } => {
+                let most = match limit {
+                    Some(limit) => {
+                        let offset = offset.map_or(Ok(0), |offset| self.integer(offset))?.max(0);
+                        let limit = self.integer(limit)?;
+                        // Below 0 there is none.
+                        let most = (limit >= 0).then(|| limit.saturating_add(offset));
+                        most.and_then(|most| usize::try_from(most).ok())
+                    }
+                    None => None,
+                };
+                own = Sorter::new(most);
+            }
+            I::SortAdd { first, .. } => {
+                let row = self.row(first, sorting.width as usize)?;
+                own.add(row, sorting, |bytes| self.spend(bytes))?;
+            }
+            I::SortEnd { .. } => own.finish(sorting, |bytes| self.spend(bytes))?,
+            I::SortNext { first, at, .. } => {
+                if let Some(row) = own.next() {
+                    self.unpack(first, row)?;
+                    self.at = at;
+                }
+            }
+            _ => return Err(internal("a way to order rows")),
+        }
+        let after = own.held();
+        if let Some(place) = self.sorters.get_mut(sorter as usize) {
+            *place = own;
+        }
+        self.holds(before, after)
+    }
+
+    /// The instructions about groups of rows.
+    fn group(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        let (I::Group { grouping, .. }
+        | I::Step { grouping, .. }
+        | I::UnlessKept { grouping, .. }
+        | I::Keep { grouping, .. }
+        | I::NextGroup { grouping, .. }) = instruction
+        else {
+            return Err(internal("a step with groups"));
+        };
+        let program = self.program;
+        let longest = self.limits.length;
+        let of = program.groupings.get(grouping as usize);
+        let of = of.ok_or_else(|| internal("groups"))?;
+        let place = self.groups.get_mut(grouping as usize);
+        let mut own = std::mem::take(place.ok_or_else(|| internal("groups"))?);
+        let before = own.held();
+        match instruction {
+            I::Group { first, .. } => {
+                let row = self.row(first, of.keys.len())?;
+                own.enter(of, row, |bytes| self.spend(bytes))?;
+            }
+            I::Step {
+                aggregate, first, ..
+            } => {
+                let aggregate = aggregate as usize;
+                let width = of.aggregates.get(aggregate).map_or(0, |of| of.width());
+                let row = self.row(first, width)?;
+                if !own.step(of, aggregate, &row, longest, |bytes| self.spend(bytes))? {
+                    return Err(internal("an aggregate"));
+                }
+            }
+            I::UnlessKept { at, .. } => self.jump_if(!own.keeps(), at),
+            I::Keep { first, .. } => own.keep(self.row(first, of.kept as usize)?),
+            I::NextGroup { first, at, .. } => {
+                if let Some(row) = own.next(of, longest, |bytes| self.spend(bytes))? {
+                    self.unpack(first, row)?;
+                    self.at = at;
+                }
+            }
+            _ => return Err(internal("a step with groups")),
+        }
+        let after = own.held();
+        if let Some(place) = self.groups.get_mut(grouping as usize) {
+            *place = own;
+        }
+        self.holds(before, after)
     }
 
     fn integer(&self, register: Register) -> Result<i64> {

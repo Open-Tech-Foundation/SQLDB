@@ -267,7 +267,7 @@ impl OwnedValue {
         }
     }
 
-    fn real(value: f64) -> Self {
+    pub(crate) fn real(value: f64) -> Self {
         if value.is_nan() {
             Self::Null
         } else {
@@ -301,6 +301,16 @@ impl OwnedValue {
             Self::Integer(value) => *value,
             Self::Real(value) => truncated(*value),
             Self::Text(bytes) | Self::Blob(bytes) => scan_integer(bytes).0,
+        }
+    }
+
+    /// The real it starts with.
+    pub(crate) fn as_real(&self) -> f64 {
+        match self {
+            Self::Null => 0.0,
+            Self::Integer(value) => real_of(*value),
+            Self::Real(value) => *value,
+            Self::Text(bytes) | Self::Blob(bytes) => Scanned::of(bytes).value,
         }
     }
 
@@ -539,14 +549,8 @@ pub(crate) fn arithmetic(operator: Binary, left: &OwnedValue, right: &OwnedValue
             return OwnedValue::Integer(exact);
         }
     }
-    // A text is read again, as a real: `-0` keeps its sign.
-    let real = |value: &OwnedValue| match value {
-        OwnedValue::Null => 0.0,
-        OwnedValue::Integer(value) => real_of(*value),
-        OwnedValue::Real(value) => *value,
-        OwnedValue::Text(bytes) | OwnedValue::Blob(bytes) => Scanned::of(bytes).value,
-    };
-    let (a, b) = (real(left), real(right));
+    // A text is read again: `-0` keeps its sign.
+    let (a, b) = (left.as_real(), right.as_real());
     OwnedValue::real(match operator {
         Binary::Add => a + b,
         Binary::Subtract => a - b,

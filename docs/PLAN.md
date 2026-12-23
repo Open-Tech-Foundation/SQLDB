@@ -68,7 +68,7 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] A basic planner: rows by number, by key and in an index, for `=`, `IN`, `IS`
   and ranges
 - [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints
-- [ ] Sorting, `DISTINCT`, aggregates, with the order of an index where it serves
+- [x] Sorting, `DISTINCT`, aggregates, with the order of an index where it serves
 - [ ] Joins, subqueries
 - [ ] Core and date functions; schema pragmas
 - [ ] The rest of `integrity_check`, which needs the schema's SQL

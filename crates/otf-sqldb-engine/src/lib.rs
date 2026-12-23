@@ -9,6 +9,7 @@
 
 mod access;
 mod affinity;
+mod aggregate;
 mod compile;
 mod error;
 mod functions;
@@ -19,6 +20,7 @@ mod program;
 mod resolve;
 mod resolved;
 mod schema;
+mod sort;
 mod table;
 mod value;
 

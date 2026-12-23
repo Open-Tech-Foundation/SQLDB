@@ -10,7 +10,8 @@ use otf_sqldb_syntax::Binary;
 
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result};
-use crate::resolved::{Comparison, Expr, ExprId, Resolved, Source, SourceId, collation};
+use crate::resolved::{Comparison, Expr, ExprId, Resolved, SourceId, collation};
+use crate::sort::SortOrder;
 use crate::table::{Index, Indexed, Origin, Table};
 
 /// What the planner may do. All of it changes only how fast a result is found, so
@@ -38,6 +39,10 @@ pub(crate) struct Access<'a> {
     /// The least and the greatest value of the part after them.
     pub low: Option<Edge>,
     pub high: Option<Edge>,
+    /// Whether the rows come in the order that was wanted, and for that from the last
+    /// to the first.
+    pub sorted: bool,
+    pub back: bool,
 }
 
 /// What a part of a key must equal.
@@ -97,15 +102,73 @@ const SEEK: u64 = 8;
 /// What a row found through an index costs, with the way to it in the table.
 const THROUGH: u64 = 3;
 
-/// Chooses how to find the rows of a source for which `filter` is true.
+/// What sorting a row costs.
+const SORT: u64 = 4;
+
+/// The order that rows should come in, by columns of one table.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Wanted {
+    target: Target,
+    order: SortOrder,
+}
+
+/// What of an `ORDER BY` an index can do, or `None` if it holds more than columns of
+/// this table.
+pub(crate) fn wanted(
+    resolved: &Resolved,
+    source: SourceId,
+    table: &Table,
+    order_by: &[(ExprId, SortOrder)],
+) -> Option<Vec<Wanted>> {
+    let mut wanted = Vec::new();
+    for (expr, order) in order_by {
+        if constant(resolved, *expr) {
+            continue;
+        }
+        let target = target(resolved, source, table, *expr)?;
+        wanted.push(Wanted {
+            target,
+            order: *order,
+        });
+    }
+    Some(wanted)
+}
+
+/// A part of a key.
+#[derive(Clone, Copy)]
+struct Part {
+    target: Target,
+    /// `None` for one that is not known.
+    collation: Option<Collation>,
+    descending: bool,
+}
+
+/// An index, or the table itself, and what is asked of it.
+struct Candidate<'c, 'a> {
+    index: Option<usize>,
+    parts: &'c [Part],
+    /// How many of the parts are there only once.
+    unique: Option<usize>,
+    /// What a row costs.
+    each: u64,
+    /// Whether to use it even if it finds no fewer rows.
+    whole: bool,
+    terms: &'c [Term<'a>],
+    table: &'c Table,
+    wanted: Option<&'c [Wanted]>,
+}
+
+/// Chooses how to find the rows of a source for which `filter` is true. If `wanted`
+/// says so, they should come in that order.
 pub(crate) fn choose<'a>(
     resolved: &'a Resolved,
     id: SourceId,
-    source: &Source,
     table: &Table,
     filter: Option<ExprId>,
+    wanted: Option<&[Wanted]>,
     planner: Planner,
 ) -> Result<Access<'a>> {
+    let source = resolved.source(id);
     let forced = source.indexed.flatten();
     if let Some(index) = forced.and_then(|place| table.indexes.get(place))
         && index.filter.is_some()
@@ -116,18 +179,26 @@ pub(crate) fn choose<'a>(
         Some(filter) if planner.lookups => terms(resolved, id, table, filter)?,
         _ => Vec::new(),
     };
-    let mut best = (
-        ROWS,
-        Access {
-            index: forced,
-            ..Access::default()
-        },
-    );
-    if forced.is_some() {
-        best.0 = u64::MAX;
-    } else if !table.without_rowid() {
-        let parts = [(Target::Rowid, Some(Collation::Binary))];
-        consider(&mut best, &terms, table, None, &parts, (Some(1), 1));
+    let wanted = wanted.filter(|_| planner.lookups);
+    let mut best = None;
+    if forced.is_none() && !table.without_rowid() {
+        consider(
+            &mut best,
+            &Candidate {
+                index: None,
+                parts: &[Part {
+                    target: Target::Rowid,
+                    collation: Some(Collation::Binary),
+                    descending: false,
+                }],
+                unique: Some(1),
+                each: 1,
+                whole: true,
+                terms: &terms,
+                table,
+                wanted,
+            },
+        );
     }
     for (place, index) in table.indexes.iter().enumerate() {
         let own = is_table(table, index);
@@ -154,21 +225,29 @@ pub(crate) fn choose<'a>(
                     Indexed::Expr(_) => return None,
                 };
                 let name = part.collation.as_deref();
-                Some((target, name.map_or(Some(Collation::Binary), collation)))
+                Some(Part {
+                    target,
+                    collation: name.map_or(Some(Collation::Binary), collation),
+                    descending: part.descending,
+                })
             })
             .collect();
-        let unique = index.unique.then_some(index.key);
-        let each = if own { 1 } else { THROUGH };
         consider(
             &mut best,
-            &terms,
-            table,
-            Some(place),
-            &parts,
-            (unique, each),
+            &Candidate {
+                index: Some(place),
+                parts: &parts,
+                unique: index.unique.then_some(index.key),
+                each: if own { 1 } else { THROUGH },
+                whole: own || forced.is_some(),
+                terms: &terms,
+                table,
+                wanted,
+            },
         );
     }
-    Ok(best.1)
+    best.map(|(_, access)| access)
+        .ok_or_else(|| ErrorKind::Internal("a table without a way to it".into()).into())
 }
 
 /// Whether an index is the table itself: the key of one `WITHOUT ROWID`.
@@ -177,23 +256,16 @@ pub(crate) fn is_table(table: &Table, index: &Index) -> bool {
 }
 
 /// Tries each way to use an index, and keeps the cheapest.
-fn consider<'a>(
-    best: &mut (u64, Access<'a>),
-    terms: &[Term<'a>],
-    table: &Table,
-    index: Option<usize>,
-    parts: &[(Target, Option<Collation>)],
-    (unique, each): (Option<usize>, u64),
-) {
+fn consider<'a>(best: &mut Option<(u64, Access<'a>)>, from: &Candidate<'_, 'a>) {
     let mut equal: Vec<Equal<'a>> = Vec::new();
     // How often it goes to another place, and whether a `NULL` may be looked for.
     let (mut seeks, mut nulls) = (1_u64, false);
-    for depth in 0..=parts.len() {
-        let part = parts.get(depth).copied();
+    for depth in 0..=from.parts.len() {
+        let part = from.parts.get(depth).copied();
         let fitting = || {
-            terms
+            from.terms
                 .iter()
-                .filter(move |term| part.is_some_and(|part| term.fits(part, table)))
+                .filter(move |term| part.is_some_and(|part| term.fits(part, from.table)))
                 .map(|term| term.test)
         };
         let low = fitting().find_map(|test| match test {
@@ -205,7 +277,7 @@ fn consider<'a>(
             _ => None,
         });
         // For each place, without knowing the data.
-        let rows = if unique.is_some_and(|key| depth >= key) && !nulls {
+        let rows = if from.unique.is_some_and(|key| depth >= key) && !nulls {
             1
         } else if depth == 0 {
             ROWS
@@ -217,16 +289,27 @@ fn consider<'a>(
             (Some(_), Some(_)) => rows / 16,
             _ => rows / 4,
         };
+        let back = from.wanted.and_then(|wanted| from.sorted(&equal, wanted));
+        let each = if from.wanted.is_none() || back.is_some() {
+            from.each
+        } else {
+            from.each.saturating_add(SORT)
+        };
         let cost = rows.max(1).saturating_mul(each).saturating_add(SEEK);
         let cost = cost.saturating_mul(seeks);
-        if (depth > 0 || low.is_some() || high.is_some()) && cost < best.0 {
+        let narrows = depth > 0 || low.is_some() || high.is_some();
+        let serves = from.wanted.is_some_and(|wanted| !wanted.is_empty()) && back.is_some();
+        let better = best.as_ref().is_none_or(|(least, _)| cost < *least);
+        if (narrows || serves || from.whole) && better {
             let access = Access {
-                index,
+                index: from.index,
                 equal: equal.clone(),
                 low,
                 high,
+                sorted: back.is_some(),
+                back: back == Some(true),
             };
-            *best = (cost, access);
+            *best = Some((cost, access));
         }
         let mut choices: Vec<_> = fitting()
             .filter_map(|test| match test {
@@ -245,6 +328,56 @@ fn consider<'a>(
     }
 }
 
+impl Candidate<'_, '_> {
+    /// Whether the entries whose first parts equal these come in the order that is
+    /// wanted, and if so, whether backwards.
+    fn sorted(&self, equal: &[Equal<'_>], wanted: &[Wanted]) -> Option<bool> {
+        if wanted.is_empty() {
+            return Some(false);
+        }
+        if equal.iter().any(|equal| matches!(equal, Equal::Any { .. })) {
+            // These are found one after the other.
+            return None;
+        }
+        let nulls =
+            |equal: &Equal<'_>| matches!(equal, Equal::Null | Equal::One { nulls: true, .. });
+        if self.unique.is_some_and(|key| equal.len() >= key) && !equal.iter().any(nulls) {
+            // At most one row.
+            return Some(false);
+        }
+        let same = |part: &Part, wanted: &Wanted| {
+            part.target == wanted.target
+                && (part.target == Target::Rowid || part.collation == Some(wanted.order.collation))
+        };
+        let (known, rest) = self.parts.split_at_checked(equal.len())?;
+        let mut rest = rest.iter();
+        let mut back = None;
+        for wanted in wanted {
+            if known.iter().any(|part| same(part, wanted)) {
+                continue;
+            }
+            let Some(part) = rest.next() else {
+                // No two rows have the same whole key of a table.
+                let all = self.unique.is_some_and(|key| self.parts.len() >= key);
+                return (self.each == 1 && all).then_some(back.unwrap_or(false));
+            };
+            let order = wanted.order;
+            // An index has `NULL` before all else.
+            if !same(part, wanted) || order.nulls_first == order.descending {
+                return None;
+            }
+            let turned = part.descending != order.descending;
+            if *back.get_or_insert(turned) != turned {
+                return None;
+            }
+            if part.target == Target::Rowid {
+                break;
+            }
+        }
+        Some(back.unwrap_or(false))
+    }
+}
+
 impl Equal<'_> {
     fn count(&self) -> u64 {
         match self {
@@ -256,7 +389,8 @@ impl Equal<'_> {
 
 impl Term<'_> {
     /// Whether the order of a part of an index is that of the comparison.
-    fn fits(&self, (target, order): (Target, Option<Collation>), table: &Table) -> bool {
+    fn fits(&self, part: Part, table: &Table) -> bool {
+        let target = part.target;
         if self.target != target {
             return false;
         }
@@ -277,18 +411,18 @@ impl Term<'_> {
             Some(Affinity::Text) => own == Affinity::Text,
             Some(_) => !matches!(own, Affinity::Text | Affinity::Blob),
         };
-        kept && (target == Target::Rowid || order == Some(how.collation))
+        kept && (target == Target::Rowid || part.collation == Some(how.collation))
     }
 }
 
-/// The conditions on single columns that `filter` cannot be true without.
-fn terms<'a>(
-    resolved: &'a Resolved,
+/// The column of a table that an expression is.
+fn target(
+    resolved: &Resolved,
     source: SourceId,
     table: &Table,
-    filter: ExprId,
-) -> Result<Vec<Term<'a>>> {
-    let target = |mut expr: ExprId| loop {
+    mut expr: ExprId,
+) -> Option<Target> {
+    loop {
         expr = match resolved.expr(expr) {
             Expr::Collate(inner, _) => *inner,
             Expr::Rowid(of) if *of == source => return Some(Target::Rowid),
@@ -301,7 +435,17 @@ fn terms<'a>(
             }
             _ => return None,
         }
-    };
+    }
+}
+
+/// The conditions on single columns that `filter` cannot be true without.
+fn terms<'a>(
+    resolved: &'a Resolved,
+    source: SourceId,
+    table: &Table,
+    filter: ExprId,
+) -> Result<Vec<Term<'a>>> {
+    let target = |expr| target(resolved, source, table, expr);
     let comparison = |left, right| -> Result<Option<Comparison>> {
         if resolved.width(left) != 1 || resolved.width(right) != 1 {
             return Ok(None);

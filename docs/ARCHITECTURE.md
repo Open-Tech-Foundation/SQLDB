@@ -280,6 +280,9 @@ read, and shown as it was written.
 - *So far* (`access.rs`): one table, by row number or in one index, chosen by fixed
   guesses of how many rows a condition leaves. Not yet partial indexes, those on
   expressions, or covering ones.
+- *Order:* an index that gives the order of `ORDER BY`, from either end, or the row
+  of a lone `min` or `max`, counts as cheaper by what sorting costs. `GROUP BY` and
+  `DISTINCT` do not use an index's order yet.
 - *The whole condition is still asked of each row found*, so a lookup can only leave
   rows out by mistake, never add any. An index is used only where its order is that
   of the comparison: the same collation, and values that the comparison would not
@@ -294,6 +297,11 @@ instruction counts as work, and a long value as more, so that limits and cancell
 need no points of their own. A generated column is a routine too, called where it is
 used and done once for each row. Subqueries and
 triggers are routines with an explicit stack, so depth is a counter.
+
+**Sort and group** (`sort.rs`, `aggregate.rs`). Rows are sorted in small runs that are
+merged step by step, so that a sort can be stopped, and equal rows keep their order.
+With `LIMIT`, no more rows are kept than it and `OFFSET` need. Groups are kept by key
+in a tree, with what each aggregate knows so far. All of it counts as memory.
 
 **Rows** are written straight into the host's buffer, encoded once, in whatever format
 the host's writer uses.

@@ -372,10 +372,12 @@ fn a_program_has_a_largest_size() {
 fn what_is_missing_is_named() {
     let (_, schema) = numbers(1);
     for (sql, what) in [
-        ("SELECT a FROM t ORDER BY a", "ORDER BY"),
-        ("SELECT DISTINCT a FROM t", "DISTINCT"),
-        ("SELECT count(*) FROM t", "aggregates"),
-        ("SELECT 1 FROM t GROUP BY a", "GROUP BY"),
+        (
+            "SELECT json_group_array(a) FROM t",
+            "the function json_group_array()",
+        ),
+        ("SELECT count(*) FROM t, t AS u", "joins"),
+        ("SELECT 1 UNION SELECT 2 ORDER BY 1", "UNION"),
         ("SELECT row_number() OVER () FROM t", "window functions"),
         ("SELECT 1 FROM t, t AS u", "joins"),
         ("SELECT 1 FROM (SELECT 1)", "subqueries"),
@@ -621,4 +623,290 @@ fn a_short_row_of_a_table_that_is_an_index_is_found() {
     let plan = program(&schema, sql).unwrap();
     assert_eq!(plan.plan(), ["SEARCH t USING PRIMARY KEY (a=?)"]);
     assert_eq!(all(&(reader, schema), sql), ["1 5"]);
+}
+
+fn plan(schema: &Schema, sql: &str) -> String {
+    program(schema, sql).unwrap().plan().join("; ")
+}
+
+#[test]
+fn an_index_gives_the_order_if_it_can() {
+    let database = indexed(300);
+    let sort = "USE TEMP B-TREE FOR ORDER BY";
+    for (sql, sorted) in [
+        ("SELECT id FROM t ORDER BY id", false),
+        ("SELECT id FROM t ORDER BY id DESC", false),
+        ("SELECT id FROM t ORDER BY rowid DESC, a", false),
+        ("SELECT id FROM t ORDER BY 7 + 0, id", false),
+        (
+            "SELECT id FROM t WHERE id > 20 ORDER BY id DESC LIMIT 3",
+            false,
+        ),
+        ("SELECT id FROM t ORDER BY id NULLS LAST", true),
+        ("SELECT id FROM t ORDER BY id + 1", true),
+        ("SELECT id FROM t WHERE id IN (5, 3, 9) ORDER BY id", true),
+        ("SELECT id FROM t UNION ALL SELECT 1 ORDER BY 1", true),
+    ] {
+        let found = plan(&database.1, sql);
+        assert_eq!(found.contains(sort), sorted, "{sql}: {found}");
+    }
+    let last = all(
+        &database,
+        "SELECT id FROM t WHERE id > 20 ORDER BY id DESC LIMIT 3",
+    );
+    assert_eq!(last, ["300", "299", "298"]);
+    let some = all(&database, "SELECT id FROM t WHERE id < 5 ORDER BY id DESC");
+    assert_eq!(some, ["4", "3", "2", "1"]);
+    let some = all(
+        &database,
+        "SELECT id FROM t WHERE id IN (5, 3, 9) ORDER BY id DESC",
+    );
+    assert_eq!(some, ["9", "5", "3"]);
+}
+
+#[test]
+fn the_first_rows_in_order_need_little_work_and_memory() {
+    let database = numbers(20_000);
+    let few = |steps, memory| RunLimits {
+        steps,
+        memory,
+        ..RunLimits::default()
+    };
+    let rows = |sql, limits| run(&database, sql, limits);
+    // The greatest key is at the end of the table.
+    let little = few(Some(2000), 1 << 20);
+    assert_eq!(rows("SELECT max(rowid) FROM t", little).unwrap(), ["20000"]);
+    let last = "SELECT rowid FROM t ORDER BY rowid DESC LIMIT 2";
+    assert_eq!(rows(last, little).unwrap(), ["20000", "19999"]);
+    // To sort all needs more than that, to sort for the first ones does not.
+    let little = few(None, 200_000);
+    let error = rows("SELECT a FROM t ORDER BY -a", little).unwrap_err();
+    assert_eq!(error.to_string(), "over the limit: memory");
+    let first = "SELECT rowid FROM t ORDER BY -rowid LIMIT 2 OFFSET 1";
+    assert_eq!(rows(first, little).unwrap(), ["19999", "19998"]);
+}
+
+#[test]
+fn what_is_sorted_or_grouped_counts_as_memory() {
+    let database = numbers(20_000);
+    let little = RunLimits {
+        memory: 200_000,
+        ..RunLimits::default()
+    };
+    for sql in [
+        "SELECT DISTINCT rowid FROM t",
+        "SELECT count(*) FROM t GROUP BY rowid",
+        "SELECT count(DISTINCT rowid) FROM t",
+        "SELECT group_concat(rowid, '------------') FROM t",
+        "SELECT group_concat(rowid, '' ORDER BY -rowid) FROM t",
+    ] {
+        let error = run(&database, sql, little).unwrap_err();
+        assert_eq!(error.to_string(), "over the limit: memory", "{sql}");
+        run(&database, sql, RunLimits::default()).unwrap();
+    }
+    // Many groups, one after the other in what they need, are few at once.
+    let sql = "SELECT count(*), sum(rowid) FROM t GROUP BY rowid % 10";
+    assert_eq!(run(&database, sql, little).unwrap().len(), 10);
+}
+
+#[test]
+fn a_long_text_of_a_group_is_over_the_limit() {
+    let database = numbers(1000);
+    let limits = |length| RunLimits {
+        length,
+        ..RunLimits::default()
+    };
+    // 1000 of one letter, and what is between them.
+    let sql = "SELECT group_concat('x', '') FROM t";
+    let [text] = &run(&database, sql, limits(1000)).unwrap()[..] else {
+        panic!("not one row");
+    };
+    assert_eq!(text.matches('x').count(), 1000);
+    let error = run(&database, sql, limits(999)).unwrap_err();
+    assert_eq!(error.to_string(), "over the limit: the bytes of a value");
+}
+
+#[test]
+fn a_sort_is_stopped_by_its_steps() {
+    let database = numbers(5000);
+    for sql in [
+        "SELECT rowid FROM t ORDER BY -rowid",
+        "SELECT group_concat(rowid ORDER BY -rowid) FROM t",
+        "SELECT DISTINCT rowid FROM t",
+        "SELECT 1 FROM t GROUP BY rowid",
+    ] {
+        // Reading the rows alone takes less.
+        let limits = RunLimits {
+            steps: Some(40_000),
+            ..RunLimits::default()
+        };
+        let error = run(&database, sql, limits).unwrap_err();
+        assert!(
+            error.to_string().starts_with("over the limit"),
+            "{sql}: {error}"
+        );
+    }
+}
+
+#[test]
+fn without_rows_there_is_one_group_or_none() {
+    let database = numbers(0);
+    let sql = "SELECT count(*), count(a), sum(a), total(a), avg(a), min(a), max(a), \
+               group_concat(a), a FROM t";
+    let one = all(&database, sql);
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert!(all(&database, "SELECT count(*) FROM t GROUP BY a").is_empty());
+    assert!(all(&database, "SELECT count(*) FROM t HAVING count(*) > 0").is_empty());
+    assert_eq!(all(&database, "SELECT count(*)"), ["1"]);
+    assert!(all(&database, "SELECT a FROM t ORDER BY a").is_empty());
+}
+
+#[test]
+fn sums_are_exact_while_they_can_be() {
+    let database = numbers(3);
+    let sum = |function: &str, [one, two, three]: [&str; 3]| {
+        let sql = format!(
+            "SELECT {function}(CASE rowid WHEN 1 THEN {one} WHEN 2 THEN {two} ELSE {three} END) FROM t"
+        );
+        run(&database, &sql, RunLimits::default()).map(|rows| rows.concat())
+    };
+    let most = "9223372036854775807";
+    let error = sum("sum", [most, "1", "1"]).unwrap_err();
+    assert_eq!(error.to_string(), "integer overflow");
+    for (function, values, result) in [
+        ("sum", [most, "-1", "1"], most),
+        // One real makes all of it one.
+        ("sum", [most, "1", "0.5"], "9.223372036854776e18"),
+        ("total", [most, "1", "1"], "9.223372036854776e18"),
+        // An integer that no real is.
+        (
+            "sum",
+            ["9007199254740993", "0.5", "-9007199254740992"],
+            "1.5",
+        ),
+        (
+            "sum",
+            ["0.5", "9007199254740993", "-9007199254740992"],
+            "1.5",
+        ),
+        // What is lost on the way comes back.
+        ("sum", ["1e100", "1.0", "-1e100"], "1.0"),
+        ("avg", ["1e100", "3.0", "-1e100"], "1.0"),
+        ("sum", ["9e999", "1", "1"], "inf"),
+        ("sum", ["'2'", "'3x'", "NULL"], "5.0"),
+        ("sum", ["'2'", "'3'", "NULL"], "5"),
+        ("avg", ["1", "2", "NULL"], "1.5"),
+    ] {
+        assert_eq!(
+            sum(function, values).unwrap(),
+            result,
+            "{function} {values:?}"
+        );
+    }
+}
+
+#[test]
+fn columns_beside_an_aggregate_are_of_its_row() {
+    let database = numbers(5);
+    // 1, 3, 1, NULL and 3
+    let value = "CASE rowid WHEN 1 THEN 1 WHEN 2 THEN 3 WHEN 3 THEN 1 WHEN 5 THEN 3 END";
+    for (sql, row) in [
+        (format!("max({value}), rowid"), "3 2"),
+        (format!("min({value}), rowid"), "1 1"),
+        // Not a row with 1, as SQLite says.
+        (format!("max(DISTINCT {value}), rowid"), "3 2"),
+        // Of two the last decides.
+        (format!("max({value}), min(-rowid), rowid"), "3 -5 5"),
+        (format!("min(-rowid), max({value}), rowid"), "-5 3 2"),
+        // Without a value each row is as good.
+        ("max(NULL), rowid".to_owned(), "NULL 5"),
+        ("count(*), rowid".to_owned(), "5 1"),
+    ] {
+        let found = all(&database, &format!("SELECT {sql} FROM t"));
+        assert_eq!(found, [row], "{sql}");
+    }
+}
+
+#[test]
+fn texts_of_a_group_are_joined() {
+    let database = numbers(4);
+    for (call, text) in [
+        ("group_concat(rowid)", "1,2,3,4"),
+        ("group_concat(rowid, '-')", "1-2-3-4"),
+        ("group_concat(rowid, rowid)", "1223344"),
+        ("group_concat(rowid, NULL)", "1234"),
+        (
+            "group_concat(CASE WHEN rowid > 1 THEN rowid END, '-')",
+            "2-3-4",
+        ),
+        (
+            "string_agg(rowid, '-' ORDER BY rowid % 2, -rowid)",
+            "4-2-3-1",
+        ),
+        ("group_concat(DISTINCT rowid % 3)", "1,2,0"),
+        ("group_concat(rowid) FILTER (WHERE rowid <> 2)", "1,3,4"),
+    ] {
+        let found = all(&database, &format!("SELECT {call} FROM t"));
+        assert_eq!(found, [text], "{call}");
+    }
+}
+
+#[test]
+fn an_order_that_an_index_only_seems_to_have_is_sorted() {
+    let database = indexed(40);
+    let sort = "USE TEMP B-TREE FOR ORDER BY";
+    for (sql, sorted) in [
+        (
+            "SELECT id FROM t WHERE b = 9 ORDER BY c COLLATE nocase DESC",
+            false,
+        ),
+        (
+            "SELECT id FROM t WHERE b = 9 ORDER BY c COLLATE nocase",
+            false,
+        ),
+        ("SELECT id FROM t WHERE b = 9 ORDER BY c DESC", true),
+        (
+            "SELECT id FROM t WHERE b = 9 ORDER BY b, c COLLATE nocase DESC",
+            false,
+        ),
+        (
+            "SELECT id FROM t WHERE b > 9 ORDER BY b, c COLLATE nocase",
+            true,
+        ),
+        (
+            "SELECT id FROM t WHERE b > 9 ORDER BY b DESC, c COLLATE nocase",
+            false,
+        ),
+        ("SELECT id FROM t WHERE a = 9 ORDER BY a, b", false),
+    ] {
+        let found = plan(&database.1, sql);
+        assert_eq!(found.contains(sort), sorted, "{sql}: {found}");
+    }
+    let rows = |sql| all(&database, sql).join(" ");
+    assert_eq!(
+        rows("SELECT id FROM t WHERE b = 9 ORDER BY c COLLATE nocase"),
+        "18 19"
+    );
+    assert_eq!(
+        rows("SELECT id FROM t WHERE b > 17 AND b < 20 ORDER BY b DESC, c COLLATE nocase"),
+        "38 39 36 37"
+    );
+    assert_eq!(
+        rows("SELECT id FROM t WHERE b >= 18 AND b <= 19 ORDER BY b, c COLLATE nocase DESC"),
+        "37 36 39 38"
+    );
+    // The least value is not in the first entries, which are `NULL`.
+    assert_eq!(rows("SELECT min(d), count(*) FROM t"), "NULL 40");
+    assert_eq!(rows("SELECT min(d), id FROM t"), "NULL 40");
+    let least = "SELECT min(CASE WHEN a > 3 THEN a END), id FROM t";
+    assert_eq!(rows(least), "4 4");
+}
+
+#[test]
+fn equal_rows_are_left_out_before_they_are_counted() {
+    let database = numbers(9);
+    let sql = "SELECT DISTINCT rowid % 3 FROM t LIMIT 9 OFFSET 1";
+    assert_eq!(all(&database, sql), ["2", "0"]);
+    let sql = "SELECT DISTINCT rowid % 3 AS m FROM t ORDER BY m LIMIT 1 OFFSET 2";
+    assert_eq!(all(&database, sql), ["2"]);
 }
