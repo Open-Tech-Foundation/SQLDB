@@ -2,6 +2,6 @@
 
 The query engine of SQLDB: schema, planner, execution, functions and extension traits.
 
-**Design stage: this crate is empty so far.**
+**Early: so far it reads the schema of a database.**
 
 Part of [SQLDB](https://github.com/Open-Tech-Foundation/SQLDB), an [Open Tech Foundation](https://opentechf.org/) project. Licensed under Apache-2.0.

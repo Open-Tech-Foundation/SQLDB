@@ -32,6 +32,7 @@ authors = ["Open Tech Foundation <https://opentechf.org> and its contributors"]
 [workspace.dependencies]
 otf-sqldb-format = { version = "0.0.0", path = "crates/otf-sqldb-format" }
 otf-sqldb-storage = { version = "0.0.0", path = "crates/otf-sqldb-storage" }
+otf-sqldb-syntax = { version = "0.0.0", path = "crates/otf-sqldb-syntax" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

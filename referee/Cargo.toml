@@ -22,6 +22,7 @@ path = "src/main.rs"
 [dependencies]
 otf-sqldb-sim = { path = "../crates/otf-sqldb-sim" }
 # Its reading of real files is compared with SQLite's.
+otf-sqldb-engine = { path = "../crates/otf-sqldb-engine" }
 otf-sqldb-format = { path = "../crates/otf-sqldb-format" }
 otf-sqldb-os = { path = "../crates/otf-sqldb-os" }
 otf-sqldb-storage = { path = "../crates/otf-sqldb-storage" }

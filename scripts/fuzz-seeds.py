@@ -109,3 +109,15 @@ statements = pathlib.Path(__file__).parent.parent / "referee/src/syntax.sql"
 for number, line in enumerate(statements.read_text().splitlines()):
     seed("sql", str(number), line.encode())
 seed("sql", "generated-twice", b"CREATE TABLE n (a, e AS (0)AS (1), f text AS (2))")
+
+SCHEMAS = [
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT COLLATE nocase UNIQUE, c AS (b) STORED)\n"
+    "CREATE UNIQUE INDEX i ON t(c DESC, b COLLATE rtrim, a + 1) WHERE a > 1\n"
+    "CREATE VIEW v(x) AS SELECT a FROM t\nCREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END",
+    "CREATE TABLE w(a, b DEFAULT (1 + 2), c REFERENCES w(a) ON DELETE CASCADE, UNIQUE (b, a),"
+    " PRIMARY KEY (b DESC, b, a COLLATE nocase)) WITHOUT ROWID\nCREATE INDEX i ON w(c)",
+    "CREATE TABLE s(a INT PRIMARY KEY, b ANY, c TEXT CHECK (c > 1), UNIQUE (c)) STRICT\n"
+    "CREATE VIRTUAL TABLE f USING fts5(a, b)",
+]
+for number, text in enumerate(SCHEMAS):
+    seed("schema", str(number), text.encode())
