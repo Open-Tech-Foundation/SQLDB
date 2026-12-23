@@ -1,4 +1,4 @@
-//! Queries of one table, from the text to the rows. What SQLite answers is compared
+//! Queries, from the text to the rows. What SQLite answers is compared
 //! in `referee/tests/results.rs`.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
@@ -376,14 +376,11 @@ fn what_is_missing_is_named() {
             "SELECT json_group_array(a) FROM t",
             "the function json_group_array()",
         ),
-        ("SELECT count(*) FROM t, t AS u", "joins"),
-        ("SELECT 1 UNION SELECT 2 ORDER BY 1", "UNION"),
         ("SELECT row_number() OVER () FROM t", "window functions"),
-        ("SELECT 1 FROM t, t AS u", "joins"),
-        ("SELECT 1 FROM (SELECT 1)", "subqueries"),
-        ("SELECT EXISTS (SELECT 1)", "subqueries"),
-        ("SELECT (1, 2) = (1, 2)", "row values"),
-        ("SELECT 1 UNION SELECT 2", "UNION"),
+        (
+            "SELECT (SELECT sum(a) OVER () FROM t) FROM t",
+            "window functions",
+        ),
         ("SELECT CURRENT_DATE", "the current time"),
         ("SELECT a -> 1 FROM t", "the function ->()"),
         ("SELECT abs(a) FROM t", "the function abs()"),
@@ -909,4 +906,190 @@ fn equal_rows_are_left_out_before_they_are_counted() {
     assert_eq!(all(&database, sql), ["2", "0"]);
     let sql = "SELECT DISTINCT rowid % 3 AS m FROM t ORDER BY m LIMIT 1 OFFSET 2";
     assert_eq!(all(&database, sql), ["2"]);
+}
+
+#[test]
+fn a_join_looks_rows_up_with_those_before() {
+    let (reader, schema) = indexed(3000);
+    for (sql, plan, rows) in [
+        // Whichever is written first.
+        (
+            "SELECT count(*) FROM t AS x, t AS y WHERE x.a = y.b AND y.id = 8",
+            &["(rowid=?)", "a (a=?)"][..],
+            "1",
+        ),
+        (
+            "SELECT count(*) FROM t AS x LEFT JOIN t AS y ON y.a = x.id + 2999",
+            &["SCAN", "a (a=?)"],
+            "3000",
+        ),
+        // Only the condition after the join leaves rows out.
+        (
+            "SELECT count(*) FROM t AS x LEFT JOIN t AS y ON y.a = x.id + 2999 WHERE y.id IS NULL",
+            &["SCAN", "a (a=?)"],
+            "2999",
+        ),
+        (
+            "SELECT count(*) FROM t WHERE id IN (SELECT b FROM t WHERE a < 9)",
+            &["(rowid=?)", "SUBQUERY"],
+            "4",
+        ),
+        (
+            "SELECT sum((SELECT count(*) FROM t AS y WHERE y.a = x.b)) FROM t AS x",
+            &["SCAN", "SUBQUERY", "a (a=?)"],
+            "2999",
+        ),
+    ] {
+        let program = program(&schema, sql).unwrap();
+        let lines = program.plan();
+        for wanted in plan {
+            assert!(
+                lines.iter().any(|line| line.contains(wanted)),
+                "{sql}: {lines:?}"
+            );
+        }
+        // Far less than all pairs, which are nine million.
+        let limits = RunLimits {
+            steps: Some(300_000),
+            ..RunLimits::default()
+        };
+        let mut running = program.run(&reader, &[], limits, None);
+        let row = running.next().unwrap().unwrap();
+        assert_eq!(row.map(text).collect::<Vec<_>>(), [rows]);
+    }
+}
+
+/// The rows of a query with integers only, or why there are none.
+fn integers(
+    (reader, schema): &(Reader<MemoryStorage>, Schema),
+    sql: &str,
+    limits: RunLimits,
+) -> Result<Vec<Vec<String>>, Error> {
+    let program = program(schema, sql)?;
+    let mut running = program.run(reader, &[], limits, None);
+    let mut rows = Vec::new();
+    while let Some(row) = running.next()? {
+        rows.push(row.map(text).collect());
+    }
+    Ok(rows)
+}
+
+#[test]
+fn a_query_without_an_end_ends_with_its_limit() {
+    let database = numbers(3);
+    let endless = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n)";
+    for (sql, rows) in [
+        ("SELECT x FROM n LIMIT 2 OFFSET 5", vec!["6", "7"]),
+        // In a query that runs for each row, too.
+        (
+            "SELECT (SELECT x FROM n WHERE x > t.a * 10 LIMIT 1) FROM t",
+            vec!["11", "21", "31"],
+        ),
+        ("SELECT 5 IN (SELECT x FROM n LIMIT 9)", vec!["1"]),
+        ("SELECT EXISTS (SELECT x FROM n WHERE x = 50)", vec!["1"]),
+    ] {
+        let found = integers(&database, &format!("{endless} {sql}"), RunLimits::default());
+        assert_eq!(found.unwrap().concat(), rows, "{sql}");
+    }
+    // Others stop at a limit.
+    let small = RunLimits {
+        memory: 100_000,
+        steps: Some(1_000_000),
+        ..RunLimits::default()
+    };
+    for sql in [
+        "SELECT count(*) FROM n",
+        "SELECT 0 IN (SELECT x FROM n)",
+        "SELECT x FROM n ORDER BY x LIMIT 1",
+        "SELECT * FROM t LEFT JOIN n ON x = a",
+        "SELECT x FROM n UNION SELECT 1",
+    ] {
+        let error = integers(&database, &format!("{endless} {sql}"), small).unwrap_err();
+        assert!(matches!(error.kind, ErrorKind::Limit(_)), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn what_a_subquery_kept_is_given_back() {
+    let database = numbers(400);
+    // Each keeps rows for every row outside, and those of one run fit well.
+    let small = RunLimits {
+        memory: 200_000,
+        ..RunLimits::default()
+    };
+    for inner in [
+        "x.a IN (SELECT y.a FROM t AS y WHERE y.a <= x.a + 9)",
+        "x.a = (SELECT max(a) FROM (SELECT DISTINCT y.a FROM t AS y WHERE y.a <= x.a))",
+        "x.a = (SELECT y.a FROM t AS y WHERE y.a <= x.a ORDER BY y.a DESC LIMIT 1)",
+        "x.a = (SELECT count(*) FROM (SELECT y.a FROM t AS y WHERE y.a <= x.a UNION SELECT 1))",
+        "x.a = (SELECT count(*) FROM (SELECT 1 WHERE x.a) JOIN (SELECT y.a FROM t AS y WHERE y.a <= x.a))",
+        "1 = (SELECT count(*) FROM (SELECT 1 AS k WHERE x.a) AS k \
+            FULL JOIN (SELECT y.a AS k FROM t AS y WHERE y.a = x.a) AS z ON z.k = x.a)",
+        "x.a = (SELECT count(*) FROM (SELECT y.a FROM t AS y WHERE y.a <= x.a GROUP BY y.a))",
+    ] {
+        let sql = format!("SELECT count(*) FROM t AS x WHERE {inner}");
+        let found = integers(&database, &sql, small);
+        assert_eq!(found.unwrap(), [["400"]], "{inner}");
+    }
+}
+
+#[test]
+fn a_subquery_that_depends_on_nothing_runs_once() {
+    let database = numbers(300);
+    let limits = RunLimits {
+        steps: Some(60_000),
+        ..RunLimits::default()
+    };
+    for condition in [
+        "a <= (SELECT max(a) FROM t)",
+        "a IN (SELECT a FROM t)",
+        "EXISTS (SELECT 1 FROM t WHERE a = 300)",
+        "(a, 1) IN (SELECT a, 1 FROM t)",
+    ] {
+        let sql = format!("SELECT count(*) FROM t WHERE {condition}");
+        let found = integers(&database, &sql, limits);
+        assert_eq!(found.unwrap(), [["300"]], "{condition}");
+    }
+}
+
+#[test]
+fn many_tables_and_deep_queries_need_no_stack() {
+    let database = numbers(2);
+    let joins: String = (0..40)
+        .map(|n| format!(" LEFT JOIN t AS t{n} ON t{n}.id = t.id"))
+        .collect();
+    let sql = format!("SELECT count(*) FROM t{joins}");
+    let found = integers(&database, &sql, RunLimits::default());
+    assert_eq!(found.unwrap(), [["2"]]);
+    let mut sql = "SELECT max(a) AS a FROM t".to_owned();
+    for _ in 0..25 {
+        sql = format!("SELECT a FROM ({sql}) WHERE a IN (SELECT a FROM t)");
+    }
+    let found = integers(&database, &sql, RunLimits::default());
+    assert_eq!(found.unwrap(), [["2"]]);
+}
+
+#[test]
+fn a_cross_join_keeps_its_order() {
+    let (_, schema) = indexed(10);
+    let first = |sql: &str| program(&schema, sql).unwrap().plan()[0].clone();
+    // The second table is better first, since then the other can be looked up.
+    let rest = "t AS x JOIN t AS y WHERE x.a = y.d AND y.id = 3";
+    let chosen = first(&format!("SELECT 1 FROM {rest}"));
+    assert!(chosen.contains("(rowid=?)"), "{chosen}");
+    let rest = rest.replace("JOIN", "CROSS JOIN");
+    let kept = first(&format!("SELECT 1 FROM {rest}"));
+    assert!(kept.contains("SCAN"), "{kept}");
+}
+
+#[test]
+fn rows_like_others_are_kept_once() {
+    let database = numbers(2000);
+    let small = RunLimits {
+        memory: 60_000,
+        ..RunLimits::default()
+    };
+    // The set of each row outside is small, and all together would be too much.
+    let sql = "SELECT count(*) FROM t AS x WHERE x.a IN (SELECT a FROM t AS y WHERE y.id = x.id)";
+    assert_eq!(integers(&database, sql, small).unwrap(), [["2000"]]);
 }

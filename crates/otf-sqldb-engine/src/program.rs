@@ -311,6 +311,108 @@ pub(crate) enum Instruction {
         at: Place,
     },
 
+    /// Forgets the rows of a set, or of groups.
+    Forget {
+        set: u32,
+    },
+    ForgetGroups {
+        grouping: u32,
+    },
+    /// Adds a row to a set, in place of one like it.
+    SetAdd {
+        set: u32,
+        first: Register,
+    },
+    SetRemove {
+        set: u32,
+        first: Register,
+    },
+    /// Moves the row like this one from a set into another, if there is one.
+    SetMove {
+        from: u32,
+        set: u32,
+        first: Register,
+    },
+    /// Takes the first row out of a set, and jumps if there is one.
+    SetNext {
+        set: u32,
+        first: Register,
+        at: Place,
+    },
+    /// Copies the first value of a set after the `last`, which it becomes. Jumps if
+    /// there is none.
+    SetItem {
+        set: u32,
+        last: Register,
+        to: Register,
+        at: Place,
+    },
+    /// Whether `IN` a set there is the row.
+    Member {
+        set: u32,
+        first: Register,
+        to: Register,
+    },
+    /// `=` and the like, for rows.
+    CompareRows {
+        operator: Binary,
+        how: u32,
+        left: Register,
+        right: Register,
+        to: Register,
+    },
+
+    /// Drops the rows of a store.
+    Drop {
+        store: u32,
+    },
+    /// Adds a row to a store.
+    Put {
+        store: u32,
+        first: Register,
+    },
+    /// Copies the row with the number in `place`, and adds one to that. Jumps if there
+    /// is none.
+    Fetch {
+        store: u32,
+        place: Register,
+        first: Register,
+        at: Place,
+    },
+    /// Marks the row fetched last, as `place` says.
+    Mark {
+        store: u32,
+        place: Register,
+    },
+    /// Takes all marks away.
+    Unmark {
+        store: u32,
+    },
+    /// Jumps if the row fetched last is marked.
+    IfMarked {
+        store: u32,
+        place: Register,
+        at: Place,
+    },
+    /// Lets a cursor stand for a row of `NULL`s until it moves.
+    NullRow {
+        cursor: CursorId,
+    },
+    IfNullRow {
+        cursor: CursorId,
+        at: Place,
+    },
+
+    /// Lets a routine start there when `Swap` comes to it.
+    Start {
+        routine: Register,
+        at: Place,
+    },
+    /// Goes on where the routine was, and lets it stand for this place.
+    Swap {
+        routine: Register,
+    },
+
     /// Gives the host the row in the result registers.
     Row,
     Halt,
@@ -321,6 +423,15 @@ pub(crate) enum Instruction {
 pub(crate) struct KeyOrder {
     pub collation: Collation,
     pub descending: bool,
+}
+
+/// What a set holds.
+#[derive(Debug, Clone)]
+pub(crate) struct SetOf {
+    /// How the first values of a row are compared.
+    pub orders: Arc<[SortOrder]>,
+    /// How many it has.
+    pub width: u32,
 }
 
 /// A function the machine calls.
@@ -344,8 +455,12 @@ pub struct Program {
     pub(crate) keys: Vec<Vec<(Register, KeyOrder)>>,
     /// For [`Instruction::Sort`].
     pub(crate) sorters: Vec<Sorting>,
-    /// For [`Instruction::Seen`]: how each value of a row is compared.
-    pub(crate) sets: Vec<Arc<[SortOrder]>>,
+    /// For [`Instruction::Seen`] and others.
+    pub(crate) sets: Vec<SetOf>,
+    /// For [`Instruction::Put`]: how many values a row has.
+    pub(crate) stores: Vec<u32>,
+    /// For [`Instruction::CompareRows`].
+    pub(crate) comparisons: Vec<Vec<Comparison>>,
     /// For [`Instruction::Group`].
     pub(crate) groupings: Vec<Grouping>,
     /// How it finds the rows of each table.
@@ -391,6 +506,7 @@ impl Program {
         };
         let sorting = |sorter: &u32| self.sorters.get(*sorter as usize);
         let grouping = |of: &u32| self.groupings.get(*of as usize);
+        let stored = |store: &u32| self.stores.get(*store as usize);
         for (at, instruction) in self.code.iter().enumerate() {
             use Instruction as I;
             let right = match instruction {
@@ -544,9 +660,9 @@ impl Program {
                 I::SortNext { sorter, first, at } => {
                     sorting(sorter).is_some_and(|of| range(first, of.width as usize)) && place(at)
                 }
-                I::Seen { set, first, at } => {
+                I::Seen { set, first, at } | I::SetNext { set, first, at } => {
                     let set = self.sets.get(*set as usize);
-                    set.is_some_and(|set| range(first, set.len())) && place(at)
+                    set.is_some_and(|set| range(first, set.width as usize)) && place(at)
                 }
                 I::Group {
                     first,
@@ -574,6 +690,67 @@ impl Program {
                         |of: &Grouping| of.aggregates.len().saturating_add(of.kept as usize);
                     grouping(of).is_some_and(|of| range(first, width(of))) && place(at)
                 }
+                I::Forget { set } => (*set as usize) < self.sets.len(),
+                I::ForgetGroups { grouping: of } => grouping(of).is_some(),
+                I::SetAdd { set, first } | I::SetRemove { set, first } => {
+                    let set = self.sets.get(*set as usize);
+                    set.is_some_and(|set| range(first, set.width as usize))
+                }
+                I::SetMove { from, set, first } => {
+                    let width = |set: &u32| Some(self.sets.get(*set as usize)?.width);
+                    let own = width(set).filter(|own| width(from) == Some(*own));
+                    own.is_some_and(|own| range(first, own as usize))
+                }
+                I::SetItem { set, last, to, at } => {
+                    let set = self.sets.get(*set as usize);
+                    set.is_some_and(|set| set.width == 1)
+                        && register(last)
+                        && register(to)
+                        && place(at)
+                }
+                I::Member { set, first, to } => {
+                    let set = self.sets.get(*set as usize);
+                    set.is_some_and(|set| range(first, set.width as usize)) && register(to)
+                }
+                I::CompareRows {
+                    operator,
+                    how,
+                    left,
+                    right,
+                    to,
+                } => {
+                    let how = self.comparisons.get(*how as usize);
+                    compares(*operator)
+                        && how.is_some_and(|how| range(left, how.len()) && range(right, how.len()))
+                        && register(to)
+                }
+                I::Drop { store } | I::Unmark { store } => stored(store).is_some(),
+                I::Put { store, first } => {
+                    stored(store).is_some_and(|width| range(first, *width as usize))
+                }
+                I::Fetch {
+                    store,
+                    place: number,
+                    first,
+                    at,
+                } => {
+                    stored(store).is_some_and(|width| range(first, *width as usize))
+                        && register(number)
+                        && place(at)
+                }
+                I::Mark {
+                    store,
+                    place: number,
+                } => stored(store).is_some() && register(number),
+                I::IfMarked {
+                    store,
+                    place: number,
+                    at,
+                } => stored(store).is_some() && register(number) && place(at),
+                I::NullRow { cursor: id } => cursor(id),
+                I::IfNullRow { cursor: id, at } => cursor(id) && place(at),
+                I::Start { routine, at } => register(routine) && place(at),
+                I::Swap { routine } => register(routine),
                 I::Return | I::Row | I::Halt => true,
             };
             if !right {
@@ -648,7 +825,13 @@ impl Instruction {
             | I::SortNext { at, .. }
             | I::Seen { at, .. }
             | I::UnlessKept { at, .. }
-            | I::NextGroup { at, .. } => Some(at),
+            | I::NextGroup { at, .. }
+            | I::SetNext { at, .. }
+            | I::SetItem { at, .. }
+            | I::Fetch { at, .. }
+            | I::IfMarked { at, .. }
+            | I::IfNullRow { at, .. }
+            | I::Start { at, .. } => Some(at),
             _ => None,
         }
     }
@@ -673,7 +856,12 @@ mod tests {
                 by: Vec::new(),
                 width: 2,
             }],
-            sets: vec![[SortOrder::plain(Collation::Binary); 2].into()],
+            sets: vec![SetOf {
+                orders: [SortOrder::plain(Collation::Binary); 2].into(),
+                width: 2,
+            }],
+            stores: vec![2],
+            comparisons: vec![vec![crate::value::PLAIN; 2]],
             groupings: vec![Grouping {
                 keys: [SortOrder::plain(Collation::Binary)].into(),
                 aggregates: Vec::new(),
@@ -799,6 +987,62 @@ mod tests {
                 first: 0,
             },
             I::UnlessKept { grouping: 1, at: 0 },
+            I::Forget { set: 1 },
+            I::ForgetGroups { grouping: 1 },
+            I::SetAdd { set: 0, first: 1 },
+            I::SetRemove { set: 1, first: 0 },
+            I::SetMove {
+                from: 1,
+                set: 0,
+                first: 0,
+            },
+            I::SetMove {
+                from: 0,
+                set: 0,
+                first: 1,
+            },
+            I::SetNext {
+                set: 0,
+                first: 0,
+                at: 2,
+            },
+            I::SetItem {
+                set: 0,
+                last: 0,
+                to: 0,
+                at: 0,
+            },
+            I::Member {
+                set: 0,
+                first: 0,
+                to: 2,
+            },
+            I::CompareRows {
+                operator: Binary::Equal,
+                how: 0,
+                left: 0,
+                right: 1,
+                to: 0,
+            },
+            I::Drop { store: 1 },
+            I::Unmark { store: 1 },
+            I::Put { store: 0, first: 1 },
+            I::Fetch {
+                store: 0,
+                place: 2,
+                first: 0,
+                at: 0,
+            },
+            I::Mark { store: 0, place: 2 },
+            I::IfMarked {
+                store: 1,
+                place: 0,
+                at: 0,
+            },
+            I::NullRow { cursor: 1 },
+            I::IfNullRow { cursor: 0, at: 2 },
+            I::Start { routine: 0, at: 2 },
+            I::Swap { routine: 2 },
             I::Keep {
                 grouping: 0,
                 first: 1,

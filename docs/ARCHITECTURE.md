@@ -277,9 +277,14 @@ read, and shown as it was written.
 - *Join order:* a cost-based search that keeps the best few partial orders, so
   time stays bounded up to 64 tables.
 - *Costs* come from `sqlite_stat1`, read and written in SQLite's format.
-- *So far* (`access.rs`): one table, by row number or in one index, chosen by fixed
-  guesses of how many rows a condition leaves. Not yet partial indexes, those on
+- *So far* (`access.rs`): a table by row number or in one index, chosen by fixed
+  guesses of how many rows a condition leaves. What tables before it in a join and
+  queries around it say counts as known. Not yet partial indexes, those on
   expressions, or covering ones.
+- *Join order so far* (`compile/from.rs`): each table is tried as the first, and then
+  the cheapest next one is taken. `CROSS JOIN` and outer joins keep their order.
+- *Conditions* are asked as early as they can be: before an outer join if they are only
+  about its left side, and what is in its `ON` never leaves out a row of that side.
 - *Order:* an index that gives the order of `ORDER BY`, from either end, or the row
   of a lone `min` or `max`, counts as cheaper by what sorting costs. `GROUP BY` and
   `DISTINCT` do not use an index's order yet.
@@ -297,6 +302,19 @@ instruction counts as work, and a long value as more, so that limits and cancell
 need no points of their own. A generated column is a routine too, called where it is
 used and done once for each row. Subqueries and
 triggers are routines with an explicit stack, so depth is a counter.
+
+**Joins** (`compile/from.rs`) are loops in loops. `RIGHT` is `LEFT` with the sides
+swapped. For `FULL`, the rows of the right side are kept, with a mark on those that
+found a partner, and the others come last. The code for a row is there once: where an
+outer join needs it again, with `NULL`s, it jumps there, and a register says where to
+go on.
+
+**Queries in queries** (`compile/query.rs`) are routines. One that does not depend on
+the rows around it runs once, when it is first needed. In `FROM` its rows are given
+one by one if they are gone through only once, and kept otherwise. `UNION` and the
+like collect rows in a set. A recursive query has a queue that is a set too, in the
+order asked for, or else first in, first out. Whatever is kept counts as memory, and is
+given back before a routine starts again.
 
 **Sort and group** (`sort.rs`, `aggregate.rs`). Rows are sorted in small runs that are
 merged step by step, so that a sort can be stopped, and equal rows keep their order.

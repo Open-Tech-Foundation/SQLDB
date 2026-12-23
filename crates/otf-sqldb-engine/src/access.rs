@@ -5,12 +5,14 @@
 //! here must never leave out a row that belongs to the result, and may well find
 //! some that do not.
 
+use std::collections::BTreeSet;
+
 use otf_sqldb_format::Collation;
 use otf_sqldb_syntax::Binary;
 
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result};
-use crate::resolved::{Comparison, Expr, ExprId, Resolved, SourceId, collation};
+use crate::resolved::{Comparison, Expr, ExprId, QueryId, Resolved, SourceId, collation};
 use crate::sort::SortOrder;
 use crate::table::{Index, Indexed, Origin, Table};
 
@@ -18,7 +20,8 @@ use crate::table::{Index, Indexed, Origin, Table};
 /// this is for tests.
 #[derive(Debug, Clone, Copy)]
 pub struct Planner {
-    /// Look rows up by number or in an index, rather than read all of a table.
+    /// Look rows up by number or in an index, rather than read all of a table, and
+    /// join tables in another order than the written one.
     pub lookups: bool,
 }
 
@@ -43,6 +46,23 @@ pub(crate) struct Access<'a> {
     /// to the first.
     pub sorted: bool,
     pub back: bool,
+    /// What it costs to find them, and how many they may be.
+    pub cost: u64,
+    pub rows: u64,
+}
+
+/// What is known where the rows of a source are looked for.
+pub(crate) struct Known<'k> {
+    /// The sources that have no row yet.
+    pub unbound: &'k BTreeSet<SourceId>,
+    /// Which sources a query uses.
+    pub uses: &'k dyn Fn(QueryId) -> std::rc::Rc<BTreeSet<SourceId>>,
+}
+
+impl Known<'_> {
+    fn has(&self, query: QueryId) -> bool {
+        (self.uses)(query).is_disjoint(self.unbound)
+    }
 }
 
 /// What a part of a key must equal.
@@ -61,6 +81,8 @@ pub(crate) enum Equal<'a> {
         values: &'a [ExprId],
         affinity: Option<Affinity>,
     },
+    /// One that a query finds, asked for with this value before `IN`.
+    Query(QueryId, ExprId),
 }
 
 /// One end of a range.
@@ -96,12 +118,14 @@ enum Test<'a> {
 }
 
 /// How many rows a table is taken to have.
-const ROWS: u64 = 1 << 20;
+pub(crate) const ROWS: u64 = 1 << 20;
 /// What it costs to go to a place in a tree, in rows read one after the other.
 const SEEK: u64 = 8;
 /// What a row found through an index costs, with the way to it in the table.
 const THROUGH: u64 = 3;
 
+/// How many rows a query after `IN` is taken to find.
+const MEMBERS: u64 = 25;
 /// What sorting a row costs.
 const SORT: u64 = 4;
 
@@ -119,10 +143,11 @@ pub(crate) fn wanted(
     source: SourceId,
     table: &Table,
     order_by: &[(ExprId, SortOrder)],
+    known: &Known<'_>,
 ) -> Option<Vec<Wanted>> {
     let mut wanted = Vec::new();
     for (expr, order) in order_by {
-        if constant(resolved, *expr) {
+        if constant(resolved, *expr, known) {
             continue;
         }
         let target = target(resolved, source, table, *expr)?;
@@ -158,15 +183,16 @@ struct Candidate<'c, 'a> {
     wanted: Option<&'c [Wanted]>,
 }
 
-/// Chooses how to find the rows of a source for which `filter` is true. If `wanted`
-/// says so, they should come in that order.
+/// Chooses how to find the rows of a source for which all `conditions` are true. If
+/// `wanted` says so, they should come in that order.
 pub(crate) fn choose<'a>(
     resolved: &'a Resolved,
     id: SourceId,
     table: &Table,
-    filter: Option<ExprId>,
+    conditions: &[ExprId],
     wanted: Option<&[Wanted]>,
     planner: Planner,
+    known: &Known<'_>,
 ) -> Result<Access<'a>> {
     let source = resolved.source(id);
     let forced = source.indexed.flatten();
@@ -175,9 +201,10 @@ pub(crate) fn choose<'a>(
     {
         return Err(ErrorKind::Unsupported("INDEXED BY a partial index, for now".into()).into());
     }
-    let terms = match filter {
-        Some(filter) if planner.lookups => terms(resolved, id, table, filter)?,
-        _ => Vec::new(),
+    let terms = if planner.lookups {
+        terms(resolved, id, table, conditions, known)?
+    } else {
+        Vec::new()
     };
     let wanted = wanted.filter(|_| planner.lookups);
     let mut best = None;
@@ -308,6 +335,8 @@ fn consider<'a>(best: &mut Option<(u64, Access<'a>)>, from: &Candidate<'_, 'a>) 
                 high,
                 sorted: back.is_some(),
                 back: back == Some(true),
+                cost,
+                rows: rows.max(1).saturating_mul(seeks),
             };
             *best = Some((cost, access));
         }
@@ -335,7 +364,10 @@ impl Candidate<'_, '_> {
         if wanted.is_empty() {
             return Some(false);
         }
-        if equal.iter().any(|equal| matches!(equal, Equal::Any { .. })) {
+        if equal
+            .iter()
+            .any(|equal| matches!(equal, Equal::Any { .. } | Equal::Query(..)))
+        {
             // These are found one after the other.
             return None;
         }
@@ -382,6 +414,7 @@ impl Equal<'_> {
     fn count(&self) -> u64 {
         match self {
             Self::Any { values, .. } => values.len() as u64,
+            Self::Query(..) => MEMBERS,
             _ => 1,
         }
     }
@@ -438,12 +471,13 @@ fn target(
     }
 }
 
-/// The conditions on single columns that `filter` cannot be true without.
+/// The tests of single columns that all `conditions` cannot be true without.
 fn terms<'a>(
     resolved: &'a Resolved,
     source: SourceId,
     table: &Table,
-    filter: ExprId,
+    conditions: &[ExprId],
+    known: &Known<'_>,
 ) -> Result<Vec<Term<'a>>> {
     let target = |expr| target(resolved, source, table, expr);
     let comparison = |left, right| -> Result<Option<Comparison>> {
@@ -453,7 +487,8 @@ fn terms<'a>(
         Ok(resolved.comparisons(left, right)?.first().copied())
     };
     let mut found = Vec::new();
-    let mut left = vec![filter];
+    let constant = |expr| constant(resolved, expr, known);
+    let mut left: Vec<_> = conditions.iter().rev().copied().collect();
     while let Some(expr) = left.pop() {
         match resolved.expr(expr) {
             Expr::Binary(Binary::And, one, two) => left.extend([*two, *one]),
@@ -464,11 +499,11 @@ fn terms<'a>(
             }
             Expr::Binary(operator, one, two) => {
                 let (target, value, operator) = if let Some(target) = target(*one)
-                    && constant(resolved, *two)
+                    && constant(*two)
                 {
                     (target, *two, *operator)
                 } else if let Some(target) = target(*two)
-                    && constant(resolved, *one)
+                    && constant(*one)
                 {
                     let turned = match operator {
                         Binary::Less => Binary::Greater,
@@ -521,7 +556,7 @@ fn terms<'a>(
                     continue;
                 };
                 for (end, side) in [(*low, Test::Low as fn(Edge) -> _), (*high, Test::High)] {
-                    if constant(resolved, end)
+                    if constant(end)
                         && let Some(how) = comparison(*value, end)?
                     {
                         let edge = Edge {
@@ -542,8 +577,7 @@ fn terms<'a>(
                 value,
                 list,
             } => {
-                let single =
-                    |item: &ExprId| resolved.width(*item) == 1 && constant(resolved, *item);
+                let single = |item: &ExprId| resolved.width(*item) == 1 && constant(*item);
                 if let Some(target) = target(*value)
                     && list.iter().all(single)
                 {
@@ -562,6 +596,22 @@ fn terms<'a>(
                         target,
                         how: Some(how),
                         test: Test::Equal(test),
+                    });
+                }
+            }
+            Expr::InQuery {
+                negated: false,
+                value,
+                query,
+            } => {
+                if let Some(target) = target(*value)
+                    && known.has(*query)
+                    && let [how] = resolved.members(*value, *query)?[..]
+                {
+                    found.push(Term {
+                        target,
+                        how: Some(how),
+                        test: Test::Equal(Equal::Query(*query, *value)),
                     });
                 }
             }
@@ -590,11 +640,15 @@ pub(crate) fn membership(resolved: &Resolved, value: ExprId) -> Result<Compariso
 
 /// Whether an expression is the same for every row, and can be calculated before
 /// the first: it must not fail where no row would have asked for it.
-fn constant(resolved: &Resolved, expr: ExprId) -> bool {
+fn constant(resolved: &Resolved, expr: ExprId, known: &Known<'_>) -> bool {
     let mut left = vec![expr];
     while let Some(expr) = left.pop() {
         match resolved.expr(expr) {
             Expr::Literal(_) | Expr::Parameter(_) => {}
+            Expr::Column(source, _) | Expr::Rowid(source) if !known.unbound.contains(source) => {}
+            Expr::Subquery(query)
+                if known.has(*query) && resolved.query(*query).columns.len() == 1 => {}
+            Expr::Coalesce(values) => left.extend(values),
             Expr::Not(inner)
             | Expr::BitNot(inner)
             | Expr::Minus(inner)

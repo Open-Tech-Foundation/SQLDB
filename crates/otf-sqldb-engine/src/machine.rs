@@ -1,6 +1,8 @@
 //! Runs programs.
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use otf_sqldb_format::{KeyPart, Places, Record};
@@ -11,6 +13,7 @@ use crate::aggregate::Groups;
 use crate::error::{Error, ErrorKind, Result, invalid};
 use crate::pattern::{Wildcards, matches, single};
 use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
+use crate::resolved::Comparison;
 use crate::sort::{Row, RowKey, Seen, Sorter, search, size};
 use crate::value::{OwnedValue, arithmetic, joined};
 
@@ -70,9 +73,30 @@ struct Scan<'a, S> {
     record: Vec<u8>,
     places: Places,
     loaded: bool,
+    /// Whether it stands for a row of `NULL`s.
+    null: bool,
 }
 
+/// Rows kept to be gone through several times.
+#[derive(Debug, Default)]
+struct Store {
+    rows: Vec<Row>,
+    /// Those that are marked.
+    marks: BTreeSet<usize>,
+    /// The memory it takes.
+    held: usize,
+}
+
+/// What a mark counts as memory.
+const MARK: usize = 16;
+
 impl<S: Source> Scan<'_, S> {
+    /// Called when it goes to another row.
+    fn moves(&mut self) {
+        self.loaded = false;
+        self.null = false;
+    }
+
     /// To the last entry before the current one, or if it is behind them all, the
     /// last.
     fn step_back(&mut self) -> Result<()> {
@@ -99,6 +123,7 @@ pub struct Rows<'a, S> {
     sorters: Vec<Sorter>,
     sets: Vec<Seen>,
     groups: Vec<Groups>,
+    stores: Vec<Store>,
     memory: usize,
     /// All it has done, in instructions.
     steps: u64,
@@ -143,6 +168,7 @@ impl Program {
             sorters: self.sorters.iter().map(|_| Sorter::default()).collect(),
             sets: vec![Seen::new(); self.sets.len()],
             groups: self.groupings.iter().map(|_| Groups::default()).collect(),
+            stores: self.stores.iter().map(|_| Store::default()).collect(),
             memory: 0,
             steps: 0,
             ask: 0,
@@ -178,6 +204,45 @@ fn key_parts<'k>(program: &Program, registers: &'k [Slot], key: u32) -> Result<V
     .collect()
 }
 
+/// Compares rows value by value: the first that differ decide, and a `NULL` before
+/// them leaves it open.
+fn compare_rows(
+    operator: Binary,
+    how: &[Comparison],
+    left: &[OwnedValue],
+    right: &[OwnedValue],
+) -> Option<bool> {
+    let null =
+        |one: &OwnedValue, two: &OwnedValue| *one == OwnedValue::Null || *two == OwnedValue::Null;
+    let mut pairs = left.iter().zip(right).zip(how);
+    if matches!(operator, Binary::Is | Binary::IsNot) {
+        let same = pairs.all(|((one, two), how)| one.compared(two, *how).is_eq());
+        return Some(same == (operator == Binary::Is));
+    }
+    if matches!(operator, Binary::Equal | Binary::NotEqual) {
+        let mut open = false;
+        for ((one, two), how) in pairs {
+            if null(one, two) {
+                open = true;
+            } else if one.compared(two, *how).is_ne() {
+                return Some(operator == Binary::NotEqual);
+            }
+        }
+        return (!open).then_some(operator == Binary::Equal);
+    }
+    for ((one, two), how) in pairs {
+        if null(one, two) {
+            return None;
+        }
+        let order = one.compared(two, *how);
+        if order.is_ne() {
+            let less = matches!(operator, Binary::Less | Binary::LessEqual);
+            return Some(order.is_lt() == less);
+        }
+    }
+    Some(matches!(operator, Binary::LessEqual | Binary::GreaterEqual))
+}
+
 fn internal(what: &str) -> Error {
     ErrorKind::Internal(what.to_owned()).into()
 }
@@ -201,6 +266,7 @@ impl<'a, S: Source> Rows<'a, S> {
             self.sorters.clear();
             self.sets.clear();
             self.groups.clear();
+            self.stores.clear();
             return Ok(None);
         }
         self.done = false;
@@ -381,7 +447,12 @@ impl<'a, S: Source> Rows<'a, S> {
                 keyed,
             } => {
                 let place = self.scans.get_mut(cursor as usize);
-                *place.ok_or_else(|| internal("a cursor"))? = Some(Scan {
+                let place = place.ok_or_else(|| internal("a cursor"))?;
+                // A loop in another starts often, always on the same tree.
+                if place.is_some() {
+                    return Ok(());
+                }
+                *place = Some(Scan {
                     cursor: if keyed {
                         Cursor::on_index(self.source, root)
                     } else {
@@ -390,12 +461,13 @@ impl<'a, S: Source> Rows<'a, S> {
                     record: Vec::new(),
                     places: Places::default(),
                     loaded: false,
+                    null: false,
                 });
                 Ok(())
             }
             I::First { cursor, back, at } => {
                 let scan = self.scan(cursor)?;
-                scan.loaded = false;
+                scan.moves();
                 let found = if back {
                     scan.cursor.last()?
                 } else {
@@ -406,7 +478,7 @@ impl<'a, S: Source> Rows<'a, S> {
             }
             I::Next { cursor, back, at } => {
                 let scan = self.scan(cursor)?;
-                scan.loaded = false;
+                scan.moves();
                 let found = if back {
                     scan.cursor.backward()?
                 } else {
@@ -430,6 +502,9 @@ impl<'a, S: Source> Rows<'a, S> {
                 missing,
                 to,
             } => {
+                if self.scan(cursor)?.null {
+                    return self.give(to, OwnedValue::Null);
+                }
                 self.load(cursor)?;
                 let scan = self.scan(cursor)?;
                 let value = scan.places.value(&scan.record, place as usize);
@@ -444,7 +519,11 @@ impl<'a, S: Source> Rows<'a, S> {
                 self.set(to, value)
             }
             I::Rowid { cursor, to } => {
-                let number = self.scan(cursor)?.cursor.rowid()?;
+                let scan = self.scan(cursor)?;
+                if scan.null {
+                    return self.give(to, OwnedValue::Null);
+                }
+                let number = scan.cursor.rowid()?;
                 let number = number.ok_or_else(|| internal("a row without a number"))?;
                 self.give(to, OwnedValue::Integer(number))
             }
@@ -480,6 +559,54 @@ impl<'a, S: Source> Rows<'a, S> {
             | I::UnlessKept { .. }
             | I::Keep { .. }
             | I::NextGroup { .. } => self.group(instruction),
+            I::Forget { .. }
+            | I::SetAdd { .. }
+            | I::SetRemove { .. }
+            | I::SetMove { .. }
+            | I::SetNext { .. }
+            | I::SetItem { .. }
+            | I::Member { .. } => self.set_of_rows(instruction),
+            I::ForgetGroups { grouping } => {
+                let place = self.groups.get_mut(grouping as usize);
+                let old = std::mem::take(place.ok_or_else(|| internal("groups"))?);
+                self.holds(old.held(), 0)
+            }
+            I::CompareRows {
+                operator,
+                how,
+                left,
+                right,
+                to,
+            } => {
+                let how = self.program.comparisons.get(how as usize);
+                let how = how.ok_or_else(|| internal("comparisons"))?;
+                let (left, right) = (self.row(left, how.len())?, self.row(right, how.len())?);
+                self.spend(size(&left).min(size(&right)))?;
+                self.give(to, compare_rows(operator, how, &left, &right).into())
+            }
+            I::Drop { .. }
+            | I::Put { .. }
+            | I::Fetch { .. }
+            | I::Mark { .. }
+            | I::Unmark { .. }
+            | I::IfMarked { .. } => self.store(instruction),
+            I::NullRow { cursor } => {
+                self.scan(cursor)?.null = true;
+                Ok(())
+            }
+            I::IfNullRow { cursor, at } => {
+                let null = self.scan(cursor)?.null;
+                self.jump_if(null, at);
+                Ok(())
+            }
+            I::Start { routine, at } => self.give(routine, OwnedValue::Integer(at.into())),
+            I::Swap { routine } => {
+                let next = u32::try_from(self.integer(routine)?);
+                let next = next.map_err(|_| internal("a place"))?;
+                self.give(routine, OwnedValue::Integer(self.at.into()))?;
+                self.at = next;
+                Ok(())
+            }
             I::Row | I::Halt => Err(internal("a step")),
         }
     }
@@ -496,7 +623,7 @@ impl<'a, S: Source> Rows<'a, S> {
             } => {
                 let number = self.integer(value)?;
                 let scan = self.scan(cursor)?;
-                scan.loaded = false;
+                scan.moves();
                 if !scan.cursor.seek_row(number)? && back {
                     scan.step_back()?;
                 }
@@ -522,7 +649,7 @@ impl<'a, S: Source> Rows<'a, S> {
                     return Err(lost());
                 };
                 let scan = self.scan(cursor)?;
-                scan.loaded = false;
+                scan.moves();
                 if scan.cursor.seek_row(number)? {
                     Ok(())
                 } else {
@@ -652,8 +779,9 @@ impl<'a, S: Source> Rows<'a, S> {
                 return Err(internal("a way to order rows"));
             };
             let orders = program.sets.get(set as usize);
-            let orders = Arc::clone(orders.ok_or_else(|| internal("a set"))?);
-            let row = self.row(first, orders.len())?;
+            let of = orders.ok_or_else(|| internal("a set"))?;
+            let orders = Arc::clone(&of.orders);
+            let row = self.row(first, of.width as usize)?;
             let count = self.sets.get(set as usize).map_or(0, Seen::len);
             self.spend(search(&row, count))?;
             let taken = size(&row);
@@ -703,6 +831,204 @@ impl<'a, S: Source> Rows<'a, S> {
             *place = own;
         }
         self.holds(before, after)
+    }
+
+    /// The instructions about sets of rows.
+    fn set_of_rows(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        let (I::Forget { set }
+        | I::SetAdd { set, .. }
+        | I::SetRemove { set, .. }
+        | I::SetMove { set, .. }
+        | I::SetNext { set, .. }
+        | I::SetItem { set, .. }
+        | I::Member { set, .. }) = instruction
+        else {
+            return Err(internal("a step with a set"));
+        };
+        let program = self.program;
+        let of = program.sets.get(set as usize);
+        let of = of.ok_or_else(|| internal("a set"))?;
+        let width = of.width as usize;
+        let key = |row| RowKey {
+            row,
+            orders: Arc::clone(&of.orders),
+        };
+        let count = self.sets.get(set as usize).map_or(0, Seen::len);
+        // The row it is about, if that is in registers.
+        let row = match instruction {
+            I::SetAdd { first, .. }
+            | I::SetRemove { first, .. }
+            | I::SetMove { first, .. }
+            | I::Member { first, .. } => self.row(first, width)?,
+            I::SetItem { last, .. } => self.row(last, width)?,
+            _ => Row::default(),
+        };
+        self.spend(search(&row, count))?;
+        let own = self.sets.get_mut(set as usize);
+        let own = own.ok_or_else(|| internal("a set"))?;
+        match instruction {
+            I::Forget { .. } => {
+                let held = own.iter().map(|key| size(&key.row)).sum();
+                own.clear();
+                self.spend(count.saturating_mul(BYTES))?;
+                self.holds(held, 0)
+            }
+            I::SetAdd { .. } => {
+                let taken = size(&row);
+                let old = own.replace(key(row)).map_or(0, |old| size(&old.row));
+                self.holds(old, taken)
+            }
+            I::SetRemove { .. } => match own.take(&key(row)) {
+                Some(old) => self.holds(size(&old.row), 0),
+                None => Ok(()),
+            },
+            I::SetMove { from, .. } => {
+                let from = self.sets.get_mut(from as usize);
+                let found = from.ok_or_else(|| internal("a set"))?.take(&key(row));
+                if let Some(found) = found
+                    && let Some(own) = self.sets.get_mut(set as usize)
+                {
+                    own.insert(found);
+                }
+                Ok(())
+            }
+            I::SetNext { first, at, .. } => {
+                if let Some(next) = own.pop_first() {
+                    self.holds(size(&next.row), 0)?;
+                    self.unpack(first, next.row)?;
+                    self.at = at;
+                }
+                Ok(())
+            }
+            I::SetItem { last, to, at, .. } => {
+                let after = (Bound::Excluded(key(row)), Bound::Unbounded);
+                let value = own.range(after).next().and_then(|next| next.row.first());
+                match value.cloned() {
+                    Some(value) => {
+                        self.give(last, value.clone())?;
+                        self.give(to, value)
+                    }
+                    None => {
+                        self.at = at;
+                        Ok(())
+                    }
+                }
+            }
+            I::Member { to, .. } => {
+                let null = |row: &[OwnedValue]| row.contains(&OwnedValue::Null);
+                let truth = if own.is_empty() {
+                    Some(false)
+                } else if width == 1 {
+                    // `NULL` is before all else.
+                    let any = own.first().is_some_and(|first| null(&first.row));
+                    if null(&row) {
+                        None
+                    } else if own.contains(&key(row)) {
+                        Some(true)
+                    } else {
+                        (!any).then_some(false)
+                    }
+                } else if !null(&row) && own.contains(&key(row.clone())) {
+                    Some(true)
+                } else {
+                    // Whether one would be the same but for `NULL`s.
+                    let alike = |other: &RowKey| {
+                        let mut values = row.iter().zip(&other.row).zip(of.orders.iter());
+                        values.all(|((one, two), order)| {
+                            *one == OwnedValue::Null
+                                || *two == OwnedValue::Null
+                                || order.compare(one, two).is_eq()
+                        })
+                    };
+                    let alike = own.iter().any(alike);
+                    self.spend(count.saturating_mul(BYTES))?;
+                    (!alike).then_some(false)
+                };
+                self.give(to, truth.into())
+            }
+            _ => Err(internal("a step with a set")),
+        }
+    }
+
+    /// The instructions about rows that are kept.
+    fn store(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        let (I::Drop { store }
+        | I::Put { store, .. }
+        | I::Fetch { store, .. }
+        | I::Mark { store, .. }
+        | I::Unmark { store }
+        | I::IfMarked { store, .. }) = instruction
+        else {
+            return Err(internal("a step with kept rows"));
+        };
+        let width = self.program.stores.get(store as usize);
+        let width = *width.ok_or_else(|| internal("a store"))? as usize;
+        // The row that was fetched last.
+        let last = match instruction {
+            I::Mark { place, .. } | I::IfMarked { place, .. } => {
+                let last = usize::try_from(self.integer(place)?).ok();
+                let last = last.and_then(|next| next.checked_sub(1));
+                last.ok_or_else(|| internal("a row that was fetched"))?
+            }
+            _ => 0,
+        };
+        let row = match instruction {
+            I::Put { first, .. } => self.row(first, width)?,
+            _ => Row::default(),
+        };
+        let own = self.stores.get_mut(store as usize);
+        let own = own.ok_or_else(|| internal("a store"))?;
+        match instruction {
+            I::Drop { .. } => {
+                let old = std::mem::take(own);
+                self.spend(old.rows.len().saturating_mul(BYTES))?;
+                self.holds(old.held, 0)
+            }
+            I::Put { .. } => {
+                let taken = size(&row);
+                own.held = own.held.saturating_add(taken);
+                own.rows.push(row);
+                self.holds(0, taken)
+            }
+            I::Fetch {
+                place, first, at, ..
+            } => {
+                let next = self.integer(place)?;
+                let own = self.stores.get(store as usize);
+                let row = own.zip(usize::try_from(next).ok());
+                let Some(row) = row.and_then(|(own, next)| own.rows.get(next)).cloned() else {
+                    self.at = at;
+                    return Ok(());
+                };
+                self.give(place, OwnedValue::Integer(next.saturating_add(1)))?;
+                for (to, value) in (first..).zip(row) {
+                    self.give(to, value)?;
+                }
+                Ok(())
+            }
+            I::Mark { .. } => {
+                if own.marks.insert(last) {
+                    own.held = own.held.saturating_add(MARK);
+                    self.holds(0, MARK)?;
+                }
+                Ok(())
+            }
+            I::Unmark { .. } => {
+                let held = own.marks.len().saturating_mul(MARK);
+                own.marks.clear();
+                own.held = own.held.saturating_sub(held);
+                self.spend(held)?;
+                self.holds(held, 0)
+            }
+            I::IfMarked { at, .. } => {
+                let marked = own.marks.contains(&last);
+                self.jump_if(marked, at);
+                Ok(())
+            }
+            _ => Err(internal("a step with kept rows")),
+        }
     }
 
     /// The instructions about groups of rows.
@@ -768,7 +1094,7 @@ impl<'a, S: Source> Rows<'a, S> {
         let key = key_parts(self.program, &self.registers, key)?;
         let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
         let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
-        scan.loaded = false;
+        scan.moves();
         Ok(if after {
             scan.cursor.seek_after(&key)?;
             false

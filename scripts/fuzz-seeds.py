@@ -147,3 +147,17 @@ for number, query in enumerate(
     )
 ):
     seed("run", f"sorted-{number}", query.encode())
+for number, query in enumerate(
+    (
+        "SELECT x.id, y.d FROM t AS x LEFT JOIN t AS y ON y.a = x.id AND y.b IS NULL",
+        "SELECT * FROM t AS x FULL JOIN (t AS y JOIN t AS z USING (id)) ON x.a > z.a",
+        "SELECT * FROM t NATURAL RIGHT JOIN (SELECT id, 1 AS k FROM t WHERE a = 5)",
+        "SELECT (SELECT max(y.e) FROM t AS y WHERE y.id < t.id), a IN (SELECT a FROM t) FROM t",
+        "SELECT id FROM t WHERE (id, a) IN (SELECT a, id FROM t) OR EXISTS (SELECT 1 WHERE id > 1)",
+        "SELECT a FROM t UNION SELECT b FROM t EXCEPT SELECT 1 INTERSECT SELECT id FROM t ORDER BY 1",
+        "WITH n(i) AS (SELECT 1 UNION ALL SELECT i + t.id FROM n, t WHERE i < 9 ORDER BY 1 LIMIT 5)"
+        " SELECT * FROM n, n AS m",
+        "WITH w AS MATERIALIZED (SELECT a, count(*) AS c FROM t GROUP BY a) SELECT * FROM w JOIN t USING (a)",
+    )
+):
+    seed("run", f"joined-{number}", query.encode())

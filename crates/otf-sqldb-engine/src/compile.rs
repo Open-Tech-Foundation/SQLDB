@@ -4,28 +4,31 @@
 //! compiler doing so. The parts of an expression write their results to registers
 //! above those in use, and give them back.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
-use otf_sqldb_format::Collation;
-use otf_sqldb_syntax::{
-    Binary, Compound, Expr as Written, ExprId as WrittenId, Literal, Quote, Tree, Unary,
-};
+use otf_sqldb_syntax::{Binary, Expr as Written, ExprId as WrittenId, Literal, Quote, Tree, Unary};
 
-use crate::access::{self, Access, Edge, Equal, Planner, describe, is_table, membership};
+use crate::access::{Access, Edge, Equal, Planner, is_table, membership};
 use crate::affinity::Affinity;
-use crate::aggregate::{Aggregate, Function, Grouping};
 use crate::error::{ErrorKind, Result};
 use crate::program::{
     Builtin, CursorId, Instruction, KeyOrder, Program, Register, calculates, compares,
 };
 use crate::resolve::QueryLimits;
 use crate::resolved::{
-    Comparison, Expr, ExprId, Item, Key, Part, Query, Resolved, Select, SourceId, SourceKind,
-    TableExprs, collation, unknown_collation,
+    Comparison, Expr, ExprId, QueryId, Resolved, SourceId, SourceKind, TableExprs, collation,
+    unknown_collation,
 };
-use crate::sort::{SortOrder, Sorting};
-use crate::table::{Generated, Index, IndexPart, Indexed, Origin, Table, TableKind, same_name};
+use crate::sort::SortOrder;
+use crate::table::{Generated, Index, IndexPart, Indexed, Origin, Table, same_name};
 use crate::value::{OwnedValue, PLAIN};
+
+mod from;
+mod query;
+
+use query::{Adapted, Called};
 
 /// A place in the program that is not known yet, by its number.
 type Label = u32;
@@ -61,13 +64,102 @@ struct Stored<'a> {
     list: u32,
 }
 
-/// A generated column that is calculated once for each row: where that starts, and
-/// where the value goes.
-struct Routine {
-    source: SourceId,
-    column: usize,
-    label: Label,
-    value: Register,
+/// Something that is written behind the statement, and called from where it is used.
+#[derive(Clone)]
+enum Routine {
+    /// A generated column that is calculated once for each row: where that starts, and
+    /// where the value goes.
+    Column {
+        env: usize,
+        source: SourceId,
+        column: usize,
+        label: Label,
+        value: Register,
+    },
+    Query {
+        query: QueryId,
+        env: usize,
+        label: Label,
+        sink: Sink,
+        /// Says whether it ran, for one that need not run again.
+        ran: Option<Register>,
+        /// For one that gives its rows one by one, the register for its place and the
+        /// one that says that it ended.
+        routine: Option<(Register, Register)>,
+    },
+}
+
+/// Where the rows of a source are.
+enum RowsOf<'a> {
+    Table(Stored<'a>),
+    /// A row in registers, and the list of these.
+    Registers {
+        first: Register,
+        list: u32,
+    },
+}
+
+/// What names mean at a place in the program. What is not here is further out.
+#[derive(Default)]
+struct Env<'a> {
+    outside: Option<usize>,
+    stored: BTreeMap<SourceId, RowsOf<'a>>,
+    /// Aggregates of a group that are in a register.
+    ready: BTreeMap<ExprId, Register>,
+    /// Columns that are in a register, whatever their source is at. Without a place,
+    /// the row number.
+    columns: BTreeMap<(SourceId, Option<usize>), Register>,
+    /// The sources of which all columns that are used are there.
+    kept: BTreeSet<SourceId>,
+    /// The row that the parts of a recursive query see.
+    recursive: BTreeMap<QueryId, Register>,
+}
+
+/// What a query is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Use {
+    /// All rows, to go through them.
+    Store,
+    /// The first.
+    Value,
+    /// Whether there is one.
+    Exists,
+    /// All rows, to look for this value with `IN`.
+    Set(ExprId),
+}
+
+/// Where the rows of a query go.
+#[derive(Clone)]
+enum Sink {
+    Host,
+    /// To whoever called the routine.
+    Yield {
+        first: Register,
+        routine: Register,
+    },
+    Store(u32),
+    Set {
+        set: u32,
+        adapt: Adapted,
+    },
+    First(Register),
+    Exists(Register),
+    /// Into a set, or out of it.
+    Add(u32),
+    Remove(u32),
+    /// From one set into another, if they are in the first.
+    Keep {
+        from: u32,
+        to: u32,
+    },
+    /// Into the queue of a recursive query, unless `seen` before: the columns it is
+    /// ordered by, a number, and the row.
+    Queue {
+        set: u32,
+        seen: Option<u32>,
+        number: Register,
+        keys: Rc<[u32]>,
+    },
 }
 
 struct Compiler<'a> {
@@ -80,11 +172,21 @@ struct Compiler<'a> {
     work: Vec<Work>,
     /// The first register that is free.
     next: Register,
-    stored: BTreeMap<SourceId, Stored<'a>>,
+    /// The first is outside of all.
+    envs: Vec<Env<'a>>,
+    env: usize,
     routines: Vec<Routine>,
-    /// What is in a register already: the aggregates and the columns of a group.
-    ready: Vec<(&'a Expr, Register)>,
-    known: BTreeMap<(SourceId, usize), usize>,
+    /// The generated columns that have a routine: where it starts, and where the value
+    /// goes.
+    known: BTreeMap<(usize, SourceId, usize), (Label, Register)>,
+    /// The queries that have a routine for this use.
+    called: BTreeMap<(QueryId, usize, Use), Called>,
+    /// For each query a register that says whether it ran, and then those of a row.
+    results: Vec<Register>,
+    /// Whether what is being compiled can run several times.
+    again: bool,
+    expr_uses: RefCell<BTreeMap<ExprId, Rc<BTreeSet<SourceId>>>>,
+    query_uses: RefCell<BTreeMap<QueryId, Rc<BTreeSet<SourceId>>>>,
 }
 
 /// A loop over rows: the cursor that moves, where it goes on with the next row, and
@@ -95,8 +197,6 @@ struct Loop {
     over: Label,
     /// Whether it goes from the last to the first.
     back: bool,
-    /// Whether the rows come in the order that was wanted.
-    sorted: bool,
 }
 
 /// What a query is sorted by.
@@ -107,8 +207,8 @@ enum SortKey {
     Column(usize),
 }
 
-/// Where the rows of a query go.
-#[derive(Debug, Clone)]
+/// What happens to the rows of a query.
+#[derive(Clone)]
 struct Output {
     /// The registers of a row, and how many they are.
     first: Register,
@@ -120,8 +220,29 @@ struct Output {
     order_by: Vec<(SortKey, SortOrder)>,
     /// What sorts them, unless they come sorted.
     sorter: Option<u32>,
+    /// What can do so, while that is open.
+    spare: Option<u32>,
     /// The rows there were, for `DISTINCT`.
     set: Option<u32>,
+    sink: Sink,
+}
+
+impl Output {
+    /// For rows that are not given to anyone in this way.
+    fn none(end: Label) -> Self {
+        Self {
+            first: 0,
+            width: 0,
+            limit: None,
+            offset: None,
+            end,
+            order_by: Vec::new(),
+            sorter: None,
+            spare: None,
+            set: None,
+            sink: Sink::Host,
+        }
+    }
 }
 
 /// Compiles a statement.
@@ -143,7 +264,7 @@ pub fn compile_with(
     limits: &QueryLimits,
     planner: Planner,
 ) -> Result<Program> {
-    let Some(query) = resolved.root() else {
+    let Some(query) = resolved.root else {
         return Err(unsupported("statements that write, for now"));
     };
     let mut compiler = Compiler {
@@ -157,12 +278,21 @@ pub fn compile_with(
         labels: Vec::new(),
         work: Vec::new(),
         next: 0,
-        stored: BTreeMap::new(),
+        envs: vec![Env::default()],
+        env: 0,
         routines: Vec::new(),
-        ready: Vec::new(),
         known: BTreeMap::new(),
+        called: BTreeMap::new(),
+        results: Vec::new(),
+        again: false,
+        expr_uses: RefCell::default(),
+        query_uses: RefCell::default(),
     };
-    compiler.query(query)?;
+    for query in resolved.queries() {
+        let first = compiler.take(query.columns.len().saturating_add(1))?;
+        compiler.results.push(first);
+    }
+    compiler.query(query, Sink::Host)?;
     compiler.finish()
 }
 
@@ -248,50 +378,75 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    /// Writes the generated columns, and fills in where labels are.
+    /// What names mean from here on, beside what they meant.
+    fn nest(&mut self) {
+        let outside = Some(self.env);
+        self.env = self.envs.len();
+        self.envs.push(Env {
+            outside,
+            ..Env::default()
+        });
+    }
+
+    fn env_mut(&mut self) -> Result<&mut Env<'a>> {
+        let env = self.envs.get_mut(self.env);
+        env.ok_or_else(|| internal("what names mean"))
+    }
+
+    /// From the innermost outwards, with their numbers.
+    fn envs(&self) -> impl Iterator<Item = (usize, &Env<'a>)> {
+        let env = |place: usize| self.envs.get(place).map(|env| (place, env));
+        std::iter::successors(env(self.env), move |(_, own)| env(own.outside?))
+    }
+
+    /// The registers of the columns of a source that was put in a store or a group.
+    fn columns_kept(&self, source: SourceId) -> Option<Vec<Register>> {
+        let (_, env) = self.envs().find(|(_, env)| env.kept.contains(&source))?;
+        let all = (source, None)..=(source, Some(usize::MAX));
+        Some(env.columns.range(all).map(|(_, to)| *to).collect())
+    }
+
+    /// The row that the parts of a recursive query see.
+    fn recursive_row(&self, query: QueryId) -> Result<Register> {
+        let found = self
+            .envs()
+            .find_map(|(_, env)| env.recursive.get(&query).copied());
+        found.ok_or_else(|| internal("a recursive query"))
+    }
+
+    /// Writes the routines, and fills in where labels are.
     fn finish(mut self) -> Result<Program> {
         self.emit(Instruction::Halt)?;
         // One can ask for others.
         let mut done = 0;
-        while let Some(routine) = self.routines.get(done) {
-            let Routine {
-                source,
-                column,
-                label,
-                value,
-            } = *routine;
+        while let Some(routine) = self.routines.get(done).cloned() {
             done = done.saturating_add(1);
             // It is called where any register may be in use.
             self.next = self.program.registers;
-            let own = self.stored.get(&source);
-            let expr = own.and_then(|stored| stored.own?.generated.get(column).copied()?);
-            let affinity = own.and_then(|stored| stored.table.columns.get(column));
-            let (Some(expr), Some(column)) = (expr, affinity) else {
-                return Err(internal("a generated column"));
-            };
-            let affinity = column.affinity;
-            let ready = value.saturating_add(1);
-            let end = self.label()?;
-            self.here(label)?;
-            self.plan([
-                Work::Emit(Instruction::JumpIf {
-                    value: ready,
-                    at: end,
-                }),
-                Work::Value {
-                    expr,
-                    row: Some(source),
-                    to: value,
-                },
-                Work::Emit(Instruction::Convert { value, affinity }),
-                Work::Emit(Instruction::Integer {
-                    value: 1,
-                    to: ready,
-                }),
-                Work::Here(end),
-                Work::Emit(Instruction::Return),
-            ]);
-            self.run()?;
+            match routine {
+                Routine::Column {
+                    env,
+                    source,
+                    column,
+                    label,
+                    value,
+                } => {
+                    self.env = env;
+                    self.generated(source, column, label, value)?;
+                }
+                Routine::Query {
+                    query,
+                    env,
+                    label,
+                    sink,
+                    ran,
+                    routine,
+                } => {
+                    self.env = env;
+                    self.program.plan.push(format!("SUBQUERY {}", query.0));
+                    self.query_routine(query, label, sink, ran, routine)?;
+                }
+            }
         }
         for instruction in &mut self.program.code {
             if let Some(at) = instruction.target() {
@@ -303,542 +458,17 @@ impl<'a> Compiler<'a> {
         Ok(self.program)
     }
 
-    fn query(&mut self, query: &'a Query) -> Result<()> {
-        if query.recursive.is_some() {
-            return Err(unsupported("recursive common table expressions, for now"));
-        }
-        let end = self.label()?;
-        let limit = match query.limit {
-            Some(limit) => {
-                let to = self.take(1)?;
-                self.value(limit, to)?;
-                self.emit(Instruction::WholeNumber { value: to })?;
-                self.emit(Instruction::JumpUnless { value: to, at: end })?;
-                Some(to)
-            }
-            None => None,
-        };
-        let offset = match query.offset {
-            Some(offset) => {
-                let to = self.take(1)?;
-                self.value(offset, to)?;
-                self.emit(Instruction::WholeNumber { value: to })?;
-                Some(to)
-            }
-            None => None,
-        };
-        let width = query.columns.len();
-        let mut parts = query.parts.iter();
-        if parts.any(|(compound, _)| !matches!(compound, None | Some(Compound::UnionAll))) {
-            return Err(unsupported("UNION, INTERSECT and EXCEPT, for now"));
-        }
-        let mut order_by = Vec::new();
-        for order in &query.order_by {
-            let (key, collation) = match order.key {
-                Key::Expr(expr) => (SortKey::Expr(expr), self.own_collation(expr)?),
-                Key::Column(column, collation) => {
-                    let own = query
-                        .columns
-                        .get(column)
-                        .and_then(|column| column.collation);
-                    let collation = collation.or(own).unwrap_or_default();
-                    (SortKey::Column(column), collation)
-                }
-            };
-            let order = SortOrder {
-                collation,
-                descending: order.descending,
-                nulls_first: order.nulls_first,
-            };
-            order_by.push((key, order));
-        }
-        let mut out = Output {
-            first: 0,
-            width,
-            limit,
-            offset,
-            end,
-            order_by,
-            sorter: None,
-            set: None,
-        };
-        // Whether an index can give the order is known only once the table is opened.
-        let single = match &query.parts[..] {
-            [(_, Part::Select(select))]
-                if !select.grouped
-                    && out
-                        .order_by
-                        .iter()
-                        .all(|(key, _)| matches!(key, SortKey::Expr(_))) =>
-            {
-                Some(select)
-            }
-            _ => None,
-        };
-        // The result, and behind it what else it is sorted by.
-        out.first = self.take(width.saturating_add(out.order_by.len()))?;
-        self.program.first = out.first;
-        if single.is_none() {
-            self.sorter(&mut out)?;
-        }
-        for (_, part) in &query.parts {
-            match part {
-                Part::Values(rows) => {
-                    for row in rows {
-                        let next = self.label()?;
-                        self.row(row, &out, next)?;
-                        self.here(next)?;
-                    }
-                }
-                Part::Select(select) => self.select(select, &mut out)?,
-            }
-        }
-        if let Some(sorter) = out.sorter {
-            self.emit(Instruction::SortEnd { sorter })?;
-            let top = self.label()?;
-            let row = self.label()?;
-            self.here(top)?;
-            self.emit(Instruction::SortNext {
-                sorter,
-                first: out.first,
-                at: row,
-            })?;
-            self.emit(Instruction::Jump { at: end })?;
-            self.here(row)?;
-            self.give(&out, top)?;
-            self.emit(Instruction::Jump { at: top })?;
-        }
-        self.here(end)
-    }
-
-    /// The collation that an expression is sorted and grouped by.
-    fn own_collation(&self, expr: ExprId) -> Result<Collation> {
-        self.narrow(expr)?;
-        Ok(self.resolved.collation(expr)?.unwrap_or_default())
-    }
-
-    /// Lets the rows of a query be sorted, if it has an order.
-    fn sorter(&mut self, out: &mut Output) -> Result<()> {
-        if out.order_by.is_empty() {
-            return Ok(());
-        }
-        let mut by = Vec::new();
-        for (place, (key, order)) in out.order_by.iter().enumerate() {
-            let place = match key {
-                SortKey::Column(column) => *column,
-                SortKey::Expr(_) => out.width.saturating_add(place),
-            };
-            by.push((count(place)?, *order));
-        }
-        let sorter = count(self.program.sorters.len())?;
-        self.program.sorters.push(Sorting {
-            by,
-            width: count(out.width.saturating_add(out.order_by.len()))?,
-        });
-        self.program
-            .plan
-            .push("USE TEMP B-TREE FOR ORDER BY".to_owned());
-        self.emit(Instruction::Sort {
-            sorter,
-            limit: out.limit,
-            offset: out.offset,
-        })?;
-        out.sorter = Some(sorter);
-        Ok(())
-    }
-
-    /// Finds one row, and then goes on at `next`.
-    fn row(&mut self, values: &[ExprId], out: &Output, next: Label) -> Result<()> {
-        let early = out.set.is_none() && out.sorter.is_none();
-        if early && let Some(value) = out.offset {
-            // It need not be calculated.
-            self.emit(Instruction::Skip { value, at: next })?;
-        }
-        for (value, to) in values.iter().zip(out.first..) {
-            self.value(*value, to)?;
-        }
-        if let Some(set) = out.set {
-            self.emit(Instruction::Seen {
-                set,
-                first: out.first,
-                at: next,
-            })?;
-        }
-        let Some(sorter) = out.sorter else {
-            if early {
-                self.emit(Instruction::Row)?;
-                return self.counted(out);
-            }
-            return self.give(out, next);
-        };
-        let keys = out.first.saturating_add(count(out.width)?);
-        for ((key, _), to) in out.order_by.iter().zip(keys..) {
-            let SortKey::Expr(expr) = *key else {
-                continue;
-            };
-            // Often it is a column of the result.
-            let same = values
-                .iter()
-                .zip(out.first..)
-                .find(|(value, _)| **value == expr);
-            match same {
-                Some((_, from)) => self.emit(Instruction::Copy { from, to })?,
-                None => self.value(expr, to)?,
-            }
-        }
-        self.emit(Instruction::SortAdd {
-            sorter,
-            first: out.first,
-        })
-    }
-
-    /// Gives the host the row that is ready, unless `OFFSET` skips it. If `LIMIT` is
-    /// reached that was the last.
-    fn give(&mut self, out: &Output, next: Label) -> Result<()> {
-        if let Some(value) = out.offset {
-            self.emit(Instruction::Skip { value, at: next })?;
-        }
-        self.emit(Instruction::Row)?;
-        self.counted(out)
-    }
-
-    fn counted(&mut self, out: &Output) -> Result<()> {
-        match out.limit {
-            Some(value) => self.emit(Instruction::Count { value, at: out.end }),
-            None => Ok(()),
-        }
-    }
-
-    fn select(&mut self, select: &'a Select, out: &mut Output) -> Result<()> {
-        if !select.windows.is_empty() {
-            return Err(unsupported("window functions, for now"));
-        }
-        // Brackets around one table mean nothing.
-        let mut from = &select.from;
-        let source = loop {
-            match &from[..] {
-                [] => break None,
-                [join] => match &join.item {
-                    Item::Source(source) => break Some(*source),
-                    Item::Nested(joins) => from = joins,
-                },
-                _ => return Err(unsupported("joins, for now")),
-            }
-        };
-        out.set = None;
-        if select.distinct {
-            let orders = select.columns.iter();
-            let orders = orders.map(|column| Ok(SortOrder::plain(self.own_collation(*column)?)));
-            let orders = orders.collect::<Result<Vec<_>>>()?;
-            out.set = Some(count(self.program.sets.len())?);
-            self.program.sets.push(orders.into());
-        }
-        if select.grouped {
-            return self.grouped(select, source, out);
-        }
-        let (next, done) = (self.label()?, self.label()?);
-        // A sorter that others share is there already.
-        let mut wanted = Vec::new();
-        if out.sorter.is_none() {
-            for (key, order) in &out.order_by {
-                if let SortKey::Expr(expr) = key {
-                    wanted.push((*expr, *order));
-                }
-            }
-        }
-        let scan = match source {
-            Some(source) => Some(self.enter(source, select.filter, Some(&wanted), done, out)?),
-            None => {
-                if out.sorter.is_none() {
-                    self.sorter(out)?;
-                }
-                None
-            }
-        };
-        if select.distinct {
-            self.program
-                .plan
-                .push("USE TEMP B-TREE FOR DISTINCT".to_owned());
-        }
-        self.filter(select.filter, next)?;
-        self.row(&select.columns, out, next)?;
-        self.here(next)?;
-        self.leave(scan.as_ref(), done)?;
-        self.here(done)
-    }
-
-    /// Goes on at `next` with a row for which the condition is not true.
-    fn filter(&mut self, filter: Option<ExprId>, next: Label) -> Result<()> {
-        if let Some(filter) = filter {
-            let before = self.next;
-            let value = self.take(1)?;
-            self.value(filter, value)?;
-            self.emit(Instruction::JumpUnless { value, at: next })?;
-            self.next = before;
-        }
-        Ok(())
-    }
-
     /// The end of a loop over rows.
-    fn leave(&mut self, scan: Option<&Loop>, done: Label) -> Result<()> {
-        if let Some(scan) = scan {
-            self.emit(Instruction::Next {
-                cursor: scan.cursor,
-                back: scan.back,
-                at: scan.top,
-            })?;
-            if scan.over != done {
-                self.emit(Instruction::Jump { at: scan.over })?;
-            }
+    fn leave(&mut self, scan: &Loop, done: Label) -> Result<()> {
+        self.emit(Instruction::Next {
+            cursor: scan.cursor,
+            back: scan.back,
+            at: scan.top,
+        })?;
+        if scan.over != done {
+            self.emit(Instruction::Jump { at: scan.over })?;
         }
         Ok(())
-    }
-
-    /// `GROUP BY`, or aggregates without it.
-    fn grouped(
-        &mut self,
-        select: &'a Select,
-        source: Option<SourceId>,
-        out: &mut Output,
-    ) -> Result<()> {
-        let resolved = self.resolved;
-        let grouping = count(self.program.groupings.len())?;
-        let keys = select.group_by.iter();
-        let keys = keys.map(|key| Ok(SortOrder::plain(self.own_collation(*key)?)));
-        let keys = keys.collect::<Result<Vec<_>>>()?;
-        let mut calls = Vec::new();
-        for expr in &select.aggregates {
-            let Expr::Aggregate(call) = resolved.expr(*expr) else {
-                return Err(internal("an aggregate"));
-            };
-            calls.push(&**call);
-        }
-        let mut aggregates = Vec::new();
-        for call in &calls {
-            let name = call.function.name;
-            let function = Function::named(name)
-                .ok_or_else(|| unsupported(format!("the function {name}(), for now")))?;
-            let own = match call.arguments.first() {
-                Some(argument) => self.own_collation(*argument)?,
-                None => PLAIN.collation,
-            };
-            let mut by = Vec::new();
-            for (order, place) in call.order_by.iter().zip(call.arguments.len()..) {
-                let Key::Expr(expr) = order.key else {
-                    return Err(internal("the order of an aggregate"));
-                };
-                by.push((
-                    count(place)?,
-                    SortOrder {
-                        collation: self.own_collation(expr)?,
-                        descending: order.descending,
-                        nulls_first: order.nulls_first,
-                    },
-                ));
-            }
-            aggregates.push(Aggregate {
-                function,
-                arguments: count(call.arguments.len())?,
-                distinct: call.distinct,
-                own: [SortOrder::plain(own)].into(),
-                sorting: Sorting {
-                    by,
-                    width: count(call.arguments.len().saturating_add(call.order_by.len()))?,
-                },
-            });
-        }
-        // Without groups, the first row in the order of an index is enough for one.
-        let wanted = match (&aggregates[..], &calls[..]) {
-            ([one], [call]) if one.chooses() && keys.is_empty() && call.filter.is_none() => {
-                let descending = one.function == Function::Greatest;
-                let order = one.own.first().map(|own| SortOrder {
-                    descending,
-                    nulls_first: !descending,
-                    ..*own
-                });
-                call.arguments.first().copied().zip(order)
-            }
-            _ => None,
-        };
-        let kept = self.columns_of_groups(select, out);
-        let key = self.take(keys.len())?;
-        let by_group = !keys.is_empty();
-        self.program.groupings.push(Grouping {
-            keys: keys.into(),
-            aggregates,
-            kept: count(kept.len())?,
-        });
-        let (next, done) = (self.label()?, self.label()?);
-        let mut first_only = false;
-        let scan = match source {
-            Some(source) => {
-                let mut none = Output {
-                    order_by: Vec::new(),
-                    ..out.clone()
-                };
-                let wanted = wanted.as_slice();
-                let wanted = (!wanted.is_empty()).then_some(wanted);
-                let scan = self.enter(source, select.filter, wanted, done, &mut none)?;
-                first_only = scan.sorted;
-                Some(scan)
-            }
-            None => None,
-        };
-        if by_group {
-            self.program
-                .plan
-                .push("USE TEMP B-TREE FOR GROUP BY".to_owned());
-        }
-        if select.distinct {
-            self.program
-                .plan
-                .push("USE TEMP B-TREE FOR DISTINCT".to_owned());
-        }
-        self.filter(select.filter, next)?;
-        for (expr, to) in select.group_by.iter().zip(key..) {
-            self.value(*expr, to)?;
-        }
-        self.emit(Instruction::Group {
-            first: key,
-            grouping,
-        })?;
-        let before = self.next;
-        let mut seen = None;
-        for (call, aggregate) in calls.iter().zip(0..) {
-            let skip = self.label()?;
-            self.filter(call.filter, skip)?;
-            let order = call.order_by.iter().filter_map(|order| match order.key {
-                Key::Expr(expr) => Some(expr),
-                Key::Column(..) => None,
-            });
-            let values: Vec<_> = call.arguments.iter().copied().chain(order).collect();
-            let first = self.take(values.len())?;
-            for (value, to) in values.iter().zip(first..) {
-                self.value(*value, to)?;
-            }
-            self.emit(Instruction::Step {
-                grouping,
-                aggregate,
-                first,
-            })?;
-            self.here(skip)?;
-            if first_only {
-                // Its value is needed once more.
-                seen = Some(first);
-            } else {
-                self.next = before;
-            }
-        }
-        if !kept.is_empty() {
-            let skip = self.label()?;
-            self.emit(Instruction::UnlessKept { grouping, at: skip })?;
-            let first = self.take(kept.len())?;
-            for (expr, to) in kept.iter().zip(first..) {
-                self.value(*expr, to)?;
-            }
-            self.emit(Instruction::Keep { grouping, first })?;
-            self.here(skip)?;
-        }
-        if let Some(value) = seen {
-            self.emit(Instruction::JumpIfNull { value, at: next })?;
-            self.emit(Instruction::Jump { at: done })?;
-        }
-        self.next = before;
-        self.here(next)?;
-        self.leave(scan.as_ref(), done)?;
-        self.here(done)?;
-        if !by_group {
-            // There is one group even without a row.
-            self.emit(Instruction::Group {
-                first: key,
-                grouping,
-            })?;
-        }
-        // Then a row for each group.
-        let width = calls.len().saturating_add(kept.len());
-        let first = self.take(width)?;
-        for (expr, to) in select.aggregates.iter().chain(&kept).zip(first..) {
-            let what = resolved.expr(*expr);
-            self.ready.push((what, to));
-        }
-        let (top, row, end) = (self.label()?, self.label()?, self.label()?);
-        self.here(top)?;
-        self.emit(Instruction::NextGroup {
-            grouping,
-            first,
-            at: row,
-        })?;
-        self.emit(Instruction::Jump { at: end })?;
-        self.here(row)?;
-        self.filter(select.having, top)?;
-        self.row(&select.columns, out, top)?;
-        self.emit(Instruction::Jump { at: top })?;
-        self.ready.clear();
-        self.here(end)
-    }
-
-    /// The columns that the results of a group use outside its aggregates.
-    fn columns_of_groups(&self, select: &Select, out: &Output) -> Vec<ExprId> {
-        let mut left: Vec<_> = select
-            .columns
-            .iter()
-            .chain(&select.having)
-            .copied()
-            .collect();
-        left.extend(out.order_by.iter().filter_map(|(key, _)| match key {
-            SortKey::Expr(expr) => Some(*expr),
-            SortKey::Column(_) => None,
-        }));
-        let mut found: Vec<ExprId> = Vec::new();
-        while let Some(expr) = left.pop() {
-            match self.resolved.expr(expr) {
-                Expr::Aggregate(_) => {}
-                column @ (Expr::Column(..) | Expr::Rowid(_)) => {
-                    let mut known = found.iter();
-                    if !known.any(|known| self.resolved.expr(*known) == column) {
-                        found.push(expr);
-                    }
-                }
-                other => other.values(&mut |value| left.push(value)),
-            }
-        }
-        found
-    }
-
-    /// Starts to go through the rows of a source for which `filter` can be true, and
-    /// after the last goes on at `done`. If they do not come in the order that is
-    /// wanted, they will be sorted.
-    fn enter(
-        &mut self,
-        id: SourceId,
-        filter: Option<ExprId>,
-        order: Option<&[(ExprId, SortOrder)]>,
-        done: Label,
-        out: &mut Output,
-    ) -> Result<Loop> {
-        let source = self.resolved.source(id);
-        let (SourceKind::Table(table), Some(order)) = (&source.kind, order.or(Some(&[]))) else {
-            return Err(unsupported("subqueries and views, for now"));
-        };
-        if matches!(table.kind, TableKind::Virtual { .. }) {
-            return Err(unsupported("virtual tables, for now"));
-        }
-        let wanted = access::wanted(self.resolved, id, table, order);
-        let asked = !order.is_empty();
-        let wanted = asked.then_some(wanted.as_deref()).flatten();
-        let access = access::choose(self.resolved, id, table, filter, wanted, self.planner)?;
-        self.program.plan.push(describe(table, &access));
-        if !access.sorted && out.sorter.is_none() {
-            self.sorter(out)?;
-        }
-        let (cursor, list) = self.open(id)?;
-        let index = access.index.and_then(|place| table.indexes.get(place));
-        let inside = match index {
-            Some(index) => self.by_key(cursor, table, index, &access, done)?,
-            None => self.by_row(cursor, &access, done)?,
-        };
-        self.emit(Instruction::Clear { list })?;
-        Ok(inside)
     }
 
     /// Goes through rows by number.
@@ -911,7 +541,6 @@ impl<'a> Compiler<'a> {
             top,
             over,
             back,
-            sorted: access.sorted,
         })
     }
 
@@ -1014,7 +643,6 @@ impl<'a> Compiler<'a> {
             top,
             over,
             back,
-            sorted: access.sorted,
         })
     }
 
@@ -1127,13 +755,35 @@ impl<'a> Compiler<'a> {
                         count,
                         order: *order,
                     })?;
-                    loops.push((first, count, to));
+                    loops.push((first, Some(count), to));
+                }
+                Equal::Query(query, value) => {
+                    let called = self.routine(*query, Use::Set(*value))?;
+                    self.emit(Instruction::Enter { at: called.label })?;
+                    loops.push((called.place, None, to));
                 }
             }
         }
         let mut over = done;
         for (first, count, to) in loops {
             let given = self.take(1)?;
+            let Some(count) = count else {
+                let constant = self.constant(OwnedValue::Null)?;
+                self.emit(Instruction::Constant {
+                    constant,
+                    to: given,
+                })?;
+                let next = self.label()?;
+                self.here(next)?;
+                self.emit(Instruction::SetItem {
+                    set: first,
+                    last: given,
+                    to,
+                    at: over,
+                })?;
+                over = next;
+                continue;
+            };
             self.emit(Instruction::Integer {
                 value: 0,
                 to: given,
@@ -1153,20 +803,14 @@ impl<'a> Compiler<'a> {
     }
 
     /// Opens a cursor on a table.
-    fn open(&mut self, id: SourceId) -> Result<(CursorId, u32)> {
+    fn open_table(&mut self, id: SourceId) -> Result<(CursorId, u32)> {
         let resolved = self.resolved;
         let source = resolved.source(id);
         let table = match &source.kind {
             SourceKind::Table(table) => table,
-            SourceKind::Query(_) => return Err(unsupported("subqueries and views, for now")),
-            SourceKind::Recursive(_) | SourceKind::Row(_) => {
-                return Err(internal("a source of rows"));
-            }
+            _ => return Err(internal("a source of rows")),
         };
-        if matches!(table.kind, TableKind::Virtual { .. }) {
-            return Err(unsupported("virtual tables, for now"));
-        }
-        let (root, places) = layout(table)?;
+        let places = layout(table)?;
         let cursor = self.program.cursors;
         self.program.cursors = cursor.saturating_add(1);
         let list = count(self.program.lists.len())?;
@@ -1189,19 +833,119 @@ impl<'a> Compiler<'a> {
             values,
             list,
         };
-        self.stored.insert(id, stored);
-        self.emit(Instruction::Open {
-            cursor,
-            root: root.ok_or_else(|| internal("a table that is not stored"))?,
-            keyed: table.without_rowid(),
-        })?;
+        self.env_mut()?.stored.insert(id, RowsOf::Table(stored));
+        self.open_cursor(cursor, table)?;
         Ok((cursor, list))
     }
 
-    fn stored(&self, source: SourceId, row: Option<SourceId>) -> Result<(SourceId, &Stored<'a>)> {
-        let found = |id| self.stored.get(&id).map(|stored| (id, stored));
-        let found = found(source).or_else(|| found(row?));
+    /// Does nothing if it is open.
+    fn open_cursor(&mut self, cursor: CursorId, table: &Table) -> Result<()> {
+        self.emit(Instruction::Open {
+            cursor,
+            root: table
+                .root
+                .ok_or_else(|| internal("a table that is not stored"))?,
+            keyed: table.without_rowid(),
+        })
+    }
+
+    /// The routine of a generated column.
+    fn generated(
+        &mut self,
+        source: SourceId,
+        column: usize,
+        label: Label,
+        value: Register,
+    ) -> Result<()> {
+        let RowsOf::Table(stored) = self.rows_of(source, None)?.2 else {
+            return Err(internal("a generated column"));
+        };
+        let cursor = stored.cursor;
+        let expr = stored
+            .own
+            .and_then(|own| own.generated.get(column).copied()?);
+        let (Some(expr), Some(own)) = (expr, stored.table.columns.get(column)) else {
+            return Err(internal("a generated column"));
+        };
+        let affinity = own.affinity;
+        let ready = value.saturating_add(1);
+        let end = self.label()?;
+        let constant = self.constant(OwnedValue::Null)?;
+        self.here(label)?;
+        self.plan([
+            Work::Emit(Instruction::JumpIf {
+                value: ready,
+                at: end,
+            }),
+            Work::Emit(Instruction::Constant {
+                constant,
+                to: value,
+            }),
+            Work::Emit(Instruction::IfNullRow { cursor, at: end }),
+            Work::Value {
+                expr,
+                row: Some(source),
+                to: value,
+            },
+            Work::Emit(Instruction::Convert { value, affinity }),
+            Work::Emit(Instruction::Integer {
+                value: 1,
+                to: ready,
+            }),
+            Work::Here(end),
+            Work::Emit(Instruction::Return),
+        ]);
+        self.run()
+    }
+
+    /// Where the rows of a source are, or those of the `row` that it stands for, and
+    /// what says so.
+    fn rows_of(
+        &self,
+        source: SourceId,
+        row: Option<SourceId>,
+    ) -> Result<(usize, SourceId, &RowsOf<'a>)> {
+        let mut found = self.envs().filter_map(|(place, env)| {
+            let own = |id| env.stored.get(&id).map(|rows| (place, id, rows));
+            own(source).or_else(|| own(row?))
+        });
+        let found = found.next();
         found.ok_or_else(|| internal("a source that is not open"))
+    }
+
+    /// The register that already has a column.
+    fn kept(
+        &self,
+        source: SourceId,
+        column: Option<usize>,
+        row: Option<SourceId>,
+    ) -> Option<Register> {
+        if row.is_some() {
+            // Of the table itself, for a column that is not calculated yet.
+            return None;
+        }
+        let mut found = self
+            .envs()
+            .filter_map(|(_, env)| env.columns.get(&(source, column)));
+        found.next().copied()
+    }
+
+    fn rowid(&mut self, source: SourceId, row: Option<SourceId>, to: Register) -> Result<()> {
+        if let Some(from) = self.kept(source, None, row) {
+            return self.emit(Instruction::Copy { from, to });
+        }
+        let cursor = match self.rows_of(source, row)?.2 {
+            RowsOf::Table(stored) => Some(stored.cursor),
+            RowsOf::Registers { .. } => None,
+        };
+        match cursor {
+            Some(cursor) => self.emit(Instruction::Rowid { cursor, to }),
+            // Rows of a query have none.
+            None => {
+                let constant = self.constant(OwnedValue::Null)?;
+                self.emit(Instruction::Constant { constant, to })
+            }
+        }
     }
 
     fn column(
@@ -1210,7 +954,17 @@ impl<'a> Compiler<'a> {
         row: Option<SourceId>,
         to: Register,
     ) -> Result<()> {
-        let (source, stored) = self.stored(source, row)?;
+        if let Some(from) = self.kept(source, Some(column), row) {
+            return self.emit(Instruction::Copy { from, to });
+        }
+        let (env, source, rows) = self.rows_of(source, row)?;
+        let stored = match rows {
+            RowsOf::Table(stored) => stored,
+            RowsOf::Registers { first, .. } => {
+                let from = first.saturating_add(count(column)?);
+                return self.emit(Instruction::Copy { from, to });
+            }
+        };
         let cursor = stored.cursor;
         let table = stored.table;
         if table.rowid_column == Some(column) {
@@ -1240,18 +994,18 @@ impl<'a> Compiler<'a> {
         }
         let list = stored.list;
         let value = stored.values.get(column).copied().flatten();
-        let known = self.known.get(&(source, column)).copied();
-        let routine = known.and_then(|place| self.routines.get(place));
-        let (label, value) = if let Some(routine) = routine {
-            (routine.label, routine.value)
+        let known = self.known.get(&(env, source, column)).copied();
+        let (label, value) = if let Some(known) = known {
+            known
         } else {
             let label = self.label()?;
             let value = value.ok_or_else(|| internal("a generated column"))?;
             if let Some(list) = self.program.lists.get_mut(list as usize) {
                 list.push(value.saturating_add(1));
             }
-            self.known.insert((source, column), self.routines.len());
-            self.routines.push(Routine {
+            self.known.insert((env, source, column), (label, value));
+            self.routines.push(Routine::Column {
+                env,
                 source,
                 column,
                 label,
@@ -1270,16 +1024,6 @@ impl<'a> Compiler<'a> {
         let before = self.next;
         let value = |expr: ExprId, to| Work::Value { expr, row, to };
         let written = resolved.expr(expr);
-        if matches!(
-            written,
-            Expr::Aggregate(_) | Expr::Column(..) | Expr::Rowid(_)
-        ) {
-            let mut ready = self.ready.iter();
-            // Two calls that are written alike give the same.
-            if let Some((_, from)) = ready.find(|(expr, _)| *expr == written) {
-                return self.emit(I::Copy { from: *from, to });
-            }
-        }
         match written {
             Expr::Literal(Literal::Integer(value)) => self.emit(I::Integer { value: *value, to }),
             Expr::Literal(literal) => {
@@ -1291,10 +1035,7 @@ impl<'a> Compiler<'a> {
                 to,
             }),
             Expr::Column(source, column) => self.column((*source, *column), row, to),
-            Expr::Rowid(source) => {
-                let cursor = self.stored(*source, row)?.1.cursor;
-                self.emit(I::Rowid { cursor, to })
-            }
+            Expr::Rowid(source) => self.rowid(*source, row, to),
             Expr::Not(inner) => {
                 self.plan([value(*inner, to), Work::Emit(I::Not { value: to, to })]);
                 Ok(())
@@ -1383,8 +1124,22 @@ impl<'a> Compiler<'a> {
                 Ok(())
             }
             Expr::Binary(operator, left, right) => {
-                let other = self.take(1)?;
                 let operator = *operator;
+                let width = resolved.width(*left);
+                if width > 1 {
+                    // There is no room for a row at `to`.
+                    let one = self.take(width.saturating_add(resolved.width(*right)))?;
+                    let two = one.saturating_add(count(width)?);
+                    let compared = self.compared(operator, (*left, one), (*right, two), to)?;
+                    self.plan([
+                        value(*left, one),
+                        value(*right, two),
+                        Work::Emit(compared),
+                        Work::Release(before),
+                    ]);
+                    return Ok(());
+                }
+                let other = self.take(resolved.width(*right))?;
                 let instruction = if calculates(operator) {
                     I::Calculate {
                         operator,
@@ -1393,13 +1148,7 @@ impl<'a> Compiler<'a> {
                         to,
                     }
                 } else if compares(operator) {
-                    I::Compare {
-                        operator,
-                        how: self.comparison(*left, *right)?,
-                        left: to,
-                        right: other,
-                        to,
-                    }
+                    self.compared(operator, (*left, to), (*right, other), to)?
                 } else {
                     return Err(internal("an operator"));
                 };
@@ -1418,31 +1167,25 @@ impl<'a> Compiler<'a> {
                 high,
             } => {
                 // The value is needed twice, and `to` for the first half.
-                let first = self.take(2)?;
-                let other = first.saturating_add(1);
+                let first = self.take(resolved.width(*inner))?;
+                let wide = resolved.width(*low).max(resolved.width(*high));
+                let other = self.take(wide)?;
                 let end = self.label()?;
-                let half = |operator, how, to| {
-                    Work::Emit(I::Compare {
-                        operator,
-                        how,
-                        left: first,
-                        right: other,
-                        to,
-                    })
-                };
-                let low_how = self.comparison(*inner, *low)?;
-                let high_how = self.comparison(*inner, *high)?;
+                let (own, low) = ((*inner, first), (*low, other));
+                let high = (*high, other);
+                let low_half = self.compared(Binary::GreaterEqual, own, low, to)?;
+                let high_half = self.compared(Binary::LessEqual, own, high, other)?;
                 let mut steps = vec![
                     value(*inner, first),
-                    value(*low, other),
-                    half(Binary::GreaterEqual, low_how, to),
+                    value(low.0, other),
+                    Work::Emit(low_half),
                     Work::Emit(I::Decide {
                         and: true,
                         value: to,
                         at: end,
                     }),
-                    value(*high, other),
-                    half(Binary::LessEqual, high_how, other),
+                    value(high.0, other),
+                    Work::Emit(high_half),
                     Work::Emit(I::Logic {
                         and: true,
                         left: to,
@@ -1509,8 +1252,10 @@ impl<'a> Compiler<'a> {
                 branches,
                 otherwise,
             } => {
-                let first = self.take(2)?;
-                let other = first.saturating_add(1);
+                let wide = branches.iter().map(|(when, _)| resolved.width(*when));
+                let wide = wide.max().unwrap_or(1);
+                let first = self.take(base.map_or(1, |base| resolved.width(base)))?;
+                let other = self.take(wide)?;
                 let end = self.label()?;
                 let mut steps = Vec::new();
                 steps.extend(base.map(|base| value(base, first)));
@@ -1518,13 +1263,9 @@ impl<'a> Compiler<'a> {
                     let next = self.label()?;
                     steps.push(value(*when, other));
                     if let Some(base) = base {
-                        steps.push(Work::Emit(I::Compare {
-                            operator: Binary::Equal,
-                            how: self.comparison(*base, *when)?,
-                            left: first,
-                            right: other,
-                            to: other,
-                        }));
+                        let (one, two) = ((*base, first), (*when, other));
+                        let compared = self.compared(Binary::Equal, one, two, other)?;
+                        steps.push(Work::Emit(compared));
                     }
                     steps.extend([
                         Work::Emit(I::JumpUnless {
@@ -1544,13 +1285,66 @@ impl<'a> Compiler<'a> {
             Expr::Coalesce(values) => self.first_value(values, row, to),
             Expr::Call(function, arguments) => self.call(function.name, arguments, row, to),
             Expr::Now(_) => Err(unsupported("the current time, for now")),
-            Expr::InQuery { .. } | Expr::Exists(_) | Expr::Subquery(_) => {
-                Err(unsupported("subqueries, for now"))
+            Expr::InQuery {
+                negated,
+                value: inner,
+                query,
+            } => {
+                let width = resolved.width(*inner);
+                let first = self.take(width)?;
+                let called = self.routine(*query, Use::Set(*inner))?;
+                let how = resolved.members(*inner, *query)?;
+                let mut steps = vec![value(*inner, first)];
+                for (value, how) in (first..).zip(how) {
+                    if let Some(affinity) = how.affinity {
+                        steps.push(Work::Emit(I::Adapt { value, affinity }));
+                    }
+                }
+                steps.extend([
+                    Work::Emit(I::Enter { at: called.label }),
+                    Work::Emit(I::Member {
+                        set: called.place,
+                        first,
+                        to,
+                    }),
+                ]);
+                if *negated {
+                    steps.push(Work::Emit(I::Not { value: to, to }));
+                }
+                steps.push(Work::Release(before));
+                self.plan(steps);
+                Ok(())
             }
-            Expr::Row(_) => Err(unsupported("row values, for now")),
-            Expr::Aggregate(_) | Expr::Window(..) | Expr::Raise(..) => {
-                Err(internal("an expression out of its place"))
+            Expr::Exists(query) => {
+                let called = self.routine(*query, Use::Exists)?;
+                self.emit(I::Enter { at: called.label })?;
+                self.emit(I::Copy {
+                    from: called.place,
+                    to,
+                })
             }
+            Expr::Subquery(query) => {
+                let called = self.routine(*query, Use::Value)?;
+                self.emit(I::Enter { at: called.label })?;
+                self.copy_row(called.place, to, resolved.width(expr))
+            }
+            Expr::Row(values) => {
+                let steps: Vec<_> = values
+                    .iter()
+                    .zip(to..)
+                    .map(|(one, to)| value(*one, to))
+                    .collect();
+                self.plan(steps);
+                Ok(())
+            }
+            Expr::Aggregate(_) => {
+                let from = self
+                    .envs()
+                    .find_map(|(_, env)| env.ready.get(&expr).copied());
+                let from = from.ok_or_else(|| internal("an aggregate out of its place"))?;
+                self.emit(I::Copy { from, to })
+            }
+            Expr::Window(..) | Expr::Raise(..) => Err(internal("an expression out of its place")),
         }
     }
 
@@ -1716,11 +1510,33 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn comparison(&self, left: ExprId, right: ExprId) -> Result<Comparison> {
-        self.narrow(left)?;
-        self.narrow(right)?;
-        let how = self.resolved.comparisons(left, right)?;
-        how.first().copied().ok_or_else(|| internal("a comparison"))
+    /// The comparison of two values, or rows, that are in registers.
+    fn compared(
+        &mut self,
+        operator: Binary,
+        (one, left): (ExprId, Register),
+        (two, right): (ExprId, Register),
+        to: Register,
+    ) -> Result<Instruction> {
+        let how = self.resolved.comparisons(one, two)?;
+        if let [how] = how[..] {
+            return Ok(Instruction::Compare {
+                operator,
+                how,
+                left,
+                right,
+                to,
+            });
+        }
+        let place = count(self.program.comparisons.len())?;
+        self.program.comparisons.push(how);
+        Ok(Instruction::CompareRows {
+            operator,
+            how: place,
+            left,
+            right,
+            to,
+        })
     }
 }
 
@@ -1733,9 +1549,8 @@ fn key_order(part: &IndexPart) -> KeyOrder {
     }
 }
 
-/// Where the rows of a table start, and the place of each column in them. A column
-/// that is not stored has none.
-fn layout(table: &Table) -> Result<(Option<otf_sqldb_format::PageNumber>, Vec<Option<u32>>)> {
+/// The place of each column in the rows of a table. A column that is not stored has none.
+fn layout(table: &Table) -> Result<Vec<Option<u32>>> {
     if !table.without_rowid() {
         let mut next = 0_u32;
         let places = table.columns.iter().map(|column| {
@@ -1744,7 +1559,7 @@ fn layout(table: &Table) -> Result<(Option<otf_sqldb_format::PageNumber>, Vec<Op
             next = next.saturating_add(u32::from(stored));
             place
         });
-        return Ok((table.root, places.collect()));
+        return Ok(places.collect());
     }
     let mut keys = table.indexes.iter();
     let key = keys
@@ -1764,7 +1579,7 @@ fn layout(table: &Table) -> Result<(Option<otf_sqldb_format::PageNumber>, Vec<Op
             *own = Some(count(place)?);
         }
     }
-    Ok((table.root, places))
+    Ok(places)
 }
 
 fn literal_value(literal: &Literal) -> OwnedValue {

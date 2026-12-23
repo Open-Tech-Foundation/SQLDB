@@ -72,6 +72,23 @@ keeps its last state. On 3.46.1 and 3.55.0, `max(DISTINCT a), n` over the rows (
 `columns_beside_an_aggregate_are_of_its_row` in
 `crates/otf-sqldb-engine/tests/run.rs` holds the case.
 
+### 1.7 Answers that depend on the plan
+
+Found by `tsr referee:results` on 3.55.0. SQL leaves these open, or SQLite is at odds
+with itself, so the random queries avoid them. SPEC §2.4 says what SQLDB does.
+
+- `SELECT * FROM (SELECT 1 UNION ALL SELECT CAST(2 AS REAL))` gives 1.0 and 2.0. With
+  `VALUES (1), (CAST(2 AS REAL))` in the brackets it gives 1 and 2.0. A stored row is
+  read with the affinity of its column, and one that is passed on is not.
+- `x > 2`, where `x` is a column of a compound query whose parts have different
+  affinities, compares as text or as a number, by whether the condition was moved into
+  the parts.
+- `SELECT v.k, (SELECT count(v.k) FROM t) FROM v` without a row in the view `v` gives
+  `k` its value if it is a constant there, and `NULL` if it is a column.
+- Of values that are equal and differ, `UNION` shows the last and `INTERSECT` the
+  first, but after `UNION ALL` an `ORDER BY` changes that: `SELECT 1 UNION ALL SELECT
+  1.0 UNION SELECT 2` begins with 1.0, and with `ORDER BY 1` with 1.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using

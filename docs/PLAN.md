@@ -69,7 +69,8 @@ and SQLite's `integrity_check` passes on every resulting file.
   and ranges
 - [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints
 - [x] Sorting, `DISTINCT`, aggregates, with the order of an index where it serves
-- [ ] Joins, subqueries
+- [x] Joins, subqueries, and what comes with them: views, CTEs, compound queries,
+  row values
 - [ ] Core and date functions; schema pragmas
 - [ ] The rest of `integrity_check`, which needs the schema's SQL
   (ARCHITECTURE §3.4)
@@ -79,8 +80,8 @@ is an ordinary error.
 
 ## M4: Complete SQL
 
-- [ ] CTEs, window functions, compound queries, row values
-- [ ] Views, triggers, generated columns, upsert, `RETURNING`
+- [ ] Window functions
+- [ ] Writing to views, triggers, generated columns, upsert, `RETURNING`
 - [ ] `ALTER TABLE`, `VACUUM`, `ANALYZE`
 - [ ] JSON
 - [ ] The full planner, each rewrite with a switch for tests

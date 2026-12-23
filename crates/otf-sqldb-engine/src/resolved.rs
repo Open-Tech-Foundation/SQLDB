@@ -4,6 +4,7 @@
 //! expression can have several users: `x` in `SELECT a + b AS x … ORDER BY x` is
 //! the node of `a + b`. So walk it by numbers, and visit none twice.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use otf_sqldb_format::Collation;
@@ -698,6 +699,131 @@ impl Resolved {
             .zip(&right)
             .map(|(left, right)| left.against(right))
             .collect())
+    }
+}
+
+/// What a walk has still to visit.
+#[derive(Default)]
+struct Left<'a> {
+    exprs: Vec<ExprId>,
+    queries: Vec<QueryId>,
+    joins: Vec<&'a [Join]>,
+}
+
+impl Left<'_> {
+    fn order(&mut self, order: &[Order]) {
+        self.exprs
+            .extend(order.iter().filter_map(|order| match order.key {
+                Key::Expr(expr) => Some(expr),
+                Key::Column(..) => None,
+            }));
+    }
+}
+
+impl Resolved {
+    /// Visits expressions and all in them, also in their queries, each once. What is
+    /// in one for which `visit` returns `false` is left out.
+    pub(crate) fn walk(
+        &self,
+        exprs: Vec<ExprId>,
+        queries: Vec<QueryId>,
+        visit: &mut dyn FnMut(ExprId, &Expr) -> bool,
+    ) {
+        let mut seen = (BTreeSet::new(), BTreeSet::new());
+        let mut left = Left {
+            exprs,
+            queries,
+            joins: Vec::new(),
+        };
+        loop {
+            if let Some(id) = left.exprs.pop() {
+                let expr = self.expr(id);
+                if !seen.0.insert(id) || !visit(id, expr) {
+                    continue;
+                }
+                expr.values(&mut |value| left.exprs.push(value));
+                match expr {
+                    Expr::InQuery { query, .. } | Expr::Exists(query) | Expr::Subquery(query) => {
+                        left.queries.push(*query);
+                    }
+                    Expr::Aggregate(call) | Expr::Window(call, _) => {
+                        left.exprs.extend(call.filter);
+                        left.order(&call.order_by);
+                    }
+                    _ => {}
+                }
+                if let Expr::Window(_, window) = expr {
+                    left.exprs.extend(&window.partition_by);
+                    left.order(&window.order_by);
+                    for bound in [window.frame.start, window.frame.end] {
+                        if let Bound::Preceding(expr) | Bound::Following(expr) = bound {
+                            left.exprs.push(expr);
+                        }
+                    }
+                }
+            } else if let Some(joins) = left.joins.pop() {
+                for join in joins {
+                    left.exprs.extend(&join.on);
+                    match &join.item {
+                        Item::Nested(joins) => left.joins.push(joins),
+                        Item::Source(source) => {
+                            if let SourceKind::Query(query) = self.source(*source).kind {
+                                left.queries.push(query);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(id) = left.queries.pop() {
+                if !seen.1.insert(id) {
+                    continue;
+                }
+                let query = self.query(id);
+                left.exprs.extend(query.limit.iter().chain(&query.offset));
+                left.order(&query.order_by);
+                for (_, part) in &query.parts {
+                    match part {
+                        Part::Values(rows) => left.exprs.extend(rows.iter().flatten()),
+                        Part::Select(select) => {
+                            left.joins.push(&select.from);
+                            let own = select.columns.iter().chain(&select.filter);
+                            let own = own.chain(&select.group_by).chain(&select.having);
+                            left.exprs.extend(own);
+                        }
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// The sources whose rows expressions and queries use, their own included.
+    pub(crate) fn uses(&self, exprs: Vec<ExprId>, queries: Vec<QueryId>) -> BTreeSet<SourceId> {
+        let mut found = BTreeSet::new();
+        self.walk(exprs, queries, &mut |_, expr| {
+            if let Expr::Column(source, _) | Expr::Rowid(source) = expr {
+                found.insert(*source);
+            }
+            true
+        });
+        found
+    }
+
+    /// How `IN` compares a value, or each of a row, with the columns of a query.
+    pub(crate) fn members(&self, value: ExprId, query: QueryId) -> Result<Vec<Comparison>> {
+        let query = self.query(query);
+        let own = self.sides(value)?;
+        if own.len() != query.columns.len() {
+            return Err(invalid("row value misused"));
+        }
+        own.iter()
+            .enumerate()
+            .map(|(place, side)| {
+                let other = self.result(query, place).map(|other| self.side(other));
+                let other = other.ok_or_else(|| invalid("row value misused"))??;
+                Ok(side.against(&other))
+            })
+            .collect()
     }
 }
 

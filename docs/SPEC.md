@@ -121,6 +121,9 @@ exactly.
 | `RETURNING` on a view that no trigger lets you write to is accepted, and does nothing | An error |
 | The alias of a view that is written to is unknown in `WHERE` | Known |
 | Statistics tables other than `sqlite_stat1` can be written to | An error (§6.2) |
+| Whether `1` is read as `1.0` where another part of a compound query has reals depends on the plan | It stays `1` |
+| Whether a column of a compound query is compared as text or as a number, where its parts differ in affinity, depends on the plan | It has no affinity, whatever the plan |
+| Beside an aggregate over no rows, a column of a view that is a constant can keep that value | `NULL` |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates; kept for existing ones |
 
 Any other difference is a bug. Anything unsupported is an error that names it;

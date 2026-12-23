@@ -1,9 +1,9 @@
 //! The results of queries, beside SQLite's: random tables with awkward values, and
-//! random queries of one of them.
+//! random queries of one of them, or of several.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use otf_sqldb_engine::{
@@ -12,10 +12,11 @@ use otf_sqldb_engine::{
 use otf_sqldb_sim::Rng;
 use otf_sqldb_storage::{MemoryStorage, Reader};
 use otf_sqldb_syntax::{Options, parse};
-use rusqlite::Connection;
 use rusqlite::config::DbConfig;
 use rusqlite::types::{Value, ValueRef};
+use rusqlite::{Connection, ffi};
 
+use crate::joined::Joined;
 use crate::schema;
 
 /// Values that conversions and comparisons treat in ways of their own.
@@ -627,7 +628,9 @@ impl Writer {
                 row.join(", ")
             };
             if shape == 0 {
-                core += &format!("VALUES ({}), ({})", row(self), row(self));
+                // As one `VALUES` in a compound SQLite can store them, and then it reads
+                // `1` as `1.0` if another row there has a `CAST(… AS REAL)`.
+                core += &format!("VALUES ({}) UNION ALL VALUES ({})", row(self), row(self));
             } else {
                 core += &format!("SELECT {}", row(self));
                 if shape > 1 {
@@ -678,6 +681,12 @@ impl Writer {
     }
 }
 
+/// The instructions that SQLite may run for a query, in thousands. With more, the query
+/// is given up.
+const MOST: u64 = 5_000;
+/// How many times as many SQLDB may.
+const TIMES: u64 = 10;
+
 /// What was compared.
 #[derive(Debug, Default)]
 pub struct Summary {
@@ -691,6 +700,10 @@ pub struct Summary {
     pub searched: u64,
     /// Those that SQLDB does not support yet.
     pub unsupported: u64,
+    /// Those that take SQLite too long.
+    pub given_up: u64,
+    /// Those that take only SQLDB too long.
+    pub slow: u64,
     /// Those that SQLite answers in our way only without its index.
     pub contradicted: u64,
     /// The table with the query, and what differs.
@@ -759,6 +772,8 @@ fn parameters() -> [(OwnedValue, Value); 4] {
 /// A database, as both read it.
 pub struct Table {
     connection: Connection,
+    /// How many thousand instructions SQLite has run for a query.
+    ran: Arc<AtomicU64>,
     reader: Reader<MemoryStorage>,
     schema: Schema,
 }
@@ -772,8 +787,17 @@ impl Table {
     pub fn new(directory: &Path, made: &[String]) -> Result<Self, String> {
         let path = directory.join("results.db");
         let _ = std::fs::remove_file(&path);
-        let connection = Connection::open(&path).map_err(|error| error.to_string())?;
-        let set = |sql: &str| connection.execute_batch(sql);
+        let mut connection = Connection::open(&path).map_err(|error| error.to_string())?;
+        let ran = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&ran);
+        let over = move || count.fetch_add(1, Ordering::Relaxed) > MOST;
+        connection
+            .progress_handler(1000, Some(over))
+            .map_err(|error| error.to_string())?;
+        let set = |sql: &str| {
+            ran.store(0, Ordering::Relaxed);
+            connection.execute_batch(sql)
+        };
         set("PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; BEGIN")
             .map_err(|error| error.to_string())?;
         for sql in made {
@@ -787,6 +811,7 @@ impl Table {
         let schema = schema::read(&reader)?;
         Ok(Self {
             connection,
+            ran,
             reader,
             schema,
         })
@@ -807,7 +832,11 @@ impl Table {
         let program = compile_with(&resolved, &limits, planner)?;
         let searched = program.plan().iter().any(|line| line.starts_with("SEARCH"));
         let given = parameters().map(|(ours, _)| ours);
-        let mut running = program.run(&self.reader, &given, RunLimits::default(), None);
+        let limits = RunLimits {
+            steps: Some(MOST * TIMES * 1000),
+            ..RunLimits::default()
+        };
+        let mut running = program.run(&self.reader, &given, limits, None);
         let mut rows = Vec::new();
         while let Some(row) = running.next()? {
             rows.push(row.map(ours).collect());
@@ -816,6 +845,7 @@ impl Table {
     }
 
     fn their_rows(&self, sql: &str) -> rusqlite::Result<Vec<Row>> {
+        self.ran.store(0, Ordering::Relaxed);
         let mut statement = self.connection.prepare(sql)?;
         for (place, (_, value)) in parameters().iter().enumerate() {
             if place < statement.parameter_count() {
@@ -840,12 +870,25 @@ impl Table {
     ) -> Result<(), String> {
         summary.queries += 1;
         let theirs = self.their_rows(sql);
+        if let Err(error) = &theirs
+            && error.sqlite_error_code() == Some(ffi::ErrorCode::OperationInterrupted)
+        {
+            summary.given_up += 1;
+            return Ok(());
+        }
         for lookups in [true, false] {
             let ours = self.our_rows(sql, Planner { lookups });
             if let Err(error) = &ours
                 && matches!(error.kind, ErrorKind::Unsupported(_))
             {
                 summary.unsupported += 1;
+                return Ok(());
+            }
+            if let Err(error) = &ours
+                && theirs.is_ok()
+                && matches!(error.kind, ErrorKind::Limit("instructions run"))
+            {
+                summary.slow += 1;
                 return Ok(());
             }
             let ours = match (ours, &theirs) {
@@ -913,6 +956,7 @@ impl Table {
         }
         ours.sort();
         if let Some(limit) = sql.rfind(" LIMIT ")
+            && !sql[limit..].contains(')')
             && count.0 == count.1
         {
             // Which rows it gives is not defined, only of what.
@@ -977,21 +1021,56 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
         }
     }
     drop(table);
+    shrink(directory, &made, differ, &mut summary);
+    Ok(summary)
+}
+
+/// Adds the differences to the summary, each with the statements that it needs.
+fn shrink(
+    directory: &Path,
+    made: &[String],
+    differ: Vec<((String, Defined), String)>,
+    summary: &mut Summary,
+) {
     for (query, mut what) in differ {
         // Without the rows that do not matter.
-        let mut made = made.clone();
+        let mut made = made.to_vec();
         for place in (1..made.len()).rev() {
             let left_out = made.remove(place);
             let again = Table::new(directory, &made)
                 .map(|table| table.compare((&query.0, query.1), &mut Summary::default()));
             match again {
-                Ok(Err(still)) => what = still,
+                // Not if that is only another error.
+                Ok(Err(still)) if still.contains("no such") == what.contains("no such") => {
+                    what = still;
+                }
                 _ => made.insert(place, left_out),
             }
         }
         let sql = format!("{};\n{}", made.join(";\n"), query.0);
         summary.findings.push((sql, what));
     }
+}
+
+/// Compares some random queries on several random tables.
+///
+/// # Errors
+///
+/// When the tables cannot be made.
+pub fn joined(directory: &Path, seed: u64) -> Result<Summary, String> {
+    let mut writer = Joined::new(seed);
+    let made = writer.made();
+    let table = Table::new(directory, &made).map_err(|error| format!("seed {seed}: {error}"))?;
+    let mut summary = Summary::default();
+    let mut differ = Vec::new();
+    for _ in 0..100 {
+        let query = writer.statement();
+        if let Err(what) = table.compare((&query.0, query.1), &mut summary) {
+            differ.push((query, what));
+        }
+    }
+    drop(table);
+    shrink(directory, &made, differ, &mut summary);
     Ok(summary)
 }
 
@@ -1005,8 +1084,11 @@ pub fn these(directory: &Path, script: &str) -> Result<Summary, String> {
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
     let lines = script.lines().map(str::trim);
     let lines = lines.filter(|line| !line.is_empty() && !line.starts_with("--"));
-    let (queries, made): (Vec<_>, Vec<_>) =
-        lines.partition(|line| line.starts_with("SELECT") || line.starts_with("VALUES"));
+    let (queries, made): (Vec<_>, Vec<_>) = lines.partition(|line| {
+        ["SELECT", "VALUES", "WITH"]
+            .iter()
+            .any(|word| line.starts_with(word))
+    });
     let made: Vec<_> = made.into_iter().map(str::to_owned).collect();
     let table = Table::new(directory, &made)?;
     let mut summary = Summary::default();
@@ -1036,7 +1118,12 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
         let directory = directory.join(job.to_string());
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         while Instant::now() < until && all.lock().unwrap().findings.len() < 50 {
-            let found = round(&directory, next.fetch_add(1, Ordering::Relaxed))?;
+            let seed = next.fetch_add(1, Ordering::Relaxed);
+            // One table and several take turns.
+            let found = match seed % 2 {
+                0 => round(&directory, seed)?,
+                _ => joined(&directory, seed)?,
+            };
             let mut all = all.lock().unwrap();
             all.queries += found.queries;
             all.answered += found.answered;
@@ -1044,6 +1131,8 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
             all.searched += found.searched;
             all.unsupported += found.unsupported;
             all.contradicted += found.contradicted;
+            all.given_up += found.given_up;
+            all.slow += found.slow;
             all.findings.extend(found.findings);
         }
         Ok(())
@@ -1068,13 +1157,16 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
 pub fn summarize(summary: &Summary) -> String {
     let mut text = format!(
         "{} queries compared with SQLite, {} answered by both with {} rows, {} with a \
-         lookup, {} not supported yet, {} that SQLite answers in two ways, \
+         lookup, {} not supported yet, {} given up, {} too slow only here, \
+         {} that SQLite answers in two ways, \
          {} differences.",
         summary.queries,
         summary.answered,
         summary.rows,
         summary.searched,
         summary.unsupported,
+        summary.given_up,
+        summary.slow,
         summary.contradicted,
         summary.findings.len()
     );

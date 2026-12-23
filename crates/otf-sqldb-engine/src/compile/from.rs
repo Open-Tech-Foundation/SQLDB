@@ -1,0 +1,1027 @@
+//! What follows `FROM`: which rows are combined, in which order, as loops in loops.
+//!
+//! Tables joined without `LEFT`, `RIGHT` or `FULL` are a [`Group`], which can be gone
+//! through in any order. `a RIGHT JOIN b` is `b LEFT JOIN a`. For a `FULL JOIN` the
+//! rows of the right side are kept in a store, with a mark on those that found a
+//! partner; the others come at the end.
+//!
+//! The innermost code is there once. Where an outer join needs it again, for a row of
+//! `NULL`s, it jumps there, and a register says where to go on afterwards.
+
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+use otf_sqldb_syntax::Binary;
+
+use super::{Compiler, Label, Loop, Output, RowsOf, SortKey, Use, count, internal, unsupported};
+use crate::access::{self, Known, ROWS, describe};
+use crate::error::Result;
+use crate::program::{Instruction, Register};
+use crate::resolved::{Expr, ExprId, Item, Join, QueryId, Select, SourceId, SourceKind};
+use crate::sort::SortOrder;
+use crate::table::TableKind;
+
+type GroupId = usize;
+type OuterId = usize;
+
+#[derive(Clone, Copy)]
+enum Node {
+    Source(SourceId),
+    Outer(OuterId),
+}
+
+/// What is joined so that only pairs that match remain.
+#[derive(Default)]
+struct Group {
+    items: Vec<Node>,
+    /// What must be true of a row.
+    filters: Vec<ExprId>,
+    /// Whether the order of the items was asked for, with `CROSS`.
+    fixed: bool,
+}
+
+/// Rows of the left side stay without a partner too, and if it is `full` those of the
+/// right.
+struct Outer {
+    full: bool,
+    left: GroupId,
+    right: GroupId,
+    on: Vec<ExprId>,
+}
+
+#[derive(Default)]
+struct Tree {
+    groups: Vec<Group>,
+    /// Each after those in it.
+    outers: Vec<Outer>,
+}
+
+impl Tree {
+    fn group(&mut self, group: Group) -> GroupId {
+        self.groups.push(group);
+        self.groups.len().saturating_sub(1)
+    }
+
+    /// The sources in a group.
+    fn sources(&self, group: GroupId) -> BTreeSet<SourceId> {
+        let mut found = BTreeSet::new();
+        let mut left = vec![group];
+        while let Some(group) = left.pop() {
+            for item in self.groups.get(group).iter().flat_map(|group| &group.items) {
+                match item {
+                    Node::Source(source) => {
+                        found.insert(*source);
+                    }
+                    Node::Outer(outer) => {
+                        let outer = self.outers.get(*outer);
+                        left.extend(outer.iter().flat_map(|outer| [outer.left, outer.right]));
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+/// Something still to be opened.
+enum Task {
+    /// With conditions from outside it that its rows must meet too.
+    Group(GroupId, Rc<[ExprId]>),
+    /// The items of a group from `at` on, in an order that was chosen.
+    Items {
+        order: Vec<Node>,
+        at: usize,
+        /// The conditions that were not asked yet.
+        filters: Vec<ExprId>,
+        /// All that can help to find rows.
+        terms: Rc<[ExprId]>,
+    },
+    /// The right side of an outer join.
+    Right(OuterId, Option<Right>),
+    /// What follows when both sides have a row.
+    Match(OuterId, Flags, Option<Right>),
+}
+
+/// For a `FULL JOIN`: its store, where the rows go, the number of the next, and
+/// whether those without a partner are being given.
+#[derive(Clone, Copy)]
+struct Right {
+    store: u32,
+    first: Register,
+    place: Register,
+    last: Register,
+    again: Label,
+    body: Label,
+}
+
+/// Of an outer join.
+#[derive(Clone, Copy)]
+struct Flags {
+    /// Whether the row on the left found a partner.
+    matched: Register,
+    /// Whether it is being given without one.
+    alone: Register,
+    /// The code for a pair, and where to go when the row on the left is done.
+    body: Label,
+    over: Label,
+}
+
+/// What is to be written behind the innermost code, the last first.
+enum Close {
+    Loop {
+        inside: Loop,
+        next: Label,
+        done: Label,
+    },
+    /// Of rows from a store or a routine.
+    Again {
+        top: Label,
+        next: Label,
+        done: Label,
+    },
+    /// Where a pair is done.
+    Pair {
+        next: Label,
+        flags: Flags,
+        right: Option<Right>,
+    },
+    /// Where all partners of a row are done.
+    Partners {
+        here: Label,
+        flags: Flags,
+        nulls: Vec<SourceId>,
+    },
+    /// Where all rows of the left side are done.
+    Rest {
+        here: Label,
+        right: Right,
+        nulls: Vec<SourceId>,
+    },
+}
+
+/// What is known while loops are opened.
+struct State {
+    /// Where to go on when a row does not fit.
+    fail: Label,
+    closes: Vec<Close>,
+    /// The sources that have no row yet.
+    unbound: BTreeSet<SourceId>,
+    /// Whether no loop was opened yet.
+    first: bool,
+    /// Whether it is still open if the rows must be sorted.
+    unsorted: bool,
+    /// Whether they come in the order that was wanted.
+    sorted: bool,
+    /// For a query of the source that depends on rows further out, whether it ran.
+    loaded: Vec<(SourceId, Register)>,
+}
+
+/// The loops of a query.
+pub(super) struct Opened {
+    /// Where to go on with the next row.
+    pub next: Label,
+    pub sorted: bool,
+    /// All that it reads from.
+    pub sources: BTreeSet<SourceId>,
+    closes: Vec<Close>,
+}
+
+impl<'a> Compiler<'a> {
+    fn tree(&self, from: &'a [Join]) -> Tree {
+        // Brackets that are being read, with the join they are in.
+        struct Open<'a> {
+            left: std::slice::Iter<'a, Join>,
+            group: Group,
+            inside: Option<&'a Join>,
+        }
+        let open = |joins: &'a [Join], inside| Open {
+            left: joins.iter(),
+            group: Group::default(),
+            inside,
+        };
+        let mut tree = Tree::default();
+        let mut stack = vec![open(from, None)];
+        while let Some(mut own) = stack.pop() {
+            let (join, item) = match own.left.next() {
+                Some(join) => match &join.item {
+                    Item::Source(source) => {
+                        let item = Group {
+                            items: vec![Node::Source(*source)],
+                            ..Group::default()
+                        };
+                        (join, item)
+                    }
+                    Item::Nested(joins) => {
+                        stack.push(own);
+                        stack.push(open(joins, Some(join)));
+                        continue;
+                    }
+                },
+                None => match (own.inside, stack.pop()) {
+                    (Some(join), Some(outside)) => {
+                        let item = std::mem::replace(&mut own, outside).group;
+                        (join, item)
+                    }
+                    _ => {
+                        // The last group is the whole.
+                        tree.group(own.group);
+                        break;
+                    }
+                },
+            };
+            let mut on = Vec::new();
+            for expr in &join.on {
+                self.split(*expr, &mut on);
+            }
+            if join.left || join.right {
+                let before = tree.group(std::mem::take(&mut own.group));
+                let item = tree.group(item);
+                let swapped = join.right && !join.left;
+                let (left, right) = if swapped {
+                    (item, before)
+                } else {
+                    (before, item)
+                };
+                tree.outers.push(Outer {
+                    full: join.left && join.right,
+                    left,
+                    right,
+                    on,
+                });
+                let outer = tree.outers.len().saturating_sub(1);
+                own.group.items.push(Node::Outer(outer));
+            } else {
+                own.group.items.extend(item.items);
+                own.group.filters.extend(item.filters);
+                own.group.filters.extend(on);
+                own.group.fixed |= item.fixed || join.cross;
+            }
+            stack.push(own);
+        }
+        tree
+    }
+
+    /// The conditions that all must be true for this one to be.
+    fn split(&self, expr: ExprId, to: &mut Vec<ExprId>) {
+        let mut left = vec![expr];
+        while let Some(expr) = left.pop() {
+            match self.resolved.expr(expr) {
+                Expr::Binary(Binary::And, one, two) => left.extend([*two, *one]),
+                _ => to.push(expr),
+            }
+        }
+    }
+
+    /// Asks conditions as early as they can be: what only is about the left side of an
+    /// outer join before it, and what in an `ON` only is about the right side there.
+    fn push_down(&self, tree: &mut Tree) {
+        let Some(root) = tree.groups.len().checked_sub(1) else {
+            return;
+        };
+        let own = tree.sources(root);
+        let mut left = vec![root];
+        while let Some(id) = left.pop() {
+            let Some(group) = tree.groups.get_mut(id) else {
+                continue;
+            };
+            let filters = std::mem::take(&mut group.filters);
+            let outers: Vec<_> = group
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    Node::Outer(outer) => Some(*outer),
+                    Node::Source(_) => None,
+                })
+                .collect();
+            let sides: Vec<_> = outers
+                .iter()
+                .filter_map(|outer| {
+                    let outer = tree.outers.get(*outer)?;
+                    // A row on the left that is left out here would leave one on the
+                    // right without a partner.
+                    let sources = (!outer.full).then(|| tree.sources(outer.left));
+                    Some((outer.left, sources.unwrap_or_default()))
+                })
+                .collect();
+            for filter in filters {
+                let uses: BTreeSet<_> = self.uses(filter).intersection(&own).copied().collect();
+                let fits = |(_, sources): &&(_, BTreeSet<_>)| uses.is_subset(sources);
+                let to = match sides.iter().find(fits) {
+                    Some((to, _)) if !uses.is_empty() => *to,
+                    _ => id,
+                };
+                if let Some(group) = tree.groups.get_mut(to) {
+                    group.filters.push(filter);
+                }
+            }
+            for id in outers {
+                let Some(outer) = tree.outers.get_mut(id) else {
+                    continue;
+                };
+                left.extend([outer.left, outer.right]);
+                if outer.full {
+                    continue;
+                }
+                let on = std::mem::take(&mut outer.on);
+                let (outside, right) = (outer.left, outer.right);
+                let outside = tree.sources(outside);
+                let (both, own): (Vec<_>, Vec<_>) = on
+                    .into_iter()
+                    .partition(|filter| !self.uses(*filter).is_disjoint(&outside));
+                if let Some(group) = tree.groups.get_mut(right) {
+                    group.filters.extend(own);
+                }
+                if let Some(outer) = tree.outers.get_mut(id) {
+                    outer.on = both;
+                }
+            }
+        }
+    }
+
+    /// The sources that an expression uses, those of its queries included.
+    fn uses(&self, expr: ExprId) -> Rc<BTreeSet<SourceId>> {
+        let mut known = self.expr_uses.borrow_mut();
+        let found = known
+            .entry(expr)
+            .or_insert_with(|| Rc::new(self.resolved.uses(vec![expr], Vec::new())));
+        Rc::clone(found)
+    }
+
+    fn query_uses(&self, query: QueryId) -> Rc<BTreeSet<SourceId>> {
+        let mut known = self.query_uses.borrow_mut();
+        let found = known
+            .entry(query)
+            .or_insert_with(|| Rc::new(self.resolved.uses(Vec::new(), vec![query])));
+        Rc::clone(found)
+    }
+
+    /// Starts to go through the rows that a query is about. What follows is done for
+    /// each, until [`Self::close`]. If they do not come in the `wanted` order, a sorter
+    /// is made for `out`.
+    pub(super) fn open(
+        &mut self,
+        select: &'a Select,
+        wanted: &[(ExprId, SortOrder)],
+        out: &mut Output,
+        done: Label,
+    ) -> Result<Opened> {
+        let mut tree = self.tree(&select.from);
+        let root = tree.groups.len().saturating_sub(1);
+        if let (Some(filter), Some(group)) = (select.filter, tree.groups.last_mut()) {
+            self.split(filter, &mut group.filters);
+        }
+        self.push_down(&mut tree);
+        let sources = tree.sources(root);
+        let mut state = State {
+            fail: done,
+            closes: Vec::new(),
+            unbound: sources.clone(),
+            first: true,
+            unsorted: false,
+            sorted: false,
+            loaded: Vec::new(),
+        };
+        for source in &sources {
+            if let SourceKind::Query(query) = self.resolved.source(*source).kind
+                && self.resolved.query(query).correlated
+            {
+                let loaded = self.take(1)?;
+                self.emit(Instruction::Integer {
+                    value: 0,
+                    to: loaded,
+                })?;
+                state.loaded.push((*source, loaded));
+            }
+        }
+        let mut stores: Vec<(OuterId, Right)> = Vec::new();
+        if tree.outers.iter().any(|outer| outer.full) {
+            let needed = self.needed(select, &tree, out);
+            for (id, outer) in tree.outers.iter().enumerate() {
+                if outer.full {
+                    let right = self.keep_right(&tree, outer, &needed, &stores, &state)?;
+                    stores.push((id, right));
+                }
+            }
+        }
+        state.unsorted = true;
+        self.run_tasks(
+            &tree,
+            Task::Group(root, Rc::new([])),
+            &stores,
+            wanted,
+            out,
+            &mut state,
+        )?;
+        if state.unsorted {
+            self.sorter(out)?;
+        }
+        Ok(Opened {
+            next: state.fail,
+            sorted: state.sorted,
+            sources,
+            closes: state.closes,
+        })
+    }
+
+    /// The columns of sources that a query uses anywhere. Without a place, the row
+    /// number.
+    fn needed(
+        &self,
+        select: &Select,
+        tree: &Tree,
+        out: &Output,
+    ) -> BTreeSet<(SourceId, Option<usize>)> {
+        let own = select.columns.iter().chain(&select.group_by);
+        let own = own.chain(&select.having).chain(&select.aggregates);
+        let mut exprs: Vec<_> = own.copied().collect();
+        exprs.extend(tree.groups.iter().flat_map(|group| &group.filters));
+        exprs.extend(tree.outers.iter().flat_map(|outer| &outer.on));
+        exprs.extend(out.order_by.iter().filter_map(|(key, _)| match key {
+            SortKey::Expr(expr) => Some(*expr),
+            SortKey::Column(_) => None,
+        }));
+        let mut found = BTreeSet::new();
+        self.resolved.walk(exprs, Vec::new(), &mut |_, expr| {
+            match expr {
+                Expr::Column(source, column) => found.insert((*source, Some(*column))),
+                Expr::Rowid(source) => found.insert((*source, None)),
+                _ => false,
+            };
+            true
+        });
+        found
+    }
+
+    /// Puts the rows of the right side of a `FULL JOIN` in a store. From then on its
+    /// columns are in registers.
+    fn keep_right(
+        &mut self,
+        tree: &Tree,
+        outer: &Outer,
+        needed: &BTreeSet<(SourceId, Option<usize>)>,
+        stores: &[(OuterId, Right)],
+        state: &State,
+    ) -> Result<Right> {
+        let sources = tree.sources(outer.right);
+        let columns: Vec<_> = needed
+            .iter()
+            .filter(|(source, _)| sources.contains(source))
+            .copied()
+            .collect();
+        let store = count(self.program.stores.len())?;
+        self.program.stores.push(count(columns.len())?);
+        self.program
+            .plan
+            .push("MATERIALIZE FOR FULL JOIN".to_owned());
+        self.emit(Instruction::Drop { store })?;
+        let done = self.label()?;
+        let mut own = State {
+            fail: done,
+            closes: Vec::new(),
+            unbound: state.unbound.clone(),
+            first: true,
+            unsorted: false,
+            sorted: false,
+            loaded: state.loaded.clone(),
+        };
+        let mut none = Output::none(done);
+        let inner = Task::Group(outer.right, Rc::new([]));
+        // Those in it have their stores already, and their columns in registers.
+        self.run_tasks(tree, inner, stores, &[], &mut none, &mut own)?;
+        let first = self.take(columns.len())?;
+        for ((source, column), to) in columns.iter().zip(first..) {
+            match column {
+                Some(column) => self.column((*source, *column), None, to)?,
+                None => self.rowid(*source, None, to)?,
+            }
+        }
+        self.emit(Instruction::Put { store, first })?;
+        self.close(own.closes)?;
+        self.here(done)?;
+        self.nest();
+        let env = self.env_mut()?;
+        env.columns.extend(columns.iter().copied().zip(first..));
+        env.kept.extend(sources);
+        let place = self.take(2)?;
+        Ok(Right {
+            store,
+            first,
+            place,
+            last: place.saturating_add(1),
+            again: self.label()?,
+            body: self.label()?,
+        })
+    }
+
+    fn bound(&self, expr: ExprId, state: &State) -> bool {
+        self.uses(expr).is_disjoint(&state.unbound)
+    }
+
+    fn run_tasks(
+        &mut self,
+        tree: &Tree,
+        task: Task,
+        stores: &[(OuterId, Right)],
+        wanted: &[(ExprId, SortOrder)],
+        out: &mut Output,
+        state: &mut State,
+    ) -> Result<()> {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            match task {
+                Task::Group(id, outside) => {
+                    let group = tree.groups.get(id).ok_or_else(|| internal("a group"))?;
+                    let terms: Rc<[_]> = group.filters.iter().chain(&*outside).copied().collect();
+                    let order = self.arrange(tree, group, &terms, &state.unbound)?;
+                    tasks.push(Task::Items {
+                        order,
+                        at: 0,
+                        filters: group.filters.clone(),
+                        terms,
+                    });
+                }
+                Task::Items {
+                    order,
+                    at,
+                    filters,
+                    terms,
+                } => {
+                    let (now, filters): (Vec<_>, Vec<_>) = filters
+                        .into_iter()
+                        .partition(|filter| self.bound(*filter, state));
+                    for filter in now {
+                        self.filter(Some(filter), state.fail)?;
+                    }
+                    let Some(item) = order.get(at).copied() else {
+                        if filters.is_empty() {
+                            continue;
+                        }
+                        return Err(internal("a condition on what is not there"));
+                    };
+                    tasks.push(Task::Items {
+                        order,
+                        at: at.saturating_add(1),
+                        filters,
+                        terms: Rc::clone(&terms),
+                    });
+                    let id = match item {
+                        Node::Source(source) => {
+                            self.open_source(source, &terms, wanted, out, state)?;
+                            state.unbound.remove(&source);
+                            continue;
+                        }
+                        Node::Outer(id) => id,
+                    };
+                    let outer = tree.outers.get(id).ok_or_else(|| internal("a join"))?;
+                    if !outer.full {
+                        tasks.push(Task::Right(id, None));
+                        tasks.push(Task::Group(outer.left, terms));
+                        continue;
+                    }
+                    let mut stores = stores.iter();
+                    let right = stores.find(|(of, _)| *of == id);
+                    let right = right.ok_or_else(|| internal("a store"))?.1;
+                    if std::mem::take(&mut state.unsorted) {
+                        self.sorter(out)?;
+                    }
+                    self.emit(Instruction::Unmark { store: right.store })?;
+                    self.emit(Instruction::Integer {
+                        value: 0,
+                        to: right.last,
+                    })?;
+                    let here = self.label()?;
+                    state.closes.push(Close::Rest {
+                        here,
+                        right,
+                        nulls: tree.sources(outer.left).into_iter().collect(),
+                    });
+                    state.fail = here;
+                    tasks.push(Task::Right(id, Some(right)));
+                    tasks.push(Task::Group(outer.left, Rc::new([])));
+                }
+                Task::Right(id, right) => {
+                    let outer = tree.outers.get(id).ok_or_else(|| internal("a join"))?;
+                    let matched = self.take(2)?;
+                    let flags = Flags {
+                        matched,
+                        alone: matched.saturating_add(1),
+                        body: match right {
+                            Some(right) => right.body,
+                            None => self.label()?,
+                        },
+                        over: self.label()?,
+                    };
+                    for to in [flags.matched, flags.alone] {
+                        self.emit(Instruction::Integer { value: 0, to })?;
+                    }
+                    let here = self.label()?;
+                    let sources = tree.sources(outer.right);
+                    state.closes.push(Close::Partners {
+                        here,
+                        flags,
+                        nulls: sources.iter().copied().collect(),
+                    });
+                    state.fail = here;
+                    tasks.push(Task::Match(id, flags, right));
+                    let Some(right) = right else {
+                        let terms = outer.on.iter().copied().collect();
+                        tasks.push(Task::Group(outer.right, terms));
+                        continue;
+                    };
+                    self.fetch(right.store, right.place, right.first, state)?;
+                    for source in &sources {
+                        state.unbound.remove(source);
+                    }
+                }
+                Task::Match(id, flags, right) => {
+                    let outer = tree.outers.get(id).ok_or_else(|| internal("a join"))?;
+                    for filter in &outer.on {
+                        self.filter(Some(*filter), state.fail)?;
+                    }
+                    self.emit(Instruction::Integer {
+                        value: 1,
+                        to: flags.matched,
+                    })?;
+                    if let Some(Right { store, place, .. }) = right {
+                        self.emit(Instruction::Mark { store, place })?;
+                    }
+                    self.here(flags.body)?;
+                    let next = self.label()?;
+                    state.closes.push(Close::Pair { next, flags, right });
+                    state.fail = next;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts a loop over a store.
+    fn fetch(
+        &mut self,
+        store: u32,
+        place: Register,
+        first: Register,
+        state: &mut State,
+    ) -> Result<()> {
+        self.emit(Instruction::Integer {
+            value: 0,
+            to: place,
+        })?;
+        let (top, next, done) = (self.label()?, self.label()?, self.label()?);
+        self.here(top)?;
+        self.emit(Instruction::Fetch {
+            store,
+            place,
+            first,
+            at: done,
+        })?;
+        state.closes.push(Close::Again { top, next, done });
+        state.fail = next;
+        Ok(())
+    }
+
+    /// The order in which to go through the items of a group: the one that seems to
+    /// cost least of those that start with each of them and go on with the cheapest.
+    fn arrange(
+        &self,
+        tree: &Tree,
+        group: &Group,
+        terms: &[ExprId],
+        unbound: &BTreeSet<SourceId>,
+    ) -> Result<Vec<Node>> {
+        /// With more items only one start is tried.
+        const STARTS: usize = 8;
+        let items = &group.items;
+        if group.fixed || !self.planner.lookups || items.len() < 2 {
+            return Ok(items.clone());
+        }
+        let starts = if items.len() > STARTS { 1 } else { items.len() };
+        let mut best: Option<(u64, Vec<Node>)> = None;
+        for start in 0..starts {
+            let mut unbound = unbound.clone();
+            let mut left: Vec<_> = items.iter().copied().enumerate().collect();
+            let mut order = Vec::with_capacity(items.len());
+            let (mut total, mut rows) = (0_u64, 1_u64);
+            while !left.is_empty() {
+                let mut next = None;
+                for (place, (item, node)) in left.iter().enumerate() {
+                    if order.is_empty() && *item != start {
+                        continue;
+                    }
+                    let (cost, found) = self.cost(tree, *node, terms, &unbound)?;
+                    if next.is_none_or(|(_, least, _)| cost < least) {
+                        next = Some((place, cost, found));
+                    }
+                }
+                let Some((place, cost, found)) = next else {
+                    return Err(internal("an order of tables"));
+                };
+                total = total.saturating_add(rows.saturating_mul(cost));
+                rows = rows.saturating_mul(found);
+                let (_, node) = left.remove(place);
+                match node {
+                    Node::Source(source) => {
+                        unbound.remove(&source);
+                    }
+                    Node::Outer(id) => {
+                        let outer = tree.outers.get(id).ok_or_else(|| internal("a join"))?;
+                        for side in [outer.left, outer.right] {
+                            for source in tree.sources(side) {
+                                unbound.remove(&source);
+                            }
+                        }
+                    }
+                }
+                order.push(node);
+            }
+            if best.as_ref().is_none_or(|(least, _)| total < *least) {
+                best = Some((total, order));
+            }
+        }
+        best.map(|(_, order)| order)
+            .ok_or_else(|| internal("an order of tables"))
+    }
+
+    /// What it costs to find the rows of an item, and how many they may be.
+    fn cost(
+        &self,
+        tree: &Tree,
+        node: Node,
+        terms: &[ExprId],
+        unbound: &BTreeSet<SourceId>,
+    ) -> Result<(u64, u64)> {
+        let whole = (ROWS, ROWS);
+        let mut terms = terms.to_vec();
+        let source = match node {
+            Node::Source(source) => source,
+            Node::Outer(id) => {
+                let outer = tree.outers.get(id).filter(|outer| !outer.full);
+                let left = outer.and_then(|outer| tree.groups.get(outer.left));
+                match left.map(|left| (&left.items[..], left)) {
+                    Some(([Node::Source(source)], left)) => {
+                        terms.extend(&left.filters);
+                        *source
+                    }
+                    _ => return Ok(whole),
+                }
+            }
+        };
+        match &self.resolved.source(source).kind {
+            SourceKind::Table(table) => {
+                let known = Known {
+                    unbound,
+                    uses: &|query| self.query_uses(query),
+                };
+                let access = access::choose(
+                    self.resolved,
+                    source,
+                    table,
+                    &terms,
+                    None,
+                    self.planner,
+                    &known,
+                )?;
+                Ok((access.cost, access.rows))
+            }
+            SourceKind::Query(_) => Ok((ROWS / 256, ROWS / 256)),
+            _ => Ok((1, 1)),
+        }
+    }
+
+    /// Starts a loop over the rows of one source.
+    fn open_source(
+        &mut self,
+        id: SourceId,
+        terms: &[ExprId],
+        wanted: &[(ExprId, SortOrder)],
+        out: &mut Output,
+        state: &mut State,
+    ) -> Result<()> {
+        let first = std::mem::take(&mut state.first);
+        let unsorted = std::mem::take(&mut state.unsorted);
+        let resolved = self.resolved;
+        let query = match &resolved.source(id).kind {
+            SourceKind::Table(table) => {
+                if matches!(table.kind, TableKind::Virtual { .. }) {
+                    return Err(unsupported("virtual tables, for now"));
+                }
+                let known = Known {
+                    unbound: &state.unbound,
+                    uses: &|query| self.query_uses(query),
+                };
+                let order = if unsorted && !wanted.is_empty() {
+                    access::wanted(resolved, id, table, wanted, &known)
+                } else {
+                    None
+                };
+                let access = access::choose(
+                    resolved,
+                    id,
+                    table,
+                    terms,
+                    order.as_deref(),
+                    self.planner,
+                    &known,
+                )?;
+                self.program.plan.push(describe(table, &access));
+                state.sorted = unsorted && access.sorted;
+                if unsorted && !access.sorted {
+                    self.sorter(out)?;
+                }
+                let (cursor, list) = self.open_table(id)?;
+                let index = access.index.and_then(|place| table.indexes.get(place));
+                let (next, done) = (self.label()?, self.label()?);
+                let inside = match index {
+                    Some(index) => self.by_key(cursor, table, index, &access, done)?,
+                    None => self.by_row(cursor, &access, done)?,
+                };
+                self.emit(Instruction::Clear { list })?;
+                state.closes.push(Close::Loop { inside, next, done });
+                state.fail = next;
+                return Ok(());
+            }
+            SourceKind::Query(query) => *query,
+            SourceKind::Recursive(query) => {
+                if unsorted {
+                    self.sorter(out)?;
+                }
+                let from = self.recursive_row(*query)?;
+                let width = resolved.query(*query).columns.len();
+                let to = self.registers_for(id, width)?;
+                for (from, to) in (from..).zip(to..).take(width) {
+                    self.emit(Instruction::Copy { from, to })?;
+                }
+                return Ok(());
+            }
+            SourceKind::Row(_) => return Err(internal("a source of rows")),
+        };
+        if unsorted {
+            self.sorter(out)?;
+        }
+        let of = resolved.query(query);
+        let width = of.columns.len();
+        // One that is needed again is better kept, but a recursive one may have no end.
+        let again = self.again && !of.correlated && of.recursive.is_none();
+        let kept = of.materialized == Some(true) || again;
+        if first && !kept {
+            // Its rows are needed once, so it can find them as they are asked for.
+            self.program
+                .plan
+                .push(format!("CO-ROUTINE (subquery {})", query.0));
+            let to = self.registers_for(id, width)?;
+            let routine = self.take(2)?;
+            let ended = routine.saturating_add(1);
+            let start = self.coroutine(query, to, routine, ended)?;
+            self.emit(Instruction::Start { routine, at: start })?;
+            self.emit(Instruction::Integer {
+                value: 0,
+                to: ended,
+            })?;
+            let (top, next, done) = (self.label()?, self.label()?, self.label()?);
+            self.here(top)?;
+            self.emit(Instruction::Swap { routine })?;
+            self.emit(Instruction::JumpIf {
+                value: ended,
+                at: done,
+            })?;
+            state.closes.push(Close::Again { top, next, done });
+            state.fail = next;
+            return Ok(());
+        }
+        self.program
+            .plan
+            .push(format!("SCAN (subquery {})", query.0));
+        let called = self.routine(query, Use::Store)?;
+        let loaded = state.loaded.iter().find(|(of, _)| *of == id);
+        let ready = self.label()?;
+        if let Some((_, loaded)) = loaded {
+            self.emit(Instruction::JumpIf {
+                value: *loaded,
+                at: ready,
+            })?;
+        }
+        self.emit(Instruction::Enter { at: called.label })?;
+        if let Some((_, loaded)) = loaded {
+            self.emit(Instruction::Integer {
+                value: 1,
+                to: *loaded,
+            })?;
+        }
+        self.here(ready)?;
+        let to = self.registers_for(id, width)?;
+        let place = self.take(1)?;
+        self.fetch(called.place, place, to, state)
+    }
+
+    /// Gives the columns of a source registers.
+    fn registers_for(&mut self, id: SourceId, width: usize) -> Result<Register> {
+        let first = self.take(width)?;
+        let list = count(self.program.lists.len())?;
+        let end = first.saturating_add(count(width)?);
+        self.program.lists.push((first..end).collect());
+        let env = self.env_mut()?;
+        env.stored.insert(id, RowsOf::Registers { first, list });
+        Ok(first)
+    }
+
+    /// Makes the rows of sources `NULL`s.
+    fn nulls(&mut self, sources: &[SourceId]) -> Result<()> {
+        for source in sources {
+            let kept = self.columns_kept(*source);
+            if let Some(kept) = kept {
+                let list = count(self.program.lists.len())?;
+                self.program.lists.push(kept);
+                self.emit(Instruction::Clear { list })?;
+                continue;
+            }
+            let (table, list) = match self.rows_of(*source, None)?.2 {
+                RowsOf::Table(stored) => (Some((stored.cursor, stored.table)), stored.list),
+                RowsOf::Registers { list, .. } => (None, *list),
+            };
+            if let Some((cursor, table)) = table {
+                // The loops around it may never have come to where it is opened.
+                self.open_cursor(cursor, table)?;
+                self.emit(Instruction::NullRow { cursor })?;
+            }
+            self.emit(Instruction::Clear { list })?;
+        }
+        Ok(())
+    }
+
+    /// Ends loops.
+    pub(super) fn end(&mut self, opened: Opened) -> Result<()> {
+        self.close(opened.closes)
+    }
+
+    fn close(&mut self, mut closes: Vec<Close>) -> Result<()> {
+        while let Some(close) = closes.pop() {
+            match close {
+                Close::Loop { inside, next, done } => {
+                    self.here(next)?;
+                    self.leave(&inside, done)?;
+                    self.here(done)?;
+                }
+                Close::Again { top, next, done } => {
+                    self.here(next)?;
+                    self.emit(Instruction::Jump { at: top })?;
+                    self.here(done)?;
+                }
+                Close::Pair { next, flags, right } => {
+                    self.here(next)?;
+                    if let Some(right) = right {
+                        self.emit(Instruction::JumpIf {
+                            value: right.last,
+                            at: right.again,
+                        })?;
+                    }
+                    self.emit(Instruction::JumpIf {
+                        value: flags.alone,
+                        at: flags.over,
+                    })?;
+                }
+                Close::Partners { here, flags, nulls } => {
+                    self.here(here)?;
+                    self.emit(Instruction::JumpIf {
+                        value: flags.matched,
+                        at: flags.over,
+                    })?;
+                    self.emit(Instruction::Integer {
+                        value: 1,
+                        to: flags.alone,
+                    })?;
+                    self.nulls(&nulls)?;
+                    self.emit(Instruction::Jump { at: flags.body })?;
+                    self.here(flags.over)?;
+                }
+                Close::Rest { here, right, nulls } => {
+                    let end = self.label()?;
+                    self.here(here)?;
+                    self.emit(Instruction::Integer {
+                        value: 1,
+                        to: right.last,
+                    })?;
+                    self.nulls(&nulls)?;
+                    self.emit(Instruction::Integer {
+                        value: 0,
+                        to: right.place,
+                    })?;
+                    self.here(right.again)?;
+                    self.emit(Instruction::Fetch {
+                        store: right.store,
+                        place: right.place,
+                        first: right.first,
+                        at: end,
+                    })?;
+                    self.emit(Instruction::IfMarked {
+                        store: right.store,
+                        place: right.place,
+                        at: right.again,
+                    })?;
+                    self.emit(Instruction::Jump { at: right.body })?;
+                    self.here(end)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}

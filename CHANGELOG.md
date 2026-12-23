@@ -34,7 +34,7 @@ versioning: [SemVer](https://semver.org/).
   triggers they set off, and the defaults, checks, generated columns and index
   values of their tables. The `ReadOnly` and `NoSchemaChanges` policies.
   `sqlite_sequence` and `sqlite_stat1` can be written to, as dumps do.
-- `compile` and `Program::run`: queries of one table, with every operator, `CASE`,
+- `compile` and `Program::run`: queries, with every operator, `CASE`,
   `LIKE`, `GLOB`, `LIMIT` and `UNION ALL`, within limits on size, memory and work,
   and stopped when the host asks. What is missing is an error that names it.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
@@ -44,7 +44,11 @@ versioning: [SemVer](https://semver.org/).
   `total`, `avg`, `min`, `max` and `group_concat`, with `DISTINCT`, `FILTER` and
   `ORDER BY` inside. An index gives the order where it can; sorting stays within the
   memory limit.
-- `tsr referee:results`, the answers to random queries beside SQLite's.
+- Joins of every kind, subqueries, `EXISTS`, `IN` with a query, row values, views,
+  common table expressions, recursive ones too, and `UNION`, `INTERSECT` and `EXCEPT`.
+  Tables are joined in the order that seems cheapest, with lookups in the inner ones.
+- `tsr referee:results`, the answers to random queries beside SQLite's, on one table
+  and on several.
 - `tsr referee:resolve`, what random queries and writes mean to us and to SQLite.
 - `tsr referee:syntax`, our parser beside SQLite's.
 - Faster large transactions: entries are changed in place, and a transaction larger
