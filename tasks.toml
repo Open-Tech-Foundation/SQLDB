@@ -112,7 +112,12 @@ dir = "referee"
 run = "cargo run --release --quiet -- results --seconds 30"
 dir = "referee"
 
-# The same, and every statement of the SQL Logic Test corpus.
+# What random statements that write do, beside SQLite.
+[tasks."referee:writes"]
+run = "cargo run --release --quiet -- writes --seconds 30"
+dir = "referee"
+
+# As `referee:syntax`, and every statement of the SQL Logic Test corpus.
 [tasks."referee:syntax:all"]
 deps = ["slt:fetch"]
 run = "cargo run --release --quiet -- syntax --seconds 60 --scripts ../target/slt/corpus/test"

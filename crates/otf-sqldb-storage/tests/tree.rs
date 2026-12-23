@@ -306,8 +306,9 @@ fn free_pages_are_used_again() {
     let pages = header(&file).pages;
     for _ in 0..3 {
         change(&file, |changes| {
-            changes.clear(number(2))?;
-            changes.clear(number(3))
+            assert_eq!(changes.clear(number(2))?, 300);
+            assert_eq!(changes.clear(number(3))?, 300);
+            Ok(())
         });
         let reader = Reader::open(file.another()).unwrap().unwrap();
         assert_eq!(table_rows(&reader, number(2)), []);
@@ -432,7 +433,7 @@ fn a_failure_at_every_read() {
             changes.remove_row(number(2), 200)?;
             changes.put_row(number(2), 210, &blob(3000))?;
             changes.put_row(number(2), 220, &blob(0))?;
-            changes.clear(number(2))
+            changes.clear(number(2)).map(drop)
         };
         let result = all();
         failing.left.store(1000, Ordering::Relaxed);
@@ -481,7 +482,11 @@ fn damaged_chains_and_freelists() {
     for (at, value) in [(3 * SIZE + 8, 1), (36, 0)] {
         let file = empty(0);
         change(&file, |changes| changes.put_row(number(2), 1, &blob(1500)));
-        change(&file, |changes| changes.clear(number(2)));
+        change(&file, |changes| {
+            // The one row there is.
+            assert_eq!(changes.clear(number(2))?, 1);
+            Ok(())
+        });
         assert_eq!(header(&file).first_trunk, 4);
         file.write(Role::Database, at as u64, &u32::to_be_bytes(value))
             .unwrap();

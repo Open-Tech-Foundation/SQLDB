@@ -38,6 +38,8 @@ pub enum ErrorKind {
     Unsupported(String),
     /// Well formed, and still not allowed. Says why.
     Invalid(String),
+    /// A row that a constraint of its table does not allow.
+    Constraint(Constraint),
     /// More of something than the limits allow. Names it.
     Limit(&'static str),
     /// The host stopped the statement.
@@ -46,8 +48,91 @@ pub enum ErrorKind {
     Internal(String),
 }
 
+/// A constraint that a row does not meet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Constraint {
+    /// What it demands.
+    pub kind: ConstraintKind,
+    /// The table it is of. Empty for a foreign key.
+    pub table: Box<str>,
+    /// The columns it is about. None for a `CHECK`, a foreign key or an index on
+    /// expressions.
+    pub columns: Vec<Box<str>>,
+    /// Its name or, if it has none, the text of a `CHECK` or the name of an index on
+    /// expressions.
+    pub name: Option<Box<str>>,
+    /// What is to be undone.
+    pub undoes: Undoes,
+}
+
+/// The kinds of [`Constraint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)]
+#[non_exhaustive]
+pub enum ConstraintKind {
+    NotNull,
+    Check,
+    Unique,
+    PrimaryKey,
+    ForeignKey,
+    /// A value that a `STRICT` table does not take. Holds the type it has.
+    Type(&'static str),
+}
+
+/// What a failed statement leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undoes {
+    /// Nothing of it. The transaction goes on.
+    Statement,
+    /// Nothing of the transaction, as `OR ROLLBACK` asks.
+    Transaction,
+    /// What it did before it failed, as `OR FAIL` asks.
+    Nothing,
+}
+
+impl fmt::Display for Constraint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            ConstraintKind::NotNull => "NOT NULL",
+            ConstraintKind::Check => "CHECK",
+            ConstraintKind::Unique | ConstraintKind::PrimaryKey => "UNIQUE",
+            ConstraintKind::ForeignKey => return f.write_str("FOREIGN KEY constraint failed"),
+            ConstraintKind::Type(found) => {
+                let name = self.name.as_deref().unwrap_or_default();
+                write!(f, "cannot store {found} value in {name} column ")?;
+                let column = self.columns.first().map(|name| &**name);
+                return write!(f, "{}.{}", self.table, column.unwrap_or_default());
+            }
+        };
+        write!(f, "{kind} constraint failed: ")?;
+        if self.columns.is_empty() {
+            let name = self.name.as_deref().unwrap_or_default();
+            return match self.kind {
+                ConstraintKind::Unique => write!(f, "index '{name}'"),
+                _ => f.write_str(name),
+            };
+        }
+        for (place, column) in self.columns.iter().enumerate() {
+            let between = if place > 0 { ", " } else { "" };
+            write!(f, "{between}{}.{column}", self.table)?;
+        }
+        Ok(())
+    }
+}
+
 /// What functions of this crate return.
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl Error {
+    /// What is to be undone when a statement fails with this.
+    #[must_use]
+    pub fn undoes(&self) -> Undoes {
+        match &self.kind {
+            ErrorKind::Constraint(constraint) => constraint.undoes,
+            _ => Undoes::Statement,
+        }
+    }
+}
 
 impl From<ErrorKind> for Error {
     fn from(kind: ErrorKind) -> Self {
@@ -107,6 +192,7 @@ impl fmt::Display for Error {
             ErrorKind::Denied(what) => write!(f, "not allowed: {what}")?,
             ErrorKind::Unsupported(what) => write!(f, "not supported: {what}")?,
             ErrorKind::Invalid(why) => f.write_str(why)?,
+            ErrorKind::Constraint(constraint) => constraint.fmt(f)?,
             ErrorKind::Limit(what) => write!(f, "over the limit: {what}")?,
             ErrorKind::Interrupted => f.write_str("interrupted")?,
             ErrorKind::Internal(what) => write!(f, "a fault in SQLDB: {what}")?,

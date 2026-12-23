@@ -21,6 +21,9 @@ pub struct Schema {
     triggers: BTreeMap<Box<str>, Arc<Trigger>>,
     /// Those of each table or view, in the order they were made. All in lower case.
     owned: BTreeMap<Box<str>, Vec<Box<str>>>,
+    /// The foreign keys that refer to a table, by its name in lower case: the table
+    /// of each, and its place there.
+    referring: BTreeMap<Box<str>, Vec<(usize, usize)>>,
     /// Names in lower case. Tables, views and indexes share theirs.
     names: BTreeMap<Box<str>, Named>,
 }
@@ -185,6 +188,7 @@ impl Schema {
             views: Vec::new(),
             triggers: BTreeMap::new(),
             owned: BTreeMap::new(),
+            referring: BTreeMap::new(),
             names: BTreeMap::new(),
         };
         let rules = Rules {
@@ -380,6 +384,10 @@ impl Schema {
         for (at, index) in table.indexes.iter().enumerate() {
             self.name(&index.name, Named::Index(place, at))?;
         }
+        for (at, key) in table.foreign_keys.iter().enumerate() {
+            let own = self.referring.entry(folded(&key.table)).or_default();
+            own.push((place, at));
+        }
         self.tables.push(Arc::new(table));
         Ok(())
     }
@@ -462,6 +470,13 @@ impl Schema {
         };
         let table = self.tables.get(*table)?;
         Some((table, table.indexes.get(*place)?))
+    }
+
+    /// The foreign keys that refer to a table: the table that has each, and its place
+    /// there.
+    pub fn referring(&self, table: &str) -> impl Iterator<Item = (&Arc<Table>, usize)> {
+        let keys = self.referring.get(&*folded(table)).into_iter().flatten();
+        keys.filter_map(|(table, key)| Some((self.tables.get(*table)?, *key)))
     }
 
     /// The triggers of a table or view, in the order in which SQLite runs them:

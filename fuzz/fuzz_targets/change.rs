@@ -74,7 +74,10 @@ fuzz_target!(|bytes: &[u8]| {
                     model.remove(&row);
                 }),
                 _ if n > 9 => Ok(()),
-                _ => changes.clear(root).map(|()| model.clear()),
+                _ => changes.clear(root).map(|count| {
+                    assert!(!sound || count == model.len() as u64);
+                    model.clear();
+                }),
             }
         } else {
             index(&mut changes, root, what, row, &blob)
@@ -119,7 +122,7 @@ fn index(
             .map(drop),
         2 => changes.remove_entry(root, &key[..1]).map(drop),
         _ if n > -90 => Ok(()),
-        _ => changes.clear(root),
+        _ => changes.clear(root).map(drop),
     }
 }
 

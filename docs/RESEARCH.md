@@ -89,6 +89,26 @@ with itself, so the random queries avoid them. SPEC §2.4 says what SQLDB does.
   first, but after `UNION ALL` an `ORDER BY` changes that: `SELECT 1 UNION ALL SELECT
   1.0 UNION SELECT 2` begins with 1.0, and with `ORDER BY 1` with 1.
 
+### 1.8 A replaced row and its foreign keys can damage the database
+
+Found by `tsr referee:writes`, on 3.46.1 and 3.55.0. An `UPDATE` that replaces another
+row calculates its new row first. If a foreign key then changes the updated row, as it
+refers to the one that went, the old values are written back and the wrong index
+entries are removed:
+
+```sql
+PRAGMA foreign_keys = ON;
+CREATE TABLE p(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE,
+               b REFERENCES p(id) ON DELETE SET NULL);
+CREATE INDEX pb ON p(b);
+INSERT INTO p VALUES (1, 1, NULL), (2, 2, 1);
+UPDATE p SET a = 3;
+```
+
+This leaves the row (2, 3, 1), which refers to a row that is gone, and
+`integrity_check` says that a row is missing from the index `pb`. SQLDB says `FOREIGN
+KEY constraint failed` and changes nothing.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using

@@ -8,7 +8,7 @@ use otf_sqldb_syntax::Binary;
 
 use crate::affinity::Affinity;
 use crate::aggregate::Grouping;
-use crate::error::{ErrorKind, Result};
+use crate::error::{Constraint, ErrorKind, Result};
 use crate::resolved::Comparison;
 use crate::sort::{SortOrder, Sorting};
 use crate::value::OwnedValue;
@@ -413,9 +413,142 @@ pub(crate) enum Instruction {
         routine: Register,
     },
 
+    /// Fails if the value is `NULL`.
+    NotNull {
+        value: Register,
+        failure: u32,
+    },
+    /// Fails if the value is false, but not if it is `NULL`.
+    Check {
+        value: Register,
+        failure: u32,
+    },
+    Fail {
+        failure: u32,
+    },
+    /// Changes the values of a row to what its columns take, or fails in a `STRICT`
+    /// table.
+    Conform {
+        shape: u32,
+        first: Register,
+    },
+    /// Makes a number at least as large as another.
+    Raise {
+        value: Register,
+        by: Register,
+    },
+    /// A number for a new row: above all others, and above `least`.
+    NewRow {
+        root: PageNumber,
+        least: Option<Register>,
+        to: Register,
+    },
+    /// Jumps if there is a row with this number.
+    RowTaken {
+        root: PageNumber,
+        value: Register,
+        at: Place,
+    },
+    /// Jumps if there is an entry with this key and nothing in the key is `NULL`.
+    /// Copies the values of the entry in these places to registers.
+    EntryTaken {
+        root: PageNumber,
+        key: u32,
+        places: u32,
+        first: Register,
+        at: Place,
+    },
+    /// Moves to the row with this number, or jumps if there is none.
+    Locate {
+        cursor: CursorId,
+        value: Register,
+        at: Place,
+    },
+    LocateKey {
+        cursor: CursorId,
+        key: u32,
+        at: Place,
+    },
+    PutRow {
+        root: PageNumber,
+        rowid: Register,
+        record: u32,
+    },
+    PutEntry {
+        root: PageNumber,
+        key: u32,
+        record: u32,
+    },
+    /// Removes a row that is there.
+    RemoveRow {
+        root: PageNumber,
+        rowid: Register,
+    },
+    RemoveEntry {
+        root: PageNumber,
+        key: u32,
+    },
+    /// Removes everything in a tree, and counts that as rows changed.
+    Empty {
+        root: PageNumber,
+        counted: bool,
+    },
+    /// Counts a row as changed, and notes the number of one that was inserted.
+    Changed {
+        inserted: Option<Register>,
+    },
+    /// The highest row number that a table with `AUTOINCREMENT` ever had, from the
+    /// table at `root`, and the number of the row that says so, or `NULL`.
+    SequenceRead {
+        root: PageNumber,
+        table: u32,
+        to: Register,
+        row: Register,
+    },
+    SequenceWrite {
+        root: PageNumber,
+        table: u32,
+        value: Register,
+        row: Register,
+    },
+
     /// Gives the host the row in the result registers.
     Row,
     Halt,
+}
+
+/// The columns of a table, for [`Instruction::Conform`].
+#[derive(Debug, Clone)]
+pub(crate) struct Shape {
+    pub table: Box<str>,
+    pub strict: bool,
+    /// `None` for one that is right already.
+    pub columns: Vec<Option<ShapeColumn>>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ShapeColumn {
+    pub name: Box<str>,
+    pub type_name: Box<str>,
+    pub affinity: Affinity,
+}
+
+/// One value of a record that is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Part {
+    Null,
+    Register(Register),
+    /// Of a column for reals, where a whole number takes less room.
+    Real(Register),
+}
+
+/// Keys that could not be checked before the transaction ends.
+#[derive(Debug, Clone)]
+pub(crate) struct Later {
+    pub set: u32,
+    /// The table with the foreign key, and which of its keys.
+    pub child: Box<str>,
+    pub key: usize,
 }
 
 /// How a part of a key is ordered.
@@ -463,6 +596,18 @@ pub struct Program {
     pub(crate) comparisons: Vec<Vec<Comparison>>,
     /// For [`Instruction::Group`].
     pub(crate) groupings: Vec<Grouping>,
+    /// For [`Instruction::Fail`] and others.
+    pub(crate) failures: Vec<Constraint>,
+    /// For [`Instruction::Conform`].
+    pub(crate) shapes: Vec<Shape>,
+    /// For [`Instruction::PutRow`] and `PutEntry`.
+    pub(crate) records: Vec<Vec<Part>>,
+    /// For [`Instruction::EntryTaken`].
+    pub(crate) places: Vec<Vec<u32>>,
+    /// The sets whose rows are left for the end of the transaction.
+    pub(crate) later: Vec<Later>,
+    /// Whether it changes anything.
+    pub(crate) writes: bool,
     /// How it finds the rows of each table.
     pub(crate) plan: Vec<String>,
     pub(crate) registers: u32,
@@ -486,6 +631,13 @@ impl Program {
         &self.plan
     }
 
+    /// Whether it changes the database, so that it needs a transaction to
+    /// [`write`](Self::write) in.
+    #[must_use]
+    pub fn writes(&self) -> bool {
+        self.writes
+    }
+
     /// Checks that no instruction can use what the program does not have, so that
     /// the machine need not trust the compiler.
     pub(crate) fn verify(&self) -> Result<()> {
@@ -507,6 +659,16 @@ impl Program {
         let sorting = |sorter: &u32| self.sorters.get(*sorter as usize);
         let grouping = |of: &u32| self.groupings.get(*of as usize);
         let stored = |store: &u32| self.stores.get(*store as usize);
+        let failure = |failure: &u32| (*failure as usize) < self.failures.len();
+        let record = |record: &u32| {
+            let record = self.records.get(*record as usize);
+            record.is_some_and(|parts| {
+                parts.iter().all(|part| match part {
+                    Part::Null => true,
+                    Part::Register(value) | Part::Real(value) => register(value),
+                })
+            })
+        };
         for (at, instruction) in self.code.iter().enumerate() {
             use Instruction as I;
             let right = match instruction {
@@ -751,11 +913,78 @@ impl Program {
                 I::IfNullRow { cursor: id, at } => cursor(id) && place(at),
                 I::Start { routine, at } => register(routine) && place(at),
                 I::Swap { routine } => register(routine),
+                I::NotNull { value, failure: of } | I::Check { value, failure: of } => {
+                    register(value) && failure(of)
+                }
+                I::Fail { failure: of } => failure(of),
+                I::Conform { shape, first } => {
+                    let shape = self.shapes.get(*shape as usize);
+                    shape.is_some_and(|shape| range(first, shape.columns.len()))
+                }
+                I::Raise { value, by } => register(value) && register(by),
+                I::NewRow { root: _, least, to } => least.iter().all(register) && register(to),
+                I::RowTaken { root: _, value, at } => register(value) && place(at),
+                I::EntryTaken {
+                    root: _,
+                    key: of,
+                    places,
+                    first,
+                    at,
+                } => {
+                    let places = self.places.get(*places as usize);
+                    key(of) && places.is_some_and(|of| range(first, of.len())) && place(at)
+                }
+                I::Locate {
+                    cursor: id,
+                    value,
+                    at,
+                } => cursor(id) && register(value) && place(at),
+                I::LocateKey {
+                    cursor: id,
+                    key: of,
+                    at,
+                } => cursor(id) && key(of) && place(at),
+                I::PutRow {
+                    root: _,
+                    rowid,
+                    record: of,
+                } => register(rowid) && record(of),
+                I::PutEntry {
+                    root: _,
+                    key: of,
+                    record: parts,
+                } => key(of) && record(parts),
+                I::RemoveRow { root: _, rowid } => register(rowid),
+                I::RemoveEntry { root: _, key: of } => key(of),
+                I::Empty {
+                    root: _,
+                    counted: _,
+                } => true,
+                I::Changed { inserted } => inserted.iter().all(register),
+                I::SequenceRead {
+                    root: _,
+                    table,
+                    to,
+                    row,
+                } => constant(table) && register(to) && register(row),
+                I::SequenceWrite {
+                    root: _,
+                    table,
+                    value,
+                    row,
+                } => constant(table) && register(value) && register(row),
                 I::Return | I::Row | I::Halt => true,
             };
             if !right {
                 return wrong(at);
             }
+        }
+        if let Some(later) = self
+            .later
+            .iter()
+            .find(|of| of.set as usize >= self.sets.len())
+        {
+            return wrong(later.set as usize);
         }
         let ends = matches!(
             self.code.last(),
@@ -831,7 +1060,11 @@ impl Instruction {
             | I::Fetch { at, .. }
             | I::IfMarked { at, .. }
             | I::IfNullRow { at, .. }
-            | I::Start { at, .. } => Some(at),
+            | I::Start { at, .. }
+            | I::RowTaken { at, .. }
+            | I::EntryTaken { at, .. }
+            | I::Locate { at, .. }
+            | I::LocateKey { at, .. } => Some(at),
             _ => None,
         }
     }
@@ -867,6 +1100,22 @@ mod tests {
                 aggregates: Vec::new(),
                 kept: 2,
             }],
+            failures: vec![Constraint {
+                kind: crate::error::ConstraintKind::Check,
+                table: "t".into(),
+                columns: Vec::new(),
+                name: None,
+                undoes: crate::error::Undoes::Statement,
+            }],
+            shapes: vec![Shape {
+                table: "t".into(),
+                strict: false,
+                columns: vec![None, None],
+            }],
+            records: vec![vec![Part::Null, Part::Real(1)], vec![Part::Register(2)]],
+            places: vec![vec![0, 1]],
+            later: Vec::new(),
+            writes: true,
             plan: Vec::new(),
             registers: 2,
             cursors: 1,

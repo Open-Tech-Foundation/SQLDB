@@ -384,7 +384,7 @@ fn what_is_missing_is_named() {
         ("SELECT CURRENT_DATE", "the current time"),
         ("SELECT a -> 1 FROM t", "the function ->()"),
         ("SELECT abs(a) FROM t", "the function abs()"),
-        ("DELETE FROM t", "statements that write"),
+        ("DELETE FROM t", "writing to generated columns"),
     ] {
         let error = program(&schema, sql).unwrap_err();
         assert!(

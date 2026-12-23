@@ -20,11 +20,14 @@ use crate::resolved::{
     Expr, ExprId, FiredId, Join, Query, QueryId, Resolved, Source, SourceId, WriteId,
 };
 use crate::schema::Schema;
+pub use keys::ForeignKeys;
+pub(crate) use keys::replaces;
 use schema::{Job, Known};
 use scope::{Scope, ScopeId, SourceNames, With, WithId};
 
 mod expr;
 mod from;
+mod keys;
 mod query;
 mod schema;
 mod scope;
@@ -46,6 +49,8 @@ pub struct QueryLimits {
     pub expanded: usize,
     /// Instructions of its program.
     pub instructions: usize,
+    /// Not a limit, but as much a part of what a statement may do.
+    pub foreign_keys: ForeignKeys,
 }
 
 impl Default for QueryLimits {
@@ -56,6 +61,7 @@ impl Default for QueryLimits {
             tables: 64,
             expanded: 1_000_000,
             instructions: 10_000_000,
+            foreign_keys: ForeignKeys::On,
         }
     }
 }
@@ -70,6 +76,7 @@ impl QueryLimits {
             tables: 8,
             expanded: 25_000,
             instructions: 25_000,
+            foreign_keys: ForeignKeys::On,
         }
     }
 }
@@ -125,17 +132,36 @@ pub fn resolve(
         Answer::Write(write, names) => (None, Some(write), names),
         _ => return Err(ErrorKind::Limit("nesting").into()),
     };
-    loop {
-        let job = resolver.state.borrow_mut().jobs.pop_front();
-        let Some(job) = job else { break };
-        resolver.run(Request::Job(job))?;
-    }
-    let mut out = resolver.state.into_inner().out;
+    let mut out = resolver.finish()?;
     out.root = query;
     out.root_write = write;
     out.names = names;
-    schema::check_loops(&out)?;
     Ok(out)
+}
+
+/// What it takes to check a foreign key again. `None` if there is no such key.
+pub(crate) fn later(
+    later: &crate::machine::Later,
+    schema: &Schema,
+    limits: &QueryLimits,
+) -> Result<Option<Resolved>> {
+    let resolver = Resolver {
+        schema,
+        policy: &crate::policy::AllowAll,
+        limits: *limits,
+        most: limits.expanded,
+        state: RefCell::default(),
+        request: Cell::new(None),
+        depth: Cell::new(0),
+    };
+    let Some(table) = schema.table(&later.child) else {
+        return Ok(None);
+    };
+    if table.foreign_keys.len() <= later.key {
+        return Ok(None);
+    }
+    resolver.link(table, later.key, |link| link.checked = true)?;
+    resolver.finish().map(Some)
 }
 
 /// Where a part of a statement stands.
@@ -277,6 +303,27 @@ enum Slot<'a> {
 type Task<'t> = Pin<Box<dyn Future<Output = Result<Answer>> + 't>>;
 
 impl<'a> Resolver<'a> {
+    /// Resolves what the schema adds.
+    fn finish(self) -> Result<Resolved> {
+        loop {
+            let job = self.state.borrow_mut().jobs.pop_front();
+            let Some(job) = job else { break };
+            self.run(Request::Job(job))?;
+        }
+        let mut out = self.state.into_inner().out;
+        if out.links.len() > 1 {
+            // The newest acts first, as in SQLite.
+            let places = (0_usize..).zip(self.schema.tables());
+            let places: BTreeMap<_, _> = places.map(|(at, table)| (&*table.name, at)).collect();
+            out.links.sort_by_key(|link| {
+                let place = places.get(&*link.child.name).copied();
+                std::cmp::Reverse((place, link.key))
+            });
+        }
+        schema::check_loops(&out)?;
+        Ok(out)
+    }
+
     /// Resolves a part and all that is nested in it.
     fn run(&self, first: Request<'a>) -> Result<Answer> {
         let mut wake = Wake::from_waker(Waker::noop());

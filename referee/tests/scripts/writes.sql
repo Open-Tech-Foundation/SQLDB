@@ -1,0 +1,205 @@
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b TEXT DEFAULT 'x', c REAL NOT NULL DEFAULT 1);
+CREATE INDEX ta ON t(a, b);
+--
+INSERT INTO t DEFAULT VALUES;
+INSERT INTO t(a) VALUES ('7'), (2.0), (2.5), ('x');
+INSERT INTO t(c, a) VALUES (3, NULL), (-0.0, 1), (281474976710656, 2), (1e300, 3);
+INSERT INTO t(rowid, a) VALUES (NULL, 1), (100, 1), ('200', 1), (300.0, 1);
+INSERT INTO t(id) VALUES ('x');
+INSERT INTO t(id) VALUES (1.5);
+INSERT INTO t(id) VALUES (100);
+INSERT INTO t(c) VALUES (NULL);
+INSERT INTO t(id, a) VALUES (-5, 1);
+INSERT INTO t(a) SELECT a + 1 FROM t WHERE a IS NOT NULL ORDER BY id;
+INSERT INTO t(a, b) WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 3000) SELECT x % 7, x FROM n;
+UPDATE t SET a = a + 1 WHERE a = 3;
+UPDATE t SET a = NULL, b = b || a, c = id WHERE id BETWEEN 50 AND 1500;
+UPDATE t SET id = -id WHERE id > 2000;
+UPDATE t SET rowid = rowid + 1 WHERE id = 10;
+UPDATE t SET rowid = 10000 WHERE id = 11;
+UPDATE t SET id = 'x' WHERE id = 5;
+UPDATE t SET id = NULL WHERE id = 5;
+UPDATE t SET (a, b) = (SELECT 5, 'five') WHERE id = 4;
+UPDATE t SET (b, a) = ('two', 2) WHERE id = 4;
+UPDATE t SET c = NULL WHERE id = 4;
+DELETE FROM t WHERE a = 4;
+DELETE FROM t WHERE id IN (1, 2, 3, 400, 500);
+DELETE FROM t WHERE b LIKE '1%';
+DELETE FROM t;
+INSERT INTO t(a) VALUES (1);
+
+-- An empty key, and one of several columns, without row numbers.
+CREATE TABLE w(k TEXT COLLATE nocase, n, v, PRIMARY KEY (n DESC, k)) WITHOUT ROWID;
+CREATE INDEX wv ON w(v);
+CREATE UNIQUE INDEX wu ON w(v, n) WHERE v > 5;
+--
+INSERT INTO w VALUES ('a', 1, 1), ('b', 1, 2), ('a', 2, 3), ('', 0, 4);
+INSERT INTO w VALUES ('A', 1, 9);
+INSERT INTO w VALUES (NULL, 1, 9);
+INSERT OR REPLACE INTO w VALUES ('A', 1, 9);
+INSERT INTO w SELECT k || k, n + 1, v + 1 FROM w;
+UPDATE w SET k = 'B' WHERE k = 'b';
+UPDATE w SET n = n + 10;
+UPDATE w SET v = 7;
+UPDATE w SET v = 7, n = 20;
+UPDATE OR IGNORE w SET n = 20;
+DELETE FROM w WHERE n = 20 AND k > 'a';
+DELETE FROM w;
+
+-- Each way to deal with a conflict keeps other rows.
+CREATE TABLE t(a UNIQUE, b NOT NULL, c CHECK (c <> 3));
+INSERT INTO t VALUES (1, 1, 1), (2, 2, 2);
+--
+INSERT INTO t VALUES (5, 5, 5), (1, 9, 9), (6, 6, 6);
+INSERT OR FAIL INTO t VALUES (7, 7, 7), (1, 9, 9), (6, 6, 6);
+INSERT OR IGNORE INTO t VALUES (8, 8, 8), (1, 9, 9), (3, NULL, 1), (4, 4, 3), (9, 9, 9);
+INSERT OR REPLACE INTO t VALUES (10, 1, 1), (1, 9, 9), (1, 10, 10);
+INSERT OR REPLACE INTO t VALUES (11, 1, 1), (12, NULL, 1);
+INSERT OR REPLACE INTO t VALUES (11, 1, 1), (12, 1, 3);
+BEGIN;
+INSERT INTO t VALUES (20, 1, 1);
+INSERT INTO t VALUES (21, 1, 1), (20, 1, 1);
+INSERT OR ROLLBACK INTO t VALUES (22, 1, 1), (20, 1, 1);
+INSERT INTO t VALUES (23, 1, 1);
+UPDATE OR FAIL t SET a = 1 WHERE b = 1;
+UPDATE OR REPLACE t SET a = 1 WHERE b = 1;
+UPDATE t SET a = a;
+
+-- NULL is no conflict.
+CREATE TABLE t(a, b, UNIQUE (a, b));
+CREATE UNIQUE INDEX te ON t(a + b) WHERE b < 10;
+--
+INSERT INTO t VALUES (1, NULL), (1, NULL), (NULL, NULL), (NULL, NULL);
+INSERT INTO t VALUES (1, 2);
+INSERT INTO t VALUES (2, 1);
+INSERT INTO t VALUES (1, 12), (2, 11), (3, 10);
+UPDATE t SET b = 9 WHERE a = 1 AND b = 12;
+UPDATE t SET b = 9 WHERE a = 3;
+UPDATE t SET b = 9 WHERE a = 2;
+
+-- The highest number ever is kept.
+CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE);
+CREATE TABLE u(id INTEGER PRIMARY KEY AUTOINCREMENT, a);
+--
+INSERT INTO t(a) VALUES (1), (2), (3);
+DELETE FROM t WHERE id > 1;
+INSERT INTO t(a) VALUES (4);
+INSERT INTO t VALUES (10, 10);
+INSERT INTO u(a) VALUES (1);
+UPDATE t SET id = 50 WHERE id = 10;
+INSERT INTO t(a) VALUES (5);
+INSERT OR IGNORE INTO t(a) VALUES (5), (6);
+DELETE FROM t;
+INSERT INTO t(a) VALUES (1);
+UPDATE sqlite_sequence SET seq = 100 WHERE name = 't';
+INSERT INTO t(a) VALUES (2);
+DELETE FROM sqlite_sequence;
+INSERT INTO t(a) VALUES (3);
+INSERT INTO sqlite_sequence VALUES ('u', 'x');
+INSERT INTO u(a) VALUES (2);
+INSERT INTO t VALUES (-7, -7);
+
+-- A statement reads what was there before it.
+CREATE TABLE t(a, b);
+CREATE TABLE u(a, c);
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+INSERT INTO u VALUES (1, 'one'), (2, 'two'), (2, 'zwei');
+--
+INSERT INTO t SELECT * FROM t;
+INSERT INTO t SELECT a, (SELECT count(*) FROM t) FROM t;
+UPDATE t SET b = c FROM u WHERE u.a = t.a AND c <> 'zwei';
+UPDATE t SET b = (SELECT c FROM u WHERE u.a = t.a) WHERE a = 1;
+DELETE FROM t WHERE a IN (SELECT a FROM u);
+DELETE FROM u WHERE EXISTS (SELECT 1 FROM u AS v WHERE v.a = u.a AND v.rowid < u.rowid);
+
+CREATE TABLE s(a INT, b TEXT, c REAL, d BLOB, e ANY, f INTEGER NOT NULL) STRICT;
+--
+INSERT INTO s VALUES (1, 'b', 2, x'00', 'e', 0);
+INSERT INTO s VALUES ('1', 2, '3', NULL, '4', '5');
+INSERT INTO s VALUES (1.0, 2.5, 3, NULL, 4.0, 5.0);
+INSERT INTO s VALUES ('x', 'b', 2, x'00', 'e', 0);
+INSERT INTO s VALUES (1.5, 'b', 2, x'00', 'e', 0);
+INSERT INTO s VALUES (1, x'00', 2, x'00', 'e', 0);
+INSERT INTO s VALUES (1, 'b', 'x', x'00', 'e', 0);
+INSERT INTO s VALUES (1, 'b', 2, 'x', 'e', 0);
+INSERT INTO s VALUES (1, 'b', 2, x'00', 'e', NULL);
+UPDATE s SET a = b;
+UPDATE s SET b = a, c = a;
+
+-- What foreign keys do.
+CREATE TABLE p(id INTEGER PRIMARY KEY, u UNIQUE);
+CREATE TABLE c(a REFERENCES p ON DELETE CASCADE ON UPDATE CASCADE, b REFERENCES p(u) ON DELETE SET NULL ON UPDATE SET DEFAULT, k UNIQUE);
+CREATE TABLE g(a REFERENCES c(k) ON DELETE CASCADE, k);
+CREATE INDEX ca ON c(a);
+--
+INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, NULL);
+INSERT INTO c VALUES (1, 'a', 1), (1, 'b', 2), (2, NULL, 3), (NULL, 'b', 4);
+INSERT INTO g VALUES (1, 'g'), (3, 'h'), (4, 'i');
+INSERT INTO c VALUES (4, NULL, 5);
+INSERT INTO c VALUES (NULL, 'z', 6);
+UPDATE c SET a = 4 WHERE a = 2;
+UPDATE p SET id = 10 WHERE id = 1;
+UPDATE p SET u = u || 'x';
+DELETE FROM p WHERE id = 10;
+DELETE FROM p;
+
+-- A tree that refers to itself.
+CREATE TABLE t(id INTEGER PRIMARY KEY, up REFERENCES t ON DELETE CASCADE ON UPDATE CASCADE);
+CREATE INDEX tu ON t(up);
+--
+INSERT INTO t VALUES (1, 1);
+INSERT INTO t VALUES (2, 1), (3, 2), (4, 3), (6, 5), (5, 4);
+INSERT INTO t VALUES (8, 9);
+UPDATE t NOT INDEXED SET id = id + 100 WHERE id = 2;
+DELETE FROM t WHERE id = 3;
+DELETE FROM t WHERE id = 1;
+INSERT INTO t WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 900) SELECT x, iif(x > 1, x - 1, 1) FROM n;
+DELETE FROM t WHERE id = 1;
+
+-- Those that are checked at the end.
+CREATE TABLE p(id INTEGER PRIMARY KEY);
+CREATE TABLE c(a REFERENCES p DEFERRABLE INITIALLY DEFERRED);
+CREATE TABLE d(a REFERENCES p ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+--
+INSERT INTO c VALUES (1);
+BEGIN;
+INSERT INTO c VALUES (1);
+COMMIT;
+INSERT INTO p VALUES (1);
+COMMIT;
+BEGIN;
+DELETE FROM p;
+INSERT INTO c VALUES (2);
+DELETE FROM c WHERE a = 2;
+INSERT INTO p VALUES (1);
+COMMIT;
+INSERT INTO d VALUES (1);
+BEGIN;
+DELETE FROM p;
+COMMIT;
+
+-- A key that is broken only for a moment.
+CREATE TABLE t(id INTEGER PRIMARY KEY, up REFERENCES t(id));
+--
+INSERT INTO t VALUES (1, 2), (2, 3), (3, 1);
+UPDATE t SET id = id + 10, up = up + 10;
+DELETE FROM t;
+
+-- What counts as this key is up to the parent.
+CREATE TABLE p(k TEXT COLLATE nocase UNIQUE);
+CREATE TABLE c(a BLOB REFERENCES p(k), b TEXT REFERENCES p(k));
+--
+INSERT INTO p VALUES ('a'), (2.5);
+INSERT INTO c VALUES (2.5, 'A');
+INSERT INTO c VALUES (2, NULL);
+INSERT INTO c VALUES (NULL, 'b');
+DELETE FROM p WHERE k = 'a';
+UPDATE p SET k = 'A' WHERE k = 'a';
+
+-- A replaced row can change the one that is written.
+CREATE TABLE p(a INT UNIQUE ON CONFLICT REPLACE, b REFERENCES p(a) ON DELETE SET NULL, id INTEGER PRIMARY KEY);
+CREATE INDEX pb ON p(b, a);
+--
+INSERT INTO p VALUES (1, 1, 1), (2, 1, 2), (3, 2, 3);
+INSERT INTO p VALUES (1, 1, 9);
+UPDATE p NOT INDEXED SET a = 3 WHERE id = 2;

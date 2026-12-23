@@ -14,6 +14,7 @@ use otf_sqldb_format::{
 
 use crate::cache::PageRef;
 use crate::cursor::{Level, payload};
+use crate::log::to_u64;
 use crate::set::PageSet;
 use crate::{Changes, Error, Result, Source, Storage};
 
@@ -248,20 +249,22 @@ impl<S: Storage> Changes<S> {
         })
     }
 
-    /// Removes everything in a table or index, which stays.
+    /// Removes everything in a table or index, which stays. Returns how many rows
+    /// or entries that were.
     ///
     /// # Errors
     ///
     /// As [`put_row`](Self::put_row).
-    pub fn clear(&mut self, root: PageNumber) -> Result<()> {
+    pub fn clear(&mut self, root: PageNumber) -> Result<u64> {
         self.sound()?;
-        let (kind, pages) = self.tree_pages(root)?;
+        let (kind, pages, count) = self.tree_pages(root)?;
         self.whole(|changes| {
             for page in pages.iter().filter(|page| *page != root) {
                 changes.free(page)?;
             }
             changes.write(root, kind, &[], None)
-        })
+        })?;
+        Ok(count)
     }
 
     /// Removes a table or index with everything in it.
@@ -274,7 +277,7 @@ impl<S: Storage> Changes<S> {
         if root == PageNumber::MIN {
             return Err(corrupt(root, "the schema cannot be removed"));
         }
-        let (_, pages) = self.tree_pages(root)?;
+        let (_, pages, _) = self.tree_pages(root)?;
         self.whole(|changes| pages.iter().try_for_each(|page| changes.free(page)))
     }
 
@@ -718,10 +721,11 @@ impl<S: Storage> Changes<S> {
         Ok(())
     }
 
-    /// All pages of a tree with their overflow pages, and the kind of its
-    /// leaves.
-    fn tree_pages(&self, root: PageNumber) -> Result<(Kind, PageSet)> {
+    /// The kind of the leaves of a tree, all its pages with their overflow pages,
+    /// and how many entries it has.
+    fn tree_pages(&self, root: PageNumber) -> Result<(Kind, PageSet, u64)> {
         let mut pages = PageSet::default();
+        let mut count = 0_u64;
         let mut waiting = vec![root];
         let mut leaves = None;
         while let Some(number) = waiting.pop() {
@@ -744,13 +748,16 @@ impl<S: Storage> Changes<S> {
                 return Err(corrupt(number, "a page of another kind of tree"));
             }
             waiting.extend(page.right());
+            if page.kind() != Kind::TableInterior {
+                count = count.saturating_add(to_u64(page.len()));
+            }
             for index in 0..page.len() {
                 waiting.extend(page.item(index).map_err(wrong)?.child);
                 let cell = page.cell(index).map_err(wrong)?;
                 self.add_chain(number, cell, &mut pages, |_| {})?;
             }
         }
-        Ok((leaves.unwrap_or(Kind::TableLeaf), pages))
+        Ok((leaves.unwrap_or(Kind::TableLeaf), pages, count))
     }
 
     /// A trunk page of the freelist: the next one, and the free pages it lists.

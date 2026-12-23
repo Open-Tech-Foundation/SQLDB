@@ -142,7 +142,7 @@ impl<'a> Compiler<'a> {
         self.emit(I::Return)
     }
 
-    fn set(&mut self, orders: Vec<SortOrder>, width: usize) -> Result<u32> {
+    pub(super) fn set(&mut self, orders: Vec<SortOrder>, width: usize) -> Result<u32> {
         let set = count(self.program.sets.len())?;
         self.program.sets.push(SetOf {
             orders: orders.into(),

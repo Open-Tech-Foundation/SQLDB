@@ -717,7 +717,7 @@ fn text(bytes: &[u8]) -> String {
     bytes.escape_ascii().to_string()
 }
 
-fn ours(value: &OwnedValue) -> String {
+pub(crate) fn ours(value: &OwnedValue) -> String {
     match value {
         OwnedValue::Null => "NULL".to_owned(),
         OwnedValue::Integer(value) => value.to_string(),
@@ -727,7 +727,7 @@ fn ours(value: &OwnedValue) -> String {
     }
 }
 
-fn theirs(value: ValueRef<'_>) -> String {
+pub(crate) fn theirs(value: ValueRef<'_>) -> String {
     match value {
         ValueRef::Null => "NULL".to_owned(),
         ValueRef::Integer(value) => value.to_string(),

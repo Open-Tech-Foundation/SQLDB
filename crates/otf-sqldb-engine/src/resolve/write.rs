@@ -12,6 +12,7 @@ use otf_sqldb_syntax::{
 };
 
 use super::from::named_tables;
+use super::keys::{Change, replaces};
 use super::schema::Job;
 use super::scope::{Content, Scope, ScopeId, SourceNames, Visible, is_rowid};
 use super::{Context, Resolver, Rows, Rule, Writing, number};
@@ -155,7 +156,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// A source that stands for one row of another.
-    fn row(&self, of: SourceId, asked: bool) -> Result<SourceId> {
+    pub(super) fn row(&self, of: SourceId, asked: bool) -> Result<SourceId> {
         let names = SourceNames::Row(Rc::new(self.names_of(of)), asked);
         let source = Source {
             kind: SourceKind::Row(of),
@@ -318,6 +319,21 @@ impl<'a> Resolver<'a> {
                 format!("{width} values for {} columns", fields.len())
             };
             return Err(self.fail_name(context, &insert.table.name, ErrorKind::Invalid(why)));
+        }
+        if let Some(table) = goal.table {
+            self.keys(table, Change::Insert)?;
+            if replaces(table, insert.or) {
+                self.keys(table, Change::Delete)?;
+            }
+            if table.autoincrement {
+                let numbers = self.schema.table("sqlite_sequence");
+                let root = numbers.and_then(|numbers| numbers.root);
+                let lost = || ErrorKind::Schema {
+                    object: "sqlite_sequence".to_owned(),
+                    why: "it is missing".to_owned(),
+                };
+                self.state.borrow_mut().out.sequence = Some(root.ok_or_else(lost)?);
+            }
         }
         let mut triggers = Vec::new();
         self.fire(&goal, &Event::Insert, &mut triggers)?;
@@ -590,6 +606,17 @@ impl<'a> Resolver<'a> {
             Some(filter) => Some(self.scalar(context, filter).await?),
             None => None,
         };
+        if let Some(table) = goal.table {
+            let fields = set.iter().flat_map(|set| set.fields.iter().flatten());
+            let columns = fields.filter_map(|field| match field {
+                Field::Column(column) => Some(*column),
+                Field::Rowid => table.rowid_column,
+            });
+            self.keys(table, Change::Update(columns.collect()))?;
+            if replaces(table, update.or) {
+                self.keys(table, Change::Delete)?;
+            }
+        }
         let mut triggers = Vec::new();
         self.fire(&goal, &event, &mut triggers)?;
         Ok(Write {
@@ -651,6 +678,9 @@ impl<'a> Resolver<'a> {
             Some(filter) => Some(self.scalar(context, filter).await?),
             None => None,
         };
+        if let Some(table) = goal.table {
+            self.keys(table, Change::Delete)?;
+        }
         let mut triggers = Vec::new();
         self.fire(&goal, &event, &mut triggers)?;
         Ok(Write {

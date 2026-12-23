@@ -27,8 +27,10 @@ use crate::value::{OwnedValue, PLAIN};
 
 mod from;
 mod query;
+mod write;
 
 use query::{Adapted, Called};
+use write::{Children, Remover, Scans};
 
 /// A place in the program that is not known yet, by its number.
 type Label = u32;
@@ -87,6 +89,14 @@ enum Routine {
         /// one that says that it ended.
         routine: Option<(Register, Register)>,
     },
+    /// Removes a row of the table with this name.
+    Remove(Box<str>),
+    /// Looks for rows that refer to a key, by the number of the foreign key.
+    Children(usize),
+    /// Does what foreign keys ask for.
+    Drain,
+    /// Checks the foreign keys that had no parent.
+    Checks,
 }
 
 /// Where the rows of a source are.
@@ -187,6 +197,19 @@ struct Compiler<'a> {
     again: bool,
     expr_uses: RefCell<BTreeMap<ExprId, Rc<BTreeSet<SourceId>>>>,
     query_uses: RefCell<BTreeMap<QueryId, Rc<BTreeSet<SourceId>>>>,
+    scans: &'a Scans,
+    /// Where loops over stores end, by where they start.
+    ends: BTreeMap<Label, Label>,
+    /// By the names of their tables in lower case.
+    removers: BTreeMap<Box<str>, Remover>,
+    /// By the number of a foreign key, as all that follows.
+    children: BTreeMap<usize, Children>,
+    /// The sets of keys whose rows are gone, or else changed.
+    queues: BTreeMap<(usize, bool), u32>,
+    /// The sets of keys that may have no parent.
+    pending: BTreeMap<usize, u32>,
+    drain: Option<Label>,
+    checks: Option<Label>,
 }
 
 /// A loop over rows: the cursor that moves, where it goes on with the next row, and
@@ -264,36 +287,79 @@ pub fn compile_with(
     limits: &QueryLimits,
     planner: Planner,
 ) -> Result<Program> {
-    let Some(query) = resolved.root else {
-        return Err(unsupported("statements that write, for now"));
-    };
-    let mut compiler = Compiler {
-        resolved,
-        planner,
-        most: limits.instructions,
-        program: Program {
-            columns: resolved.names().to_vec(),
-            ..Program::default()
-        },
-        labels: Vec::new(),
-        work: Vec::new(),
-        next: 0,
-        envs: vec![Env::default()],
-        env: 0,
-        routines: Vec::new(),
-        known: BTreeMap::new(),
-        called: BTreeMap::new(),
-        results: Vec::new(),
-        again: false,
-        expr_uses: RefCell::default(),
-        query_uses: RefCell::default(),
-    };
-    for query in resolved.queries() {
-        let first = compiler.take(query.columns.len().saturating_add(1))?;
-        compiler.results.push(first);
+    let scans = Scans::new(resolved);
+    let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
+    match (resolved.root, resolved.root_write) {
+        (Some(query), _) => compiler.query(query, Sink::Host)?,
+        (None, Some(write)) => compiler.write(write)?,
+        (None, None) => return Err(internal("a statement")),
     }
-    compiler.query(query, Sink::Host)?;
     compiler.finish()
+}
+
+/// A program that checks a foreign key which a row broke for a while, with its values
+/// as parameters. Fails if one still does. `None` if there is no such key any more.
+///
+/// # Errors
+///
+/// When the key makes no sense, or as [`compile`].
+pub fn check_later(
+    later: &crate::machine::Later,
+    schema: &crate::Schema,
+    limits: &QueryLimits,
+) -> Result<Option<Program>> {
+    let Some(resolved) = crate::resolve::later(later, schema, limits)? else {
+        return Ok(None);
+    };
+    let scans = Scans::new(&resolved);
+    let mut compiler = Compiler::new(&resolved, &scans, limits, Planner::default())?;
+    compiler.program.writes = true;
+    compiler.check_key()?;
+    compiler.finish().map(Some)
+}
+
+impl<'a> Compiler<'a> {
+    fn new(
+        resolved: &'a Resolved,
+        scans: &'a Scans,
+        limits: &QueryLimits,
+        planner: Planner,
+    ) -> Result<Self> {
+        let mut compiler = Compiler {
+            resolved,
+            scans,
+            ends: BTreeMap::new(),
+            removers: BTreeMap::new(),
+            children: BTreeMap::new(),
+            queues: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            drain: None,
+            checks: None,
+            planner,
+            most: limits.instructions,
+            program: Program {
+                columns: resolved.names().to_vec(),
+                ..Program::default()
+            },
+            labels: Vec::new(),
+            work: Vec::new(),
+            next: 0,
+            envs: vec![Env::default()],
+            env: 0,
+            routines: Vec::new(),
+            known: BTreeMap::new(),
+            called: BTreeMap::new(),
+            results: Vec::new(),
+            again: false,
+            expr_uses: RefCell::default(),
+            query_uses: RefCell::default(),
+        };
+        for query in resolved.queries() {
+            let first = compiler.take(query.columns.len().saturating_add(1))?;
+            compiler.results.push(first);
+        }
+        Ok(compiler)
+    }
 }
 
 fn unsupported(what: impl Into<String>) -> crate::Error {
@@ -445,6 +511,22 @@ impl<'a> Compiler<'a> {
                     self.env = env;
                     self.program.plan.push(format!("SUBQUERY {}", query.0));
                     self.query_routine(query, label, sink, ran, routine)?;
+                }
+                Routine::Remove(table) => {
+                    self.env = 0;
+                    self.remover(&table)?;
+                }
+                Routine::Children(link) => {
+                    self.env = 0;
+                    self.children_routine(link)?;
+                }
+                Routine::Drain => {
+                    self.env = 0;
+                    self.drain_routine()?;
+                }
+                Routine::Checks => {
+                    self.env = 0;
+                    self.checks_routine()?;
                 }
             }
         }

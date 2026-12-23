@@ -26,13 +26,13 @@ mod value;
 
 pub use access::Planner;
 pub use affinity::Affinity;
-pub use compile::{compile, compile_with};
-pub use error::{Error, ErrorKind, Result};
+pub use compile::{check_later, compile, compile_with};
+pub use error::{Constraint, ConstraintKind, Error, ErrorKind, Result, Undoes};
 pub use functions::{Function, FunctionKind};
-pub use machine::{Rows, RunLimits, Stop};
+pub use machine::{Base, Later, Rows, RunLimits, Stop};
 pub use policy::{Access, Action, AllowAll, Inside, NoSchemaChanges, Policy, ReadOnly};
 pub use program::Program;
-pub use resolve::{QueryLimits, resolve};
+pub use resolve::{ForeignKeys, QueryLimits, resolve};
 pub use resolved::*;
 pub use schema::{Limits, Schema, Trigger, View};
 pub use table::{

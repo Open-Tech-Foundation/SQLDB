@@ -3,6 +3,7 @@
 //! - [`diff`]: random schemas, data and queries, the same for both.
 //! - [`slt`]: the SQL Logic Test corpus.
 //! - [`results`]: what SQLDB answers to random queries.
+//! - [`writes`]: what SQLDB does with random statements that write.
 //! - [`crash`]: power cuts at every write of a real workload.
 //!
 //! An engine joins by implementing [`engine::Engine`]. Everything random comes
@@ -24,3 +25,4 @@ pub mod shrink;
 pub mod slt;
 pub mod speed;
 pub mod syntax;
+pub mod writes;

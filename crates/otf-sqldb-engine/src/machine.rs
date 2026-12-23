@@ -6,16 +6,18 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use otf_sqldb_format::{KeyPart, Places, Record};
-use otf_sqldb_storage::{Cursor, Source};
+use otf_sqldb_storage::{Changes, Cursor, MemoryStorage, Resting, Source, Storage};
 use otf_sqldb_syntax::Binary;
 
 use crate::aggregate::Groups;
-use crate::error::{Error, ErrorKind, Result, invalid};
+use crate::error::{Error, ErrorKind, Result, Undoes, invalid};
 use crate::pattern::{Wildcards, matches, single};
 use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
 use crate::resolved::Comparison;
 use crate::sort::{Row, RowKey, Seen, Sorter, search, size};
 use crate::value::{OwnedValue, arithmetic, joined};
+
+mod change;
 
 /// The most that a statement may use while it runs.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +56,18 @@ impl RunLimits {
     }
 }
 
+/// A foreign key that a row breaks for now. It is to be checked again when the
+/// transaction ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Later {
+    /// The table that has the foreign key.
+    pub child: Box<str>,
+    /// Its place in [`Table::foreign_keys`](crate::Table::foreign_keys).
+    pub key: usize,
+    /// The values of the key.
+    pub values: Box<[OwnedValue]>,
+}
+
 /// Asked now and then whether a statement should stop, because someone cancelled it
 /// or its time is over.
 pub type Stop<'a> = &'a dyn Fn() -> bool;
@@ -66,9 +80,49 @@ struct Slot {
     made: usize,
 }
 
+/// What a program runs on: a database to read, or a transaction to change.
+pub trait Base {
+    /// Where pages are read.
+    type Source: Source;
+    /// Where the pages of a transaction are.
+    type Storage: Storage;
+
+    /// To read.
+    fn source(&self) -> &Self::Source;
+    /// To write, if that is possible.
+    fn changes(&mut self) -> Option<&mut Changes<Self::Storage>>;
+}
+
+impl<S: Source> Base for &S {
+    type Source = S;
+    type Storage = MemoryStorage;
+
+    fn source(&self) -> &S {
+        self
+    }
+
+    fn changes(&mut self) -> Option<&mut Changes<MemoryStorage>> {
+        None
+    }
+}
+
+impl<T: Storage> Base for &mut Changes<T> {
+    type Source = Changes<T>;
+    type Storage = T;
+
+    fn source(&self) -> &Changes<T> {
+        self
+    }
+
+    fn changes(&mut self) -> Option<&mut Changes<T>> {
+        Some(self)
+    }
+}
+
 /// A place in a table.
-struct Scan<'a, S> {
-    cursor: Cursor<'a, S>,
+struct Scan {
+    /// Always there, but while it is used.
+    cursor: Option<Resting>,
     /// The record of the current row, if it was needed.
     record: Vec<u8>,
     places: Places,
@@ -90,41 +144,53 @@ struct Store {
 /// What a mark counts as memory.
 const MARK: usize = 16;
 
-impl<S: Source> Scan<'_, S> {
-    /// Called when it goes to another row.
-    fn moves(&mut self) {
-        self.loaded = false;
-        self.null = false;
-    }
-
-    /// To the last entry before the current one, or if it is behind them all, the
-    /// last.
-    fn step_back(&mut self) -> Result<()> {
-        if self.cursor.is_on_entry() {
-            self.cursor.backward()?;
-        } else {
-            self.cursor.last()?;
-        }
-        Ok(())
+impl Scan {
+    /// Uses the cursor.
+    fn on<S: Source, T>(
+        &mut self,
+        source: &S,
+        act: impl FnOnce(&mut Cursor<'_, S>) -> otf_sqldb_storage::Result<T>,
+    ) -> Result<T> {
+        let resting = self.cursor.take();
+        let mut cursor = resting
+            .ok_or_else(|| internal("a cursor in use"))?
+            .on(source);
+        let done = act(&mut cursor);
+        self.cursor = Some(cursor.rest());
+        Ok(done?)
     }
 }
 
-/// The rows of a running query.
-pub struct Rows<'a, S> {
+/// To the last entry before the current one, or if it is behind them all, the last.
+fn step_back<S: Source>(cursor: &mut Cursor<'_, S>) -> otf_sqldb_storage::Result<bool> {
+    if cursor.is_on_entry() {
+        cursor.backward()
+    } else {
+        cursor.last()
+    }
+}
+
+/// The rows of a running statement.
+pub struct Rows<'a, B> {
     program: &'a Program,
-    source: &'a S,
+    base: B,
     parameters: &'a [OwnedValue],
     limits: RunLimits,
     stop: Option<Stop<'a>>,
     at: Place,
     registers: Vec<Slot>,
-    scans: Vec<Option<Scan<'a, S>>>,
+    scans: Vec<Option<Scan>>,
     returns: Vec<Place>,
     sorters: Vec<Sorter>,
     sets: Vec<Seen>,
     groups: Vec<Groups>,
     stores: Vec<Store>,
     memory: usize,
+    /// Rows inserted, updated or deleted.
+    changed: u64,
+    /// The number of the last row inserted.
+    inserted: Option<i64>,
+    later: Vec<Later>,
     /// All it has done, in instructions.
     steps: u64,
     /// When to ask again whether to stop.
@@ -132,7 +198,7 @@ pub struct Rows<'a, S> {
     done: bool,
 }
 
-impl<S> fmt::Debug for Rows<'_, S> {
+impl<B> fmt::Debug for Rows<'_, B> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Rows")
             .field("at", &self.at)
@@ -154,10 +220,34 @@ impl Program {
         parameters: &'a [OwnedValue],
         limits: RunLimits,
         stop: Option<Stop<'a>>,
-    ) -> Rows<'a, S> {
+    ) -> Rows<'a, &'a S> {
+        self.run_on(source, parameters, limits, stop)
+    }
+
+    /// The same in a transaction, which it may change. If it fails, what it did
+    /// until then stays there: [`Error::undoes`](crate::Error::undoes) says what to do
+    /// about that.
+    #[must_use]
+    pub fn write<'a, T: Storage>(
+        &'a self,
+        changes: &'a mut Changes<T>,
+        parameters: &'a [OwnedValue],
+        limits: RunLimits,
+        stop: Option<Stop<'a>>,
+    ) -> Rows<'a, &'a mut Changes<T>> {
+        self.run_on(changes, parameters, limits, stop)
+    }
+
+    fn run_on<'a, B: Base>(
+        &'a self,
+        base: B,
+        parameters: &'a [OwnedValue],
+        limits: RunLimits,
+        stop: Option<Stop<'a>>,
+    ) -> Rows<'a, B> {
         Rows {
             program: self,
-            source,
+            base,
             parameters,
             limits,
             stop,
@@ -170,6 +260,9 @@ impl Program {
             groups: self.groupings.iter().map(|_| Groups::default()).collect(),
             stores: self.stores.iter().map(|_| Store::default()).collect(),
             memory: 0,
+            changed: 0,
+            inserted: None,
+            later: Vec::new(),
             steps: 0,
             ask: 0,
             done: false,
@@ -247,7 +340,7 @@ fn internal(what: &str) -> Error {
     ErrorKind::Internal(what.to_owned()).into()
 }
 
-impl<'a, S: Source> Rows<'a, S> {
+impl<B: Base> Rows<'_, B> {
     /// The next row, or `None` after the last. After an error there are no more.
     ///
     /// # Errors
@@ -261,7 +354,15 @@ impl<'a, S: Source> Rows<'a, S> {
         }
         // Unless there is a row.
         self.done = true;
-        if !self.advance()? {
+        let more = self.advance();
+        let stays = match &more {
+            Ok(more) => !more,
+            Err(error) => error.undoes() == Undoes::Nothing,
+        };
+        if stays {
+            self.keep_later();
+        }
+        if !more? {
             self.scans.clear();
             self.sorters.clear();
             self.sets.clear();
@@ -274,6 +375,38 @@ impl<'a, S: Source> Rows<'a, S> {
         let row = self.registers.get(first..).unwrap_or_default();
         let row = row.get(..self.program.columns.len()).unwrap_or_default();
         Ok(Some(row.iter().map(|slot| &slot.value)))
+    }
+
+    /// Hands over the keys that are to be checked later.
+    fn keep_later(&mut self) {
+        for of in &self.program.later {
+            let set = self.sets.get_mut(of.set as usize).map(std::mem::take);
+            let keys = set.into_iter().flatten().map(|key| Later {
+                child: of.child.clone(),
+                key: of.key,
+                values: key.row,
+            });
+            self.later.extend(keys);
+        }
+    }
+
+    /// How many rows it inserted, updated or deleted. Not those it replaced or
+    /// changed for a foreign key.
+    #[must_use]
+    pub fn changed(&self) -> u64 {
+        self.changed
+    }
+
+    /// The number of the last row it inserted, if it did.
+    #[must_use]
+    pub fn inserted(&self) -> Option<i64> {
+        self.inserted
+    }
+
+    /// The foreign keys that are to be checked when the transaction ends, if what the
+    /// statement did stays. Known once there are no more rows, or an error.
+    pub fn take_later(&mut self) -> Vec<Later> {
+        std::mem::take(&mut self.later)
     }
 
     /// Counts work, and stops when there was too much.
@@ -344,9 +477,32 @@ impl<'a, S: Source> Rows<'a, S> {
         self.put(register, Slot { value, made })
     }
 
-    fn scan(&mut self, cursor: u32) -> Result<&mut Scan<'a, S>> {
+    fn scan(&mut self, cursor: u32) -> Result<&mut Scan> {
         let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
         scan.ok_or_else(|| internal("a cursor that is not open"))
+    }
+
+    /// Uses a cursor.
+    fn on<T>(
+        &mut self,
+        cursor: u32,
+        act: impl FnOnce(&mut Cursor<'_, B::Source>) -> otf_sqldb_storage::Result<T>,
+    ) -> Result<T> {
+        let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
+        let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
+        scan.on(self.base.source(), act)
+    }
+
+    /// Moves a cursor to another row.
+    fn go<T>(
+        &mut self,
+        cursor: u32,
+        act: impl FnOnce(&mut Cursor<'_, B::Source>) -> otf_sqldb_storage::Result<T>,
+    ) -> Result<T> {
+        let scan = self.scan(cursor)?;
+        scan.loaded = false;
+        scan.null = false;
+        self.on(cursor, act)
     }
 
     fn jump_if(&mut self, jump: bool, at: Place) {
@@ -452,12 +608,14 @@ impl<'a, S: Source> Rows<'a, S> {
                 if place.is_some() {
                     return Ok(());
                 }
+                let source = self.base.source();
+                let cursor = if keyed {
+                    Cursor::on_index(source, root)
+                } else {
+                    Cursor::on_table(source, root)
+                };
                 *place = Some(Scan {
-                    cursor: if keyed {
-                        Cursor::on_index(self.source, root)
-                    } else {
-                        Cursor::on_table(self.source, root)
-                    },
+                    cursor: Some(cursor.rest()),
                     record: Vec::new(),
                     places: Places::default(),
                     loaded: false,
@@ -466,24 +624,23 @@ impl<'a, S: Source> Rows<'a, S> {
                 Ok(())
             }
             I::First { cursor, back, at } => {
-                let scan = self.scan(cursor)?;
-                scan.moves();
-                let found = if back {
-                    scan.cursor.last()?
-                } else {
-                    scan.cursor.first()?
-                };
+                let found = self.go(
+                    cursor,
+                    |cursor| {
+                        if back { cursor.last() } else { cursor.first() }
+                    },
+                )?;
                 self.jump_if(!found, at);
                 Ok(())
             }
             I::Next { cursor, back, at } => {
-                let scan = self.scan(cursor)?;
-                scan.moves();
-                let found = if back {
-                    scan.cursor.backward()?
-                } else {
-                    scan.cursor.forward()?
-                };
+                let found = self.go(cursor, |cursor| {
+                    if back {
+                        cursor.backward()
+                    } else {
+                        cursor.forward()
+                    }
+                })?;
                 self.jump_if(found, at);
                 Ok(())
             }
@@ -519,11 +676,10 @@ impl<'a, S: Source> Rows<'a, S> {
                 self.set(to, value)
             }
             I::Rowid { cursor, to } => {
-                let scan = self.scan(cursor)?;
-                if scan.null {
+                if self.scan(cursor)?.null {
                     return self.give(to, OwnedValue::Null);
                 }
-                let number = scan.cursor.rowid()?;
+                let number = self.on(cursor, |cursor| cursor.rowid())?;
                 let number = number.ok_or_else(|| internal("a row without a number"))?;
                 self.give(to, OwnedValue::Integer(number))
             }
@@ -607,6 +763,24 @@ impl<'a, S: Source> Rows<'a, S> {
                 self.at = next;
                 Ok(())
             }
+            I::NotNull { .. }
+            | I::Check { .. }
+            | I::Fail { .. }
+            | I::Conform { .. }
+            | I::Raise { .. }
+            | I::NewRow { .. }
+            | I::RowTaken { .. }
+            | I::EntryTaken { .. }
+            | I::Locate { .. }
+            | I::LocateKey { .. }
+            | I::PutRow { .. }
+            | I::PutEntry { .. }
+            | I::RemoveRow { .. }
+            | I::RemoveEntry { .. }
+            | I::Empty { .. }
+            | I::Changed { .. }
+            | I::SequenceRead { .. }
+            | I::SequenceWrite { .. } => self.write(instruction),
             I::Row | I::Halt => Err(internal("a step")),
         }
     }
@@ -622,12 +796,12 @@ impl<'a, S: Source> Rows<'a, S> {
                 at,
             } => {
                 let number = self.integer(value)?;
-                let scan = self.scan(cursor)?;
-                scan.moves();
-                if !scan.cursor.seek_row(number)? && back {
-                    scan.step_back()?;
-                }
-                let found = scan.cursor.is_on_entry();
+                let found = self.go(cursor, |cursor| {
+                    if !cursor.seek_row(number)? && back {
+                        step_back(cursor)?;
+                    }
+                    Ok(cursor.is_on_entry())
+                })?;
                 self.jump_if(!found, at);
                 Ok(())
             }
@@ -638,7 +812,7 @@ impl<'a, S: Source> Rows<'a, S> {
                 at,
             } => {
                 let most = self.integer(value)?;
-                let number = self.scan(cursor)?.cursor.rowid()?;
+                let number = self.on(cursor, |cursor| cursor.rowid())?;
                 let number = number.ok_or_else(|| internal("a row without a number"))?;
                 let past = if back { number < most } else { number > most };
                 self.jump_if(past, at);
@@ -648,9 +822,7 @@ impl<'a, S: Source> Rows<'a, S> {
                 let OwnedValue::Integer(number) = *self.get(value)? else {
                     return Err(lost());
                 };
-                let scan = self.scan(cursor)?;
-                scan.moves();
-                if scan.cursor.seek_row(number)? {
+                if self.go(cursor, |cursor| cursor.seek_row(number))? {
                     Ok(())
                 } else {
                     Err(lost())
@@ -664,10 +836,12 @@ impl<'a, S: Source> Rows<'a, S> {
                 at,
             } => {
                 self.seek(cursor, key, after)?;
-                if back {
-                    self.scan(cursor)?.step_back()?;
-                }
-                let found = self.scan(cursor)?.cursor.is_on_entry();
+                let found = self.go(cursor, |cursor| {
+                    if back {
+                        step_back(cursor)?;
+                    }
+                    Ok(cursor.is_on_entry())
+                })?;
                 self.jump_if(!found, at);
                 Ok(())
             }
@@ -1094,12 +1268,15 @@ impl<'a, S: Source> Rows<'a, S> {
         let key = key_parts(self.program, &self.registers, key)?;
         let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
         let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
-        scan.moves();
-        Ok(if after {
-            scan.cursor.seek_after(&key)?;
-            false
-        } else {
-            scan.cursor.seek_key(&key)?
+        scan.loaded = false;
+        scan.null = false;
+        scan.on(self.base.source(), |cursor| {
+            if after {
+                cursor.seek_after(&key)?;
+                Ok(false)
+            } else {
+                cursor.seek_key(&key)
+            }
         })
     }
 
@@ -1150,17 +1327,27 @@ impl<'a, S: Source> Rows<'a, S> {
     /// Reads the record of the current row, once.
     fn load(&mut self, cursor: u32) -> Result<()> {
         let most = self.limits.length;
-        let scan = self.scan(cursor)?;
-        if scan.loaded {
+        if self.scan(cursor)?.loaded {
             return Ok(());
         }
-        let size = scan.cursor.record_size()? as usize;
+        let size = self.on(cursor, |cursor| cursor.record_size())? as usize;
         if size > most {
             return Err(ErrorKind::Limit("the bytes of a row").into());
         }
-        let record = scan.cursor.record()?.ok_or_else(|| internal("no row"))?;
-        scan.record.clear();
-        scan.record.extend_from_slice(&record);
+        let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
+        let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
+        let mut record = std::mem::take(&mut scan.record);
+        record.clear();
+        let found = scan.on(self.base.source(), |cursor| {
+            Ok(cursor.record()?.is_some_and(|bytes| {
+                record.extend_from_slice(&bytes);
+                true
+            }))
+        })?;
+        if !found {
+            return Err(internal("no row"));
+        }
+        scan.record = record;
         let started = scan.places.start(&scan.record);
         started.map_err(|error| Error::from(ErrorKind::Record(error)))?;
         scan.loaded = true;

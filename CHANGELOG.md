@@ -37,6 +37,10 @@ versioning: [SemVer](https://semver.org/).
 - `compile` and `Program::run`: queries, with every operator, `CASE`,
   `LIKE`, `GLOB`, `LIMIT` and `UNION ALL`, within limits on size, memory and work,
   and stopped when the host asks. What is missing is an error that names it.
+- `INSERT`, `UPDATE` and `DELETE`, run by `Program::write` in a transaction, with
+  defaults, `NOT NULL`, `CHECK`, `UNIQUE`, `STRICT`, `AUTOINCREMENT`, every kind of `ON
+  CONFLICT`, and foreign keys with all their actions. `tsr referee:writes` compares
+  random ones with SQLite.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
   followed. `Program::plan` says what was chosen.

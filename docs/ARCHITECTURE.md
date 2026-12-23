@@ -324,6 +324,21 @@ merged step by step, so that a sort can be stopped, and equal rows keep their or
 With `LIMIT`, no more rows are kept than it and `OFFSET` need. Groups are kept by key
 in a tree, with what each aggregate knows so far. All of it counts as memory.
 
+**Writing** (`compile/write.rs`, `machine/change.rs`). `UPDATE` and `DELETE` find all
+their rows first, with the planner, and only then change them, so they never meet a row
+they changed. If a query in the statement reads a table that changes, the new values
+are calculated in that first step too, and the rows of an `INSERT` are kept before any
+is written. For each row the order is: `NOT NULL`, types, `CHECK`, what is unique, and
+then the changes to the table and its indexes.
+
+- Rows that `REPLACE` removes go through one routine for each table.
+- What foreign keys do to other rows is put in a queue, which is emptied after each row
+  of the statement and after each one that is replaced. So a chain of them is a loop,
+  and costs no stack.
+- A key that finds no parent is noted. When the statement ends, or for a deferred one
+  the transaction, it is broken if the parent is still missing and a row still refers to
+  it. So nothing is counted, and nothing can be miscounted.
+
 **Rows** are written straight into the host's buffer, encoded once, in whatever format
 the host's writer uses.
 

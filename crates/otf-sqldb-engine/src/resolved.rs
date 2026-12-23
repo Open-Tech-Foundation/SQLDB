@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use otf_sqldb_format::Collation;
+use otf_sqldb_format::{Collation, PageNumber};
 use otf_sqldb_syntax::{Binary, Compound, Conflict, Exclude, FrameUnit, Literal, Now};
 
 use crate::affinity::Affinity;
@@ -66,6 +66,9 @@ pub struct Resolved {
     pub(crate) writes: Vec<Write>,
     pub(crate) fired: Vec<Fired>,
     pub(crate) tables: Vec<TableExprs>,
+    pub(crate) links: Vec<Link>,
+    /// Where the numbers for `AUTOINCREMENT` are, if a table needs that.
+    pub(crate) sequence: Option<PageNumber>,
     pub(crate) root: Option<QueryId>,
     pub(crate) root_write: Option<WriteId>,
     pub(crate) names: Vec<Box<str>>,
@@ -436,6 +439,35 @@ pub struct TableExprs {
     pub indexes: Option<Vec<IndexExprs>>,
     /// For its values, if the statement can insert or update.
     pub values: Option<ValueExprs>,
+}
+
+/// A foreign key that a statement can break or act through.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Link {
+    /// The table that has it, and which of its keys it is.
+    pub child: Arc<Table>,
+    pub key: usize,
+    pub parent: Arc<Table>,
+    /// The key of the parent that it means.
+    pub to: Unique,
+    /// For each part of that, the column of the child and of the parent.
+    pub columns: Vec<(usize, usize)>,
+    /// To go through the child's rows, and a row of the parent.
+    pub children: SourceId,
+    pub row: SourceId,
+    /// The table that this is a row of.
+    pub of: SourceId,
+    /// What is true of a row that refers to that one.
+    pub same: Vec<ExprId>,
+    /// Whether it is checked when the transaction ends.
+    pub deferred: bool,
+    /// Whether rows of the child are inserted or changed so that it has to be
+    /// checked.
+    pub checked: bool,
+    /// Whether rows of the parent can go.
+    pub deletes: bool,
+    /// Whether their key can change.
+    pub updates: bool,
 }
 
 /// The expressions of an index.

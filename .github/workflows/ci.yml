@@ -103,6 +103,7 @@ jobs:
       - run: tsr referee:syntax
       - run: tsr referee:resolve
       - run: tsr referee:results
+      - run: tsr referee:writes
 
   # Whether SQLite is kept out depends on the system's own locks.
   locks:

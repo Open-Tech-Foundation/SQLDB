@@ -124,6 +124,13 @@ exactly.
 | Whether `1` is read as `1.0` where another part of a compound query has reals depends on the plan | It stays `1` |
 | Whether a column of a compound query is compared as text or as a number, where its parts differ in affinity, depends on the plan | It has no affinity, whatever the plan |
 | Beside an aggregate over no rows, a column of a view that is a constant can keep that value | `NULL` |
+| What an expression reads of a table that the same `UPDATE` changes, or an action of a foreign key does, depends on how far it has come | What was there before the statement |
+| Where several keys lead from one column to one row, and one says `RESTRICT`, another can still act first | `RESTRICT` fails |
+| Foreign keys can act through at most 1000 rows, one after another | No such limit |
+| A foreign key that makes no sense, as without a unique key to refer to, is also an error for some statements that need not look at it | An error where it has to be looked at |
+| In a `STRICT` table a row that is ignored for its row number may have a value of a wrong type | An error |
+| Without a free row number, `AUTOINCREMENT` undoes the whole transaction | Only the statement |
+| A replaced row's foreign keys can damage the indexes of the row that replaces it (RESEARCH §1.8) | Its foreign keys are checked, and its indexes are right |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates; kept for existing ones |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
