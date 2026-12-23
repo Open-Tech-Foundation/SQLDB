@@ -95,3 +95,10 @@ path = "fuzz_targets/schema.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "resolve"
+path = "fuzz_targets/resolve.rs"
+test = false
+doc = false
+bench = false

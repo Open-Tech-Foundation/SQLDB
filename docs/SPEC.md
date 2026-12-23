@@ -104,6 +104,15 @@ exactly.
 | `"text"` becomes a string when no column has that name | An error naming the column. Accepted only when read from an existing schema |
 | An unknown `PRAGMA` is ignored | An error |
 | Only the first statement of a text is prepared | An error, unless run as a script |
+| A condition or order that cannot matter is not checked: `nosuch AND 0`, `x IN ()`, the order in `EXISTS` | Names and shapes are always checked |
+| `COLLATE nosuch` is accepted where nothing is compared | An error |
+| Aggregates beside window functions are refused in some sound queries, such as `HAVING` on one inside `OVER` | Accepted |
+| Two tables of one name in brackets are sometimes refused | An error only where a name could mean either |
+| Names of a result can change to `a:1`, `column1` or `_ROWID_`, for joins in brackets and an `ORDER BY` with `COLLATE` after `UNION` | Those that the first `SELECT` gives |
+| Before an outer join, `ON` can use a table to its right through the name of a result | An error, as it is by the column's own name |
+| An aggregate in `VALUES` with several rows is accepted before `UNION` | An error, as it is alone |
+| The permission check is not asked about every column of `USING` | It is |
+| A refused column can read as `NULL` | The statement is an error |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates; kept for existing ones |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
@@ -310,6 +319,7 @@ All are per connection. SQL cannot raise them.
 | CTEs in a statement | 500 | 10 | since 3.55.0 |
 | Tables in a join | 64 | 8 | 64 |
 | Columns | 2,000 | 100 | 2,000 |
+| Tables, queries and expressions in a statement, with those of its views | 1,000,000 | 25,000 | none |
 | Function arguments | 1,000 | 8 | 1,000 |
 | Parameters | 32,766 | 100 | 32,766 |
 | `LIKE`/`GLOB` pattern | 50 kB | 50 B | 50 kB |

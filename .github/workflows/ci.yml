@@ -101,6 +101,7 @@ jobs:
       - run: tsr referee:crash:sqldb
       - run: tsr referee:read
       - run: tsr referee:syntax
+      - run: tsr referee:resolve
 
   # Whether SQLite is kept out depends on the system's own locks.
   locks:

@@ -15,6 +15,7 @@ pub mod ours;
 pub mod planted;
 pub mod pool;
 pub mod read;
+pub mod resolve;
 pub mod schema;
 pub mod shrink;
 pub mod slt;

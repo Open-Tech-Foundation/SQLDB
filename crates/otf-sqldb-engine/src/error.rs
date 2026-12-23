@@ -7,6 +7,8 @@ pub struct Error {
     pub kind: ErrorKind,
     /// The byte of the statement it is about, where that is known.
     pub at: Option<usize>,
+    /// The view whose query is wrong, if not the statement itself.
+    pub view: Option<Box<str>>,
 }
 
 /// What is wrong with a statement, or with the database it is for.
@@ -22,6 +24,15 @@ pub enum ErrorKind {
     /// The schema holds a definition that is damaged.
     #[allow(missing_docs)]
     Schema { object: String, why: String },
+    /// A name that nothing has. Says what kind of thing it should be.
+    #[allow(missing_docs)]
+    NoSuch { what: &'static str, name: String },
+    /// A column that several tables have.
+    Ambiguous(String),
+    /// What the host's policy does not allow.
+    Denied(String),
+    /// What SQLDB cannot do, or not yet. Names it.
+    Unsupported(String),
     /// Well formed, and still not allowed. Says why.
     Invalid(String),
     /// More of something than the limits allow. Names it.
@@ -33,7 +44,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl From<ErrorKind> for Error {
     fn from(kind: ErrorKind) -> Self {
-        Self { kind, at: None }
+        Self {
+            kind,
+            at: None,
+            view: None,
+        }
     }
 }
 
@@ -42,6 +57,7 @@ impl From<otf_sqldb_syntax::Error> for Error {
         Self {
             kind: ErrorKind::Syntax(error.kind),
             at: Some(error.at.start),
+            view: None,
         }
     }
 }
@@ -78,11 +94,18 @@ impl fmt::Display for Error {
             ErrorKind::Schema { object, why } => {
                 write!(f, "the definition of {object} is damaged: {why}")?;
             }
+            ErrorKind::NoSuch { what, name } => write!(f, "no such {what}: {name}")?,
+            ErrorKind::Ambiguous(name) => write!(f, "ambiguous column name: {name}")?,
+            ErrorKind::Denied(what) => write!(f, "not allowed: {what}")?,
+            ErrorKind::Unsupported(what) => write!(f, "not supported: {what}")?,
             ErrorKind::Invalid(why) => f.write_str(why)?,
             ErrorKind::Limit(what) => write!(f, "over the limit: {what}")?,
         }
         if let Some(at) = self.at {
             write!(f, ", at byte {at}")?;
+        }
+        if let Some(view) = &self.view {
+            write!(f, ", in the view {view}")?;
         }
         Ok(())
     }

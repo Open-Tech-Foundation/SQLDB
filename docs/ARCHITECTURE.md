@@ -255,6 +255,14 @@ The whole protocol goes into the model of §4.2 before it is written.
 permission check, and never looked up by text again. A name is folded once, when
 read, and shown as it was written.
 
+- The result is a set of flat lists: expressions, queries and sources, which refer
+  to each other by number. Views and common table expressions are copied in at each
+  use, against a limit, since each view can use the last one twice.
+- A column that `USING` shares becomes the column of the table that has a row: the
+  first, for a right join the last, for a full join the first that is not `NULL`.
+- An aggregate belongs to the innermost query that a column in it is of.
+- Nested queries are resolved by a loop with its own stack, never by recursion.
+
 **Plan.**
 
 - *Rewrites:* flatten subqueries, push conditions down, simplify outer joins,

@@ -27,6 +27,10 @@ versioning: [SemVer](https://semver.org/).
 - `otf-sqldb-syntax`: the SQL parser, which reads all statements that SQLite does,
   within limits, and writes a tree as SQL again. `ATTACH`, `DETACH`, `VACUUM INTO`
   and `BEGIN CONCURRENT` are errors that name them.
+- `resolve`: what every name in a query means, with its type and collation.
+  Nothing runs yet. A `Policy` from the host is asked about each table, column and
+  function, in views and `USING` too, and one refusal fails the query.
+- `tsr referee:resolve`, what random queries mean to us and to SQLite.
 - `tsr referee:syntax`, our parser beside SQLite's.
 - Faster large transactions: entries are changed in place, and a transaction larger
   than the cache writes over its own frames in the WAL, which no longer grows with

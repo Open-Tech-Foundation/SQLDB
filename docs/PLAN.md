@@ -61,7 +61,9 @@ and SQLite's `integrity_check` passes on every resulting file.
 
 - [x] Tokeniser, parser, syntax tree
 - [x] Reading the schema
-- [ ] Resolver, with the permission check
+- [x] Resolver for queries, with the permission check
+- [ ] Resolver for statements that write, for checks, defaults, generated columns,
+  indexes and triggers; the ready-made policies
 - [ ] Compiler, verifier, machine, limits, cancelling
 - [ ] Tables, indexes, constraints, foreign keys, transactions, savepoints
 - [ ] Joins, aggregates, sorting, subqueries

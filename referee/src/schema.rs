@@ -392,7 +392,7 @@ pub fn definitions(rng: &mut Rng) -> Vec<String> {
     all
 }
 
-fn load(path: &Path) -> Result<Schema, String> {
+pub(crate) fn load(path: &Path) -> Result<Schema, String> {
     let storage = MemoryStorage::new();
     let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
     let written = storage.write(Role::Database, 0, &bytes);

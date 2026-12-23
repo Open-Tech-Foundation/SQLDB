@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use sqldb_referee::engine::Kind;
 use sqldb_referee::pool::unescape;
-use sqldb_referee::{crash, diff, generate, read, slt, speed, syntax};
+use sqldb_referee::{crash, diff, generate, read, resolve, slt, speed, syntax};
 
 const USAGE: &str = "\
 referee diff <engine> [--seed N] [--cases N] [--seconds N] [--jobs N] [--report FILE]
@@ -22,6 +22,7 @@ referee read [--cases N] [--seed N] [--scripts DIR] [--files DIR] [--jobs N] [--
     Databases read by SQLDB: random ones, those the scripts of the corpus make,
     and copies of those found in each DIR, which are separated by commas.
 
+referee resolve [--file FILE] [--seed N] [--seconds N] [--jobs N] [--report FILE]
 referee syntax [--seed N] [--seconds N] [--scripts DIR] [--every N] [--jobs N] [--report FILE]
     Our parser beside SQLite's: broken statements, random expressions, and the
     statements of the corpus.
@@ -123,9 +124,31 @@ fn read_syntax(options: &Options<'_>) -> Result<bool, String> {
     Ok(summary.findings.is_empty())
 }
 
+fn read_queries(options: &Options<'_>) -> Result<bool, String> {
+    let time = Duration::from_secs(options.number("--seconds", 20)?);
+    let jobs = usize::try_from(options.number("--jobs", jobs())?).unwrap_or(1);
+    let directory = std::env::temp_dir().join(format!("referee-resolve-{}", std::process::id()));
+    let summary = match options.text("--file")? {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| resolve::these(&directory, &text)),
+        None => resolve::many(&directory, options.number("--seed", 0)?, time, jobs),
+    };
+    let _ = std::fs::remove_dir_all(&directory);
+    let summary = summary?;
+    options.report(&resolve::summarize(&summary))?;
+    Ok(summary.findings.is_empty())
+}
+
 fn run(arguments: &[String]) -> Result<bool, String> {
     if arguments.first().is_some_and(|command| command == "read") {
         return read_files(&Options(&arguments[1..]));
+    }
+    if arguments
+        .first()
+        .is_some_and(|command| command == "resolve")
+    {
+        return read_queries(&Options(&arguments[1..]));
     }
     if arguments.first().is_some_and(|command| command == "syntax") {
         return read_syntax(&Options(&arguments[1..]));

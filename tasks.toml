@@ -102,6 +102,11 @@ dir = "referee"
 run = "cargo run --release --quiet -- syntax --seconds 30"
 dir = "referee"
 
+# What names in random queries mean to us and to SQLite.
+[tasks."referee:resolve"]
+run = "cargo run --release --quiet -- resolve --seconds 30"
+dir = "referee"
+
 # The same, and every statement of the SQL Logic Test corpus.
 [tasks."referee:syntax:all"]
 deps = ["slt:fetch"]

@@ -1,0 +1,606 @@
+//! What follows `FROM`: tables, views, subqueries and how they are joined.
+
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use otf_sqldb_syntax::{self as syntax, Binary, IndexedBy, Name, ObjectName, SourceKind as Kind};
+
+use super::query::unique;
+use super::scope::{
+    Busy, Content, Entries, Entry, Path, Scope, ScopeId, SourceNames, Target, Visible, WithId,
+    Within,
+};
+use super::{Answer, Context, Request, Resolver};
+use crate::error::{ErrorKind, Result};
+use crate::policy::Action;
+use crate::resolved::{Expr, Item, Join, Source, SourceId, SourceKind};
+use crate::table::{TableKind, folded, same_name};
+
+/// An item with the brackets around it undone, where they mean nothing.
+#[derive(Clone, Copy)]
+pub(super) struct Flat<'a> {
+    source: &'a syntax::Source,
+    kind: &'a Kind,
+}
+
+/// The items of a list. Brackets at its start only group, unless named or joined
+/// `ON` something.
+fn flatten<'a>(tree: &'a syntax::Tree, from: syntax::FromId) -> Vec<Flat<'a>> {
+    let mut list: &'a [syntax::Source] = tree.from(from);
+    let mut rest: Vec<&'a [syntax::Source]> = Vec::new();
+    while let Some((first, others)) = list.split_first()
+        && let Kind::Nested(inner) = first.kind
+        && first.alias.is_none()
+        && first.on.is_none()
+        && first.using.is_empty()
+    {
+        rest.push(others);
+        list = tree.from(inner);
+    }
+    let lists = std::iter::once(list).chain(rest.into_iter().rev());
+    lists
+        .flatten()
+        .map(|source| Flat {
+            source,
+            kind: &source.kind,
+        })
+        .collect()
+}
+
+/// The names of the tables of a list, those with a schema before it left out.
+pub(super) fn tables(tree: &syntax::Tree, from: syntax::FromId) -> impl Iterator<Item = &str> {
+    flatten(tree, from).into_iter().filter_map(|mut flat| {
+        while let Kind::Nested(id) = flat.kind {
+            match flatten(tree, *id).as_slice() {
+                [one] => flat.kind = one.kind,
+                _ => return None,
+            }
+        }
+        match flat.kind {
+            Kind::Table(name, _) if name.schema.is_none() => Some(&*name.name.text),
+            _ => None,
+        }
+    })
+}
+
+/// Table functions that SQLite has, and SQLDB is to get.
+fn is_table_function(name: &str) -> bool {
+    same_name(name, "json_each")
+        || same_name(name, "json_tree")
+        || name
+            .get(..7)
+            .is_some_and(|start| same_name(start, "pragma_"))
+}
+
+impl<'a> Resolver<'a> {
+    /// The tables of a list and how they are joined, but for their `ON`s, which
+    /// may see more. `common` is the common table expression that may be used
+    /// recursively here.
+    pub(super) async fn from(
+        &self,
+        context: Context<'a>,
+        from: syntax::FromId,
+        common: Option<(WithId, usize)>,
+    ) -> Result<(ScopeId, Vec<Join>, Vec<Flat<'a>>)> {
+        let mut flat = flatten(context.tree, from);
+        if flat.len() > self.limits.tables {
+            return Err(self.fail(context, None, ErrorKind::Limit("tables in a join")));
+        }
+        let mut items: Vec<Visible> = Vec::with_capacity(flat.len());
+        let mut joins = Vec::with_capacity(flat.len());
+        let mut recursive = false;
+        let mut correlated = false;
+        for flat in &mut flat {
+            // Brackets around one table only take its name away.
+            let mut inner = None;
+            while let Kind::Nested(id) = flat.kind {
+                inner = Some(*id);
+                match flatten(context.tree, *id).as_slice() {
+                    [one] => flat.kind = one.kind,
+                    _ => break,
+                }
+            }
+            let alias = flat.source.alias.as_ref().map(|name| name.text.clone());
+            let (content, item) = match flat.kind {
+                Kind::Nested(_) => {
+                    let Some(id) = inner else {
+                        return Err(ErrorKind::Limit("nesting").into());
+                    };
+                    let answer = self.nested(Request::From(context, id)).await;
+                    let Answer::From(scope, joins) = answer else {
+                        return Err(ErrorKind::Limit("nesting").into());
+                    };
+                    correlated |= self.in_scope(scope, |scope| scope.correlated);
+                    let entries = self.entries(context, scope)?;
+                    (Content::Nested(Rc::new(entries)), Item::Nested(joins))
+                }
+                Kind::Function(name, _) => {
+                    let known = is_table_function(&name.name.text);
+                    let kind = if known {
+                        ErrorKind::Unsupported(format!("the table function {}", name.name.text))
+                    } else {
+                        ErrorKind::Invalid(format!("'{}' is not a function", name.name.text))
+                    };
+                    return Err(self.fail_name(context, &name.name, kind));
+                }
+                Kind::Table(name, indexed) => {
+                    let own = common.filter(|common| self.is_common(*common, name));
+                    let source = if let Some(common) = own {
+                        if std::mem::replace(&mut recursive, true) {
+                            let name = &name.name.text;
+                            let why = format!("multiple references to recursive table: {name}");
+                            return Err(self.invalid(context, None, why));
+                        }
+                        self.recursive(common, &name.name.text)?
+                    } else {
+                        self.table(context, name, indexed.as_ref()).await?
+                    };
+                    self.content(source)
+                }
+                Kind::Select(select) => {
+                    let (query, names) = self.query(context, *select, None).await?;
+                    let source = Source {
+                        kind: SourceKind::Query(query),
+                        indexed: None,
+                    };
+                    let names = unique(names.written, |_| false).0;
+                    let names = SourceNames::of_query(names.into(), None, false);
+                    self.content(self.push_source(source, names)?)
+                }
+            };
+            if let Item::Source(source) = &item {
+                correlated |= self.is_correlated(*source);
+            }
+            items.push(Visible {
+                left: flat.source.join.left,
+                right: flat.source.join.right,
+                using: Vec::new(),
+                alias,
+                content,
+            });
+            joins.push(Join {
+                left: flat.source.join.left,
+                right: flat.source.join.right,
+                cross: flat.source.join.cross,
+                item,
+                on: Vec::new(),
+            });
+        }
+        self.join_columns(context, &flat, &mut items, &mut joins)?;
+        let scope = self.push_scope(Scope {
+            parent: context.scope,
+            items: Rc::new(items),
+            correlated,
+            ..Scope::default()
+        });
+        Ok((scope, joins, flat))
+    }
+
+    fn is_correlated(&self, source: SourceId) -> bool {
+        let state = self.state.borrow();
+        match state
+            .out
+            .sources
+            .get(source.0 as usize)
+            .map(|source| &source.kind)
+        {
+            Some(SourceKind::Query(query)) => state.out.query(*query).correlated,
+            _ => false,
+        }
+    }
+
+    fn content(&self, source: SourceId) -> (Content, Item) {
+        let names = self.state.borrow().names.get(source.0 as usize).cloned();
+        let names = names.unwrap_or_else(|| SourceNames::of_query(Rc::new([]), None, false));
+        (Content::Source(source, names), Item::Source(source))
+    }
+
+    /// Joins in brackets. Their `ON`s see only their own tables, and queries
+    /// around.
+    pub(super) async fn nested_from(
+        &self,
+        context: Context<'a>,
+        from: syntax::FromId,
+    ) -> Result<(ScopeId, Vec<Join>)> {
+        let (scope, mut joins, flat) = self.from(context, from, None).await?;
+        self.conditions(context, scope, &flat, &mut joins).await?;
+        Ok((scope, joins))
+    }
+
+    /// The `ON`s of a list.
+    pub(super) async fn conditions(
+        &self,
+        context: Context<'a>,
+        scope: ScopeId,
+        flat: &[Flat<'a>],
+        joins: &mut [Join],
+    ) -> Result<()> {
+        let context = Context {
+            scope: Some(scope),
+            ..context
+        };
+        let any_right = joins.iter().any(|join| join.right);
+        for (place, (flat, join)) in flat.iter().zip(joins).enumerate() {
+            let Some(on) = flat.source.on else { continue };
+            // SQLite takes the `ON` of an inner join for a part of `WHERE`.
+            let bound = any_right || join.left || join.right;
+            self.in_scope(scope, |scope| scope.most = bound.then_some(place));
+            join.on.push(self.scalar(context, on).await?);
+        }
+        self.in_scope(scope, |scope| scope.most = None);
+        Ok(())
+    }
+
+    /// Compares the columns that `USING` and `NATURAL` join by.
+    fn join_columns(
+        &self,
+        context: Context<'a>,
+        flat: &[Flat<'a>],
+        items: &mut [Visible],
+        joins: &mut [Join],
+    ) -> Result<()> {
+        let any_right = items.iter().any(|item| item.right);
+        for (place, (flat, join)) in flat.iter().zip(joins).enumerate().skip(1) {
+            let Some((before, [item, ..])) = items.split_at_mut_checked(place) else {
+                break;
+            };
+            let natural = flat.source.join.natural;
+            if natural && (flat.source.on.is_some() || !flat.source.using.is_empty()) {
+                let why = "a NATURAL join may not have an ON or USING clause";
+                return Err(self.invalid(context, None, why));
+            }
+            let by: Vec<(Box<str>, Option<&Name>)> = if natural {
+                self.columns_of(item)
+                    .into_iter()
+                    .filter(|name| before.iter().any(|item| item.column(name).is_some()))
+                    .map(|name| (name, None))
+                    .collect()
+            } else {
+                let using = flat.source.using.iter();
+                using.map(|name| (name.text.clone(), Some(name))).collect()
+            };
+            for (name, written) in &by {
+                let mut having = before
+                    .iter()
+                    .filter_map(|item| Some((item, item.column(name)?)));
+                let (Some((_, first)), Some(right)) = (having.next(), item.column(name)) else {
+                    let why = format!(
+                        "cannot join using column {name} - column not present in both tables"
+                    );
+                    let kind = ErrorKind::Invalid(why);
+                    return Err(match written {
+                        Some(name) => self.fail_name(context, name, kind),
+                        None => self.fail(context, None, kind),
+                    });
+                };
+                let mut left = vec![first];
+                if any_right {
+                    for (item, target) in having {
+                        if !item.joins_by(name) {
+                            let why = format!("ambiguous reference to {name} in USING()");
+                            return Err(self.invalid(context, None, why));
+                        }
+                        left.push(target);
+                    }
+                }
+                let left = match (left.pop(), left.is_empty()) {
+                    (Some(one), true) => one,
+                    (last, _) => {
+                        left.extend(last);
+                        Target::Coalesce(left)
+                    }
+                };
+                let left = self.value(context, &left)?;
+                let right = self.value(context, &right)?;
+                join.on
+                    .push(self.push(Expr::Binary(Binary::Equal, left, right))?);
+            }
+            item.using = by.into_iter().map(|(name, _)| folded(&name)).collect();
+        }
+        Ok(())
+    }
+
+    /// The names of the columns of an item, as `*` has them.
+    fn columns_of(&self, item: &Visible) -> Vec<Box<str>> {
+        match &item.content {
+            Content::Source(_, names) => (0..names.width())
+                .filter_map(|place| names.column_name(place).map(Into::into))
+                .collect(),
+            Content::Nested(entries) => entries
+                .all
+                .iter()
+                .filter(|entry| !entry.rowid)
+                .map(|entry| entry.shown.clone())
+                .collect(),
+        }
+    }
+
+    /// The columns of joins in brackets, by the names of their tables.
+    fn entries(&self, context: Context<'a>, scope: ScopeId) -> Result<Entries> {
+        let items = self.in_scope(scope, |scope| Rc::clone(&scope.items));
+        let mut all: Vec<Entry> = Vec::new();
+        for (place, item) in items.iter().enumerate() {
+            let before = all.len();
+            let next = place.checked_add(1).and_then(|next| items.get(next));
+            let using = next.map(|next| next.using.as_slice()).unwrap_or_default();
+            for name in using {
+                all.push(Entry {
+                    table: None,
+                    stored: false,
+                    name: name.clone(),
+                    shown: name.clone(),
+                    target: self.joined(context, &items, name)?,
+                    rowid: false,
+                    hidden: false,
+                });
+            }
+            let is_joined = |name: &str| {
+                item.joins_by(name) || using.iter().any(|using| same_name(using, name))
+            };
+            match &item.content {
+                Content::Nested(inner) => {
+                    let inner = inner.all.iter().filter(|entry| !entry.rowid);
+                    all.extend(inner.map(|entry| Entry {
+                        hidden: entry.hidden || is_joined(&entry.shown),
+                        ..entry.clone()
+                    }));
+                }
+                Content::Source(source, names) => {
+                    let table = item.alias.as_deref().or(names.name()).unwrap_or_default();
+                    let entry = |name: &str, target, rowid| Entry {
+                        table: Some(table.into()),
+                        stored: !matches!(names, SourceNames::Query { view: false, .. }),
+                        name: name.into(),
+                        // So that it takes no name from a column called so.
+                        shown: if rowid { "_ROWID_" } else { name }.into(),
+                        target,
+                        rowid,
+                        hidden: is_joined(name),
+                    };
+                    for column in 0..names.width() {
+                        let name = names.column_name(column).unwrap_or_default();
+                        all.push(entry(name, Target::Column(*source, column), false));
+                    }
+                    if names.has_rowid() {
+                        all.push(entry("rowid", Target::Rowid(*source), true));
+                    }
+                }
+            }
+            self.spend(all.len().saturating_sub(before))?;
+        }
+        let shown = all.iter().map(|entry| entry.shown.clone()).collect();
+        let (shown, hidden) = unique(shown, |place| {
+            all.get(place).is_some_and(|entry| entry.table.is_none())
+        });
+        for (entry, (shown, hidden)) in all.iter_mut().zip(shown.into_iter().zip(hidden)) {
+            entry.shown = shown;
+            entry.hidden |= hidden;
+        }
+        Ok(Entries::new(all))
+    }
+
+    /// What a column that a list is joined by stands for in all of it.
+    pub(super) fn joined(
+        &self,
+        context: Context<'a>,
+        items: &[Visible],
+        name: &str,
+    ) -> Result<Target> {
+        let path = Path {
+            schema: Within::Any,
+            table: None,
+            column: name,
+        };
+        self.target(context, items, path)
+    }
+
+    /// What a name of a `*` stands for, which is an error if several have it.
+    pub(super) fn target(
+        &self,
+        context: Context<'a>,
+        items: &[Visible],
+        path: Path<'_>,
+    ) -> Result<Target> {
+        super::scope::target(items, path)
+            .ok_or_else(|| self.fail(context, None, ErrorKind::Ambiguous(path.to_string())))
+    }
+
+    fn is_common(&self, (with, place): (WithId, usize), name: &ObjectName) -> bool {
+        name.schema.is_none()
+            && self
+                .common_at(with, place)
+                .is_some_and(|own| same_name(own, &name.name.text))
+    }
+
+    /// The rows that a recursive query has found last.
+    fn recursive(&self, common: (WithId, usize), name: &str) -> Result<SourceId> {
+        let Some(Busy::Recursive(query, names)) = self.busy(common) else {
+            return Err(ErrorKind::Invalid(format!("circular reference: {name}")).into());
+        };
+        let source = Source {
+            kind: SourceKind::Recursive(query),
+            indexed: None,
+        };
+        let names = SourceNames::of_query(names, Some(name.into()), false);
+        self.push_source(source, names)
+    }
+
+    /// A table, view or common table expression by its name.
+    pub(super) async fn table(
+        &self,
+        context: Context<'a>,
+        name: &'a ObjectName,
+        indexed: Option<&IndexedBy>,
+    ) -> Result<SourceId> {
+        let text = &name.name.text;
+        let missing = |what, name: &Name| {
+            let kind = ErrorKind::NoSuch {
+                what,
+                name: name.text.as_ref().into(),
+            };
+            self.fail_name(context, name, kind)
+        };
+        match &name.schema {
+            Some(schema) if !same_name(&schema.text, "main") => {
+                let kind = ErrorKind::NoSuch {
+                    what: "table",
+                    name: format!("{}.{text}", schema.text),
+                };
+                return Err(self.fail_name(context, schema, kind));
+            }
+            Some(_) => {}
+            None => {
+                if let Some((with, place, table, busy)) = self.common(context.with, text) {
+                    if let Some(IndexedBy::Index(index)) = indexed {
+                        return Err(missing("index", index));
+                    }
+                    let why = match busy {
+                        None => return self.common_table(context, (with, place), table).await,
+                        Some(Busy::First) => format!("circular reference: {text}"),
+                        Some(Busy::Recursive(..)) => {
+                            format!("recursive reference in a subquery: {text}")
+                        }
+                    };
+                    let kind = ErrorKind::Invalid(why);
+                    return Err(self.fail_name(context, &name.name, kind));
+                }
+            }
+        }
+        if let Some(table) = self.schema.table(text) {
+            self.check(context, Action::ReadTable(&table.name))?;
+            if let TableKind::Virtual { module, .. } = &table.kind {
+                let kind = ErrorKind::Unsupported(format!("tables of the module {module}"));
+                return Err(self.fail_name(context, &name.name, kind));
+            }
+            let indexed = match indexed {
+                None => None,
+                Some(IndexedBy::None) => Some(None),
+                Some(IndexedBy::Index(index)) => {
+                    let mut own = table.indexes.iter();
+                    let place = own.position(|own| same_name(&own.name, &index.text));
+                    Some(Some(place.ok_or_else(|| missing("index", index))?))
+                }
+            };
+            let source = Source {
+                kind: SourceKind::Table(Arc::clone(table)),
+                indexed,
+            };
+            return self.push_source(source, SourceNames::Table(Arc::clone(table)));
+        }
+        let Some(view) = self.schema.view(text) else {
+            if is_table_function(text) {
+                let kind = ErrorKind::Unsupported(format!("the table function {text}"));
+                return Err(self.fail_name(context, &name.name, kind));
+            }
+            return Err(missing("table", &name.name));
+        };
+        self.check(context, Action::ReadTable(&view.name))?;
+        if let Some(IndexedBy::Index(index)) = indexed {
+            return Err(missing("index", index));
+        }
+        let inside = {
+            let mut state = self.state.borrow_mut();
+            let mut next = context.view;
+            while let Some((own, outer)) = next.and_then(|place| state.views.get(place)) {
+                if same_name(own, &view.name) {
+                    drop(state);
+                    let why = format!("view {} is circularly defined", view.name);
+                    let kind = ErrorKind::Invalid(why);
+                    return Err(self.fail_name(context, &name.name, kind));
+                }
+                next = *outer;
+            }
+            state.views.push((&view.name, context.view));
+            Context {
+                tree: view.definition.tree(),
+                sql: &view.definition.sql,
+                scope: None,
+                with: None,
+                view: Some(state.views.len().saturating_sub(1)),
+            }
+        };
+        let (query, names) = self.query(inside, view.create.select, None).await?;
+        let names = if view.create.columns.is_empty() {
+            names.settled
+        } else {
+            let own = &view.create.columns;
+            if own.len() != names.settled.len() {
+                let why = format!(
+                    "expected {} columns for '{}' but got {}",
+                    own.len(),
+                    view.name,
+                    names.settled.len()
+                );
+                return Err(self.invalid(inside, None, why));
+            }
+            own.iter().map(|name| name.text.clone()).collect()
+        };
+        let names = unique(names, |_| false).0;
+        let names = SourceNames::of_query(names.into(), Some(view.name.clone()), true);
+        let source = Source {
+            kind: SourceKind::Query(query),
+            indexed: None,
+        };
+        self.push_source(source, names)
+    }
+
+    /// A common table expression, copied for this use.
+    async fn common_table(
+        &self,
+        context: Context<'a>,
+        common: (WithId, usize),
+        table: &'a syntax::CommonTable,
+    ) -> Result<SourceId> {
+        self.set_busy(common, Some(Busy::First));
+        let inside = Context {
+            with: Some(common.0),
+            ..context
+        };
+        let (query, names) = self.query(inside, table.select, Some(common)).await?;
+        self.set_busy(common, None);
+        self.with_query(query, |query| query.materialized = table.materialized);
+        let names = self.common_names(context, table, names.written)?;
+        let names = SourceNames::of_query(names, Some(table.name.text.clone()), false);
+        let source = Source {
+            kind: SourceKind::Query(query),
+            indexed: None,
+        };
+        self.push_source(source, names)
+    }
+
+    /// The names of its columns: those it lists, or those of its query.
+    pub(super) fn common_names(
+        &self,
+        context: Context<'a>,
+        table: &syntax::CommonTable,
+        names: Vec<Box<str>>,
+    ) -> Result<Rc<[Box<str>]>> {
+        let names = if table.columns.is_empty() {
+            names
+        } else if table.columns.len() == names.len() {
+            table.columns.iter().map(|name| name.text.clone()).collect()
+        } else {
+            let why = format!(
+                "table {} has {} values for {} columns",
+                table.name.text,
+                names.len(),
+                table.columns.len()
+            );
+            return Err(self.fail_name(context, &table.name, ErrorKind::Invalid(why)));
+        };
+        Ok(unique(names, |_| false).0.into())
+    }
+
+    /// Checks that no two in a `WITH` have the same name.
+    pub(super) fn check_with(&self, context: Context<'a>, with: &syntax::With) -> Result<()> {
+        let mut seen = BTreeMap::new();
+        for table in &with.tables {
+            if seen.insert(folded(&table.name.text), ()).is_some() {
+                let why = format!("duplicate WITH table name: {}", table.name.text);
+                return Err(self.fail_name(context, &table.name, ErrorKind::Invalid(why)));
+            }
+        }
+        Ok(())
+    }
+}
