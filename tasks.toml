@@ -112,6 +112,23 @@ dir = "referee"
 run = "cargo run --release --quiet -- results --seconds 30"
 dir = "referee"
 
+# What SQLDB and Turso can do of what SQLite can, into docs/COMPARISON.md. Run it when
+# a feature is added; `referee:test` fails if the tables are out of date.
+[tasks.compare]
+run = "cargo run --release --quiet -- features --write ../docs/COMPARISON.md"
+dir = "referee"
+
+# The SQL Logic Test corpus on SQLDB. It fails while anything in it is missing.
+[tasks."sqldb:slt"]
+deps = ["slt:fetch"]
+run = "cargo run --release --quiet -- slt sqldb --scripts ../target/slt/corpus/test --every 5 --report ../target/referee/sqldb-slt.md"
+dir = "referee"
+
+[tasks."sqldb:slt:all"]
+deps = ["slt:fetch"]
+run = "cargo run --release --quiet -- slt sqldb --scripts ../target/slt/corpus/test --report ../target/referee/sqldb-slt.md"
+dir = "referee"
+
 # What random statements that write do, beside SQLite.
 [tasks."referee:writes"]
 run = "cargo run --release --quiet -- writes --seconds 30"

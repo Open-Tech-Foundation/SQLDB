@@ -41,6 +41,7 @@ Each fact has one home. Link to it; do not repeat it.
 | `docs/DECISIONS.md` | **Why:** each decision and what was rejected; open questions |
 | `docs/PLAN.md` | **When:** milestones, tasks, "done when" checks, status |
 | `docs/TESTING.md` | **How it is checked** |
+| `docs/COMPARISON.md` | **Where it stands** beside SQLite and Turso. `tsr compare` writes its feature tables |
 | `docs/RESEARCH.md` | **Evidence:** SQLite, Turso, edb, measurements, sources |
 | `CHANGELOG.md` | What changed, per release |
 

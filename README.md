@@ -18,8 +18,8 @@
 > The engine cannot open files itself: your program hands it the ones it may use.
 
 > [!WARNING]
-> **Design stage: there is no code to use yet.** This page describes what is being
-> built. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
+> **In development, and not for real data yet.** Tables, queries, transactions and
+> foreign keys work; most functions, triggers and `ALTER TABLE` do not. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
 
 ## Why SQLDB
 
@@ -32,24 +32,27 @@
 | ⚡ **Made for servers** | Readers never wait for the writer, waiting commits share a disk sync, and several processes can use one file. |
 | 🧪 **Checked against SQLite** | Random queries, damaged files and simulated power cuts, compared with SQLite itself. |
 
-## Compared with SQLite
+## Where it stands
 
-| | **SQLDB** | SQLite |
-| --- | --- | --- |
-| **Written in** | Rust, no `unsafe` | C |
-| **File format** | SQLite's | SQLite's |
-| **Used from** | Rust | C, and nearly every language |
-| **Foreign keys** | On by default | Off by default |
-| **Memory limit** | On by default | Optional |
-| **Loadable extensions** | No: built in at compile time | Yes |
-| **SQLite tools on a live database** | No: use a backup | Yes |
-| **Maturity** | Design stage | Decades |
+| | **SQLDB** | SQLite | Turso 0.8.4 |
+| --- | --- | --- | --- |
+| **State** | In development | Decades in use | In production use, before 1.0 |
+| **Written in** | Rust, no `unsafe` | C | Rust, with `unsafe` |
+| **Used from** | Rust | Nearly every language | Several languages |
+| **File format** | SQLite's | SQLite's | SQLite's |
+| **SQL features** | About half so far | All | Most |
+| **SQL Logic Test, wrong answers** | 0 of 5.9 million | 0 | 34 |
+| **Writers at one time** | One; waiting commits share a sync | One | Several |
+| **SQL can open files or load code** | Never | Yes | Yes |
+| **Foreign keys** | On by default | Off by default | Off by default |
+| **Memory limit** | On by default | Optional | None documented |
 
-If you need a proven database today, use SQLite.
+If you need a proven database today, use SQLite. Feature by feature, with the test
+results: [COMPARISON.md](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/COMPARISON.md).
 
 ## Crates
 
-Planned; none is published yet.
+None is published yet.
 
 | Crate | Role |
 | --- | --- |
@@ -85,6 +88,7 @@ For an embedded database without SQL, see
 | Doc | Purpose |
 | --- | --- |
 | [SPEC.md](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/SPEC.md) | Files, SQL, guarantees, limits, API |
+| [COMPARISON.md](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/COMPARISON.md) | Beside SQLite and Turso: features, tests, design |
 | [ARCHITECTURE.md](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/ARCHITECTURE.md) | Crates, storage, concurrency, query engine |
 | [DECISIONS.md](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/DECISIONS.md) | Each decision and what was rejected |
 | [PLAN.md](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md) | Milestones and their checks |
@@ -97,6 +101,7 @@ For an embedded database without SQL, see
 
 ```sh
 tsr ci            # what a pull request must pass
+tsr compare       # features beside SQLite and Turso, into docs/COMPARISON.md
 tsr docs:check    # links, section numbers and decision numbers
 tsr bench:commit  # durable commits per second, separate and grouped
 ```
@@ -107,4 +112,4 @@ Tasks are defined in `tasks.toml` and run with [tsr](https://tsr.opentechf.org).
 
 Apache-2.0 — see [LICENSE](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/LICENSE) and [NOTICE](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/NOTICE).
 
-SQLDB is not affiliated with the SQLite project.
+SQLDB is not affiliated with the SQLite project or with Turso.

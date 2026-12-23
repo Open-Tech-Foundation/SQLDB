@@ -12,6 +12,7 @@
 pub mod crash;
 pub mod diff;
 pub mod engine;
+pub mod features;
 pub mod generate;
 pub mod joined;
 pub mod ours;

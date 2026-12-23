@@ -41,6 +41,9 @@ versioning: [SemVer](https://semver.org/).
   defaults, `NOT NULL`, `CHECK`, `UNIQUE`, `STRICT`, `AUTOINCREMENT`, every kind of `ON
   CONFLICT`, and foreign keys with all their actions. `tsr referee:writes` compares
   random ones with SQLite.
+- `docs/COMPARISON.md`: SQLDB beside SQLite and Turso. `tsr compare` runs each feature
+  on all three and writes the tables, and `tsr sqldb:slt` runs the SQL Logic Test on
+  SQLDB.
 - `Database` and `Connection` in `otf-sqldb`: statements with parameters, queries,
   scripts, transactions, savepoints, foreign keys checked at the end, stopping from
   another thread, and errors with codes. `Options::untrusted()` for SQL from others.

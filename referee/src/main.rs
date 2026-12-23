@@ -6,7 +6,9 @@ use std::time::Duration;
 
 use sqldb_referee::engine::Kind;
 use sqldb_referee::pool::unescape;
-use sqldb_referee::{crash, diff, generate, read, resolve, results, slt, speed, syntax, writes};
+use sqldb_referee::{
+    crash, diff, features, generate, read, resolve, results, slt, speed, syntax, writes,
+};
 
 const USAGE: &str = "\
 referee diff <engine> [--seed N] [--cases N] [--seconds N] [--jobs N] [--report FILE]
@@ -37,7 +39,11 @@ referee syntax [--seed N] [--seconds N] [--scripts DIR] [--every N] [--jobs N] [
 referee speed --files DIR [--rounds N] [--millis N] [--rows N] [--report FILE]
     Commits and rows per second beside SQLite. DIR must be on a real disk.
 
-Engines: sqlite, turso, planted:<fault>, and for crash also sqldb
+referee features [--file FILE] [--why] [--write FILE]
+    What SQLDB and Turso can do of what SQLite can. Into FILE it goes between the
+    marks for it. --why says what each lacks or does differently.
+
+Engines: sqlite, turso, sqldb, planted:<fault>
 Exit code 1 means differences were found; 2, that the tool itself failed.";
 
 fn main() -> ExitCode {
@@ -198,6 +204,36 @@ fn run(arguments: &[String]) -> Result<bool, String> {
     if arguments.first().is_some_and(|command| command == "writes") {
         return read_writes(&Options(&arguments[1..]));
     }
+    if arguments
+        .first()
+        .is_some_and(|command| command == "features")
+    {
+        let found = match Options(&arguments[1..]).text("--file")? {
+            None => features::compare(features::FEATURES)?,
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+                features::compare(&text)?
+            }
+        };
+        if arguments.iter().any(|argument| argument == "--why") {
+            for own in &found {
+                own.why
+                    .iter()
+                    .for_each(|why| println!("{}\n  {why}\n", own.name));
+            }
+            return Ok(true);
+        }
+        let table = features::table(&found);
+        match Options(&arguments[1..]).text("--write")? {
+            None => print!("{table}"),
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
+                let text = features::put(&text, &table)?;
+                std::fs::write(path, text).map_err(|error| error.to_string())?;
+            }
+        }
+        return Ok(true);
+    }
     if arguments.first().is_some_and(|command| command == "syntax") {
         return read_syntax(&Options(&arguments[1..]));
     }
@@ -213,9 +249,6 @@ fn run(arguments: &[String]) -> Result<bool, String> {
         return Err(USAGE.into());
     };
     let kind = Kind::parse(engine)?;
-    if kind == Kind::Sqldb && !command.starts_with("crash") {
-        return Err("SQLDB runs no SQL yet, so only `crash` can use it".into());
-    }
     let options = Options(&arguments[2..]);
     let number = |index: usize| {
         let text = arguments.get(index).ok_or("an argument is missing")?;

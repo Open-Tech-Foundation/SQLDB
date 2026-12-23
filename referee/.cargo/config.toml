@@ -1,0 +1,3 @@
+# SQLite as its own shell has it: with the maths functions, which are off in the library.
+[env]
+LIBSQLITE3_FLAGS = "SQLITE_ENABLE_MATH_FUNCTIONS"

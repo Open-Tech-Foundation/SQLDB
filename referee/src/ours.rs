@@ -1,4 +1,4 @@
-//! SQLDB itself, as far as it goes: it has storage and no SQL yet. SQLite, in
+//! The storage of SQLDB, driven without its SQL for the power cuts. SQLite, in
 //! memory, says what each transaction does to the rows, and SQLDB does that.
 
 use std::collections::BTreeMap;

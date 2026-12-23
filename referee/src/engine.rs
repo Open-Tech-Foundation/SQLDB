@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use rusqlite::ErrorCode;
 use rusqlite::types::ValueRef;
@@ -152,7 +152,7 @@ pub enum Kind {
     Sqlite,
     /// Turso.
     Turso,
-    /// SQLDB. It runs no SQL yet, so only `crash` can use it.
+    /// SQLDB.
     Sqldb,
     /// SQLite with a fault added on purpose.
     Planted(crate::planted::Fault),
@@ -197,11 +197,7 @@ impl Kind {
         match self {
             Self::Sqlite => Ok(Box::new(Sqlite::open(path)?)),
             Self::Turso => Ok(Box::new(Turso::open(path)?)),
-            Self::Sqldb => Err(Failure {
-                class: Class::Unsupported,
-                message: "SQLDB runs no SQL yet".into(),
-                running: false,
-            }),
+            Self::Sqldb => Ok(Box::new(Sqldb::open(path)?)),
             Self::Planted(fault) => Ok(Box::new(fault.open(path)?)),
         }
     }
@@ -277,6 +273,127 @@ fn sqlite_failure(error: rusqlite::Error) -> Failure {
             },
         },
         None => Class::Error,
+    };
+    Failure {
+        class,
+        message: error.to_string(),
+        running: false,
+    }
+}
+
+/// SQLDB. A connection borrows its database, so both live in a thread of their own.
+pub struct Sqldb {
+    ask: Option<mpsc::Sender<String>>,
+    answers: mpsc::Receiver<Outcome>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Sqldb {
+    /// Opens a file.
+    ///
+    /// # Errors
+    ///
+    /// When SQLDB cannot open it.
+    pub fn open(path: &Path) -> Result<Self, Failure> {
+        let mut options = otf_sqldb::Options::default();
+        options.running.steps = Some(INSTRUCTIONS);
+        let storage = otf_sqldb_os::FileStorage::open(path);
+        let storage = storage.map_err(|error| sqldb_failure(&error.into()))?;
+        let database = otf_sqldb::Database::open(storage, options);
+        let database = database.map_err(|error| sqldb_failure(&error))?;
+        let (ask, asked) = mpsc::channel::<String>();
+        let (answer, answers) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let mut connection = database.connect();
+            for sql in asked {
+                if answer.send(sqldb_run(&mut connection, &sql)).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            ask: Some(ask),
+            answers,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Engine for Sqldb {
+    fn run(&mut self, sql: &str) -> Outcome {
+        let sent = self.ask.as_ref().map(|ask| ask.send(sql.to_owned()));
+        let answer = self.answers.recv();
+        match (sent, answer) {
+            (Some(Ok(())), Ok(outcome)) => outcome,
+            _ => Err(Failure {
+                class: Class::Broken,
+                message: "panic".into(),
+                running: true,
+            }),
+        }
+    }
+}
+
+impl Drop for Sqldb {
+    fn drop(&mut self) {
+        // The file is only free again when the thread has ended.
+        self.ask = None;
+        let _ = self.thread.take().map(std::thread::JoinHandle::join);
+    }
+}
+
+fn sqldb_run(
+    connection: &mut otf_sqldb::Connection<'_, otf_sqldb_os::FileStorage>,
+    sql: &str,
+) -> Outcome {
+    use otf_sqldb::Value as Ours;
+    use otf_sqldb_syntax::{Options, Statement, parse};
+    let failure = |error: otf_sqldb::Error| sqldb_failure(&error);
+    let gives_rows = parse(sql, 0, &Options::default()).is_ok_and(|parsed| {
+        let statement = parsed.map(|parsed| parsed.statement);
+        matches!(
+            statement,
+            Some(Statement::Select(_) | Statement::Pragma(_, None))
+        )
+    });
+    if !gives_rows {
+        return connection
+            .execute(sql, &[])
+            .map(|_| Vec::new())
+            .map_err(failure);
+    }
+    let mut rows = connection.query(sql, &[]).map_err(failure)?;
+    let mut found = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| failure(error).while_running())?
+    {
+        let values = row.values().map(|value| match value {
+            Ours::Null => Value::Null,
+            Ours::Integer(value) => Value::Int(*value),
+            Ours::Real(value) => Value::Real(*value),
+            Ours::Text(text) => Value::Text(text.to_vec()),
+            Ours::Blob(bytes) => Value::Blob(bytes.to_vec()),
+        });
+        found.push(values.collect());
+    }
+    Ok(found)
+}
+
+fn sqldb_failure(error: &otf_sqldb::Error) -> Failure {
+    use otf_sqldb::ErrorCode as E;
+    let class = match error.code() {
+        E::UniqueViolation | E::PrimaryKeyViolation => Class::Unique,
+        E::NotNullViolation => Class::NotNull,
+        E::CheckViolation => Class::Check,
+        E::ForeignKeyViolation => Class::ForeignKey,
+        E::TypeViolation => Class::Datatype,
+        E::Busy | E::BusySnapshot => Class::Busy,
+        E::Corrupt => Class::Corrupt,
+        E::Unsupported => Class::Unsupported,
+        E::Internal => Class::Broken,
+        E::Interrupted | E::LimitExceeded => Class::Stopped,
+        _ => Class::Error,
     };
     Failure {
         class,
