@@ -134,6 +134,12 @@ dir = "referee"
 run = "cargo run --release --quiet -- writes --seconds 30"
 dir = "referee"
 
+# What integrity_check and its like find in databases that do not fit together,
+# beside SQLite.
+[tasks."referee:integrity"]
+run = "cargo run --release --quiet -- integrity --seconds 30"
+dir = "referee"
+
 # As `referee:syntax`, and every statement of the SQL Logic Test corpus.
 [tasks."referee:syntax:all"]
 deps = ["slt:fetch"]

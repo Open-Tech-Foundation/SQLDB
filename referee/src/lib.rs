@@ -15,6 +15,7 @@ pub mod engine;
 pub mod features;
 pub mod functions;
 pub mod generate;
+pub mod integrity;
 pub mod joined;
 pub mod ours;
 pub mod planted;

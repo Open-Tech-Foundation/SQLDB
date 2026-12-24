@@ -433,10 +433,29 @@ impl<B: Base> Rows<'_, B> {
             return Ok(None);
         }
         self.done = false;
+        Ok(Some(self.current()))
+    }
+
+    /// Moves to the next row. `false` after the last.
+    pub(crate) fn advance_row(&mut self) -> Result<bool> {
+        Ok(self.next()?.is_some())
+    }
+
+    /// The row it is on.
+    pub(crate) fn current(&self) -> Row<'_> {
         let first = self.program.first as usize;
         let row = self.registers.get(first..).unwrap_or_default();
-        let row = row.get(..self.program.columns.len()).unwrap_or_default();
-        Ok(Some(Row(row)))
+        Row(row.get(..self.program.columns.len()).unwrap_or_default())
+    }
+
+    /// All it has done, in instructions.
+    pub(crate) fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Sets how much it may do in all.
+    pub(crate) fn limit_steps(&mut self, most: Option<u64>) {
+        self.limits.steps = most;
     }
 
     /// Hands over the keys that are to be checked later.
@@ -617,6 +636,7 @@ impl<B: Base> Rows<'_, B> {
             | I::IsTruth { .. }
             | I::Cast { .. }
             | I::Convert { .. }
+            | I::Widen { .. }
             | I::Adapt { .. }
             | I::Call { .. } => self.calculate(instruction),
             I::Jump { at } => {
@@ -1557,6 +1577,7 @@ impl<B: Base> Rows<'_, B> {
             I::Cast { value, affinity } => self.change(value, |value| value.cast(affinity)),
             I::Adapt { value, affinity } => self.change(value, |value| value.adapted(affinity)),
             I::Convert { value, affinity } => self.change(value, |value| value.converted(affinity)),
+            I::Widen { value } => self.change(value, OwnedValue::into_real),
             I::Call {
                 function,
                 first,

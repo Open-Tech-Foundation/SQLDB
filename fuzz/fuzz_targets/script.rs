@@ -1,5 +1,6 @@
 //! Any text as a script on a new database, on one with tables, and on a damaged one.
-//! It must end, and what was sound must be sound and stay readable.
+//! It must end, what was sound must be sound and stay readable, and `integrity_check`
+//! must say so. It must end on what is damaged too.
 #![no_main]
 
 use std::sync::LazyLock;
@@ -65,7 +66,9 @@ fuzz_target!(|bytes: &[u8]| {
         return assert!(hurt);
     };
     let mut connection = database.connect();
-    for part in [script, "COMMIT", "SELECT * FROM sqlite_schema"] {
+    let check = "PRAGMA integrity_check(20); PRAGMA quick_check(sqlite_schema)";
+    let keys = "PRAGMA foreign_key_check";
+    for part in [script, check, "COMMIT", "SELECT * FROM sqlite_schema", check, keys] {
         if let Err(error) = connection.execute_script(part) {
             let internal = matches!(error.kind, ErrorKind::Internal(_));
             assert!(!internal, "{error}");
@@ -85,5 +88,8 @@ fuzz_target!(|bytes: &[u8]| {
         connection
             .execute_script("SELECT count(*) FROM sqlite_schema")
             .unwrap();
+        let mut found = connection.query("PRAGMA integrity_check", &[]).unwrap();
+        let found: String = found.next().unwrap().unwrap().get(0).unwrap();
+        assert_eq!(found, "ok");
     }
 });

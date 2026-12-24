@@ -1,11 +1,13 @@
+use std::cell::Cell;
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use otf_sqldb_engine::{
-    ErrorKind, ForeignKeys, Later, Lister, Making, Program, QueryLimits, Schema, Session, Undoes,
-    change_schema, check_later, compile, permit, resolve,
+    Checker, Checking, ErrorCode, ErrorKind, ForeignKeys, Later, Lister, Making, Program,
+    QueryLimits, Schema, Session, Table, Undoes, change_schema, check_foreign_keys, check_later,
+    compile, constant_rows, permit, resolve, trees,
 };
 use otf_sqldb_format::{Header, PageNumber};
 use otf_sqldb_storage::{Changes, Database, Reader, Savepoint, Source, Storage};
@@ -105,16 +107,52 @@ fn invalid(why: &str) -> Error {
 fn gives_rows(statement: &Statement) -> bool {
     match statement {
         Statement::Select(_) | Statement::Pragma(_, None) => true,
-        Statement::Pragma(name, _) => Lister::named(&name.name.text).is_some(),
+        Statement::Pragma(name, _) => {
+            Lister::named(&name.name.text).is_some() || Check::named(&name.name.text).is_some()
+        }
         _ => false,
     }
 }
 
-/// A pragma that describes the schema, as the query it stands for.
-fn listing(name: &ObjectName, value: Option<&PragmaValue>) -> Result<Option<String>> {
-    let Some(lister) = Lister::named(&name.name.text) else {
-        return Ok(None);
-    };
+/// A pragma that checks the database.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// All of it.
+    Whole,
+    /// All but what takes longest.
+    Quick,
+    ForeignKeys,
+}
+
+impl Check {
+    fn named(name: &str) -> Option<Self> {
+        match &*name.to_ascii_lowercase() {
+            "integrity_check" => Some(Self::Whole),
+            "quick_check" => Some(Self::Quick),
+            "foreign_key_check" => Some(Self::ForeignKeys),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Whole => "integrity_check",
+            Self::Quick => "quick_check",
+            Self::ForeignKeys => "foreign_key_check",
+        }
+    }
+}
+
+/// How many problems a check looks for when nothing is said, as in SQLite.
+const PROBLEMS: usize = 100;
+
+/// Whether an error says that the database is damaged.
+fn is_damage(error: &Error) -> bool {
+    error.code() == ErrorCode::Corrupt
+}
+
+/// Fails if a pragma is about another database than the only one.
+fn only_main(name: &ObjectName) -> Result<()> {
     if let Some(schema) = &name.schema
         && !schema.text.eq_ignore_ascii_case("main")
     {
@@ -124,6 +162,15 @@ fn listing(name: &ObjectName, value: Option<&PragmaValue>) -> Result<Option<Stri
         };
         return Err(kind.into());
     }
+    Ok(())
+}
+
+/// A pragma that describes the schema, as the query it stands for.
+fn listing(name: &ObjectName, value: Option<&PragmaValue>) -> Result<Option<String>> {
+    let Some(lister) = Lister::named(&name.name.text) else {
+        return Ok(None);
+    };
+    only_main(name)?;
     let pragma = lister.name();
     let given = value.map(|value| match value {
         PragmaValue::Name(name) => &*name.text,
@@ -222,7 +269,7 @@ impl<'d, S: Storage> Connection<'d, S> {
         let parsed = parsed.filter(|parsed| gives_rows(&parsed.statement));
         let parsed = parsed.ok_or_else(|| invalid("no query: use execute()"))?;
         self.start(&parsed, parameters)?;
-        if self.prepare_listing(&parsed.statement)? {
+        if self.prepare_listing(&parsed.statement)? || self.prepare_check(&parsed, sql)? {
             return self.rows();
         }
         if let Statement::Pragma(name, _) = &parsed.statement {
@@ -268,7 +315,9 @@ impl<'d, S: Storage> Connection<'d, S> {
                 self.prepare(&parsed, sql)?;
                 let mut rows = self.rows()?;
                 while rows.next()?.is_some() {}
-            } else if self.prepare_listing(&parsed.statement)? {
+            } else if self.prepare_listing(&parsed.statement)?
+                || self.prepare_check(&parsed, sql)?
+            {
                 let mut rows = self.rows()?;
                 while rows.next()?.is_some() {}
             } else if let Statement::Pragma(name, None) = &parsed.statement {
@@ -402,6 +451,117 @@ impl<'d, S: Storage> Connection<'d, S> {
         self.prepare(&parsed, &sql)
             .map_err(|error| Error { at: None, ..error })?;
         Ok(true)
+    }
+
+    /// The same for a pragma that checks the database.
+    fn prepare_check(&mut self, parsed: &Parsed, sql: &str) -> Result<bool> {
+        let Statement::Pragma(name, value) = &parsed.statement else {
+            return Ok(false);
+        };
+        let Some(check) = Check::named(&name.name.text) else {
+            return Ok(false);
+        };
+        only_main(name)?;
+        permit(parsed, sql, &*self.options.policy)?;
+        if matches!(self.state, State::Nothing) {
+            self.state = State::Reading(self.database.read());
+        }
+        self.parameters.clear();
+        match self.compile_check(check, value.as_ref()) {
+            Ok(program) => {
+                self.names = program.columns().to_vec();
+                self.program = program;
+                Ok(true)
+            }
+            Err(error) => {
+                if self.begun.is_none() {
+                    self.state = State::Nothing;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Does the check, and makes a program that gives what it found.
+    fn compile_check(&mut self, check: Check, value: Option<&PragmaValue>) -> Result<Program> {
+        let limits = self.limits();
+        let number = value.and_then(|value| match value {
+            PragmaValue::Number(number) => Some(&**number),
+            PragmaValue::Name(name) => Some(&*name.text).filter(|text| text.parse::<i64>().is_ok()),
+        });
+        let most = match number.filter(|_| check != Check::ForeignKeys) {
+            None => PROBLEMS,
+            Some(number) => {
+                let most = number.parse().ok().filter(|most| *most > 0);
+                most.ok_or_else(|| invalid("the number of problems must be at least 1"))?
+            }
+        };
+        let name = value.filter(|_| check == Check::ForeignKeys || number.is_none());
+        let name = name.map(|value| match value {
+            PragmaValue::Name(name) => &*name.text,
+            PragmaValue::Number(number) => number,
+        });
+        let schema = self.schema();
+        let schema = match schema {
+            // The damage may be what keeps the schema from being read.
+            Err(error) if check != Check::ForeignKeys && name.is_none() && is_damage(&error) => {
+                let mut problems = self.structure(None, most)?;
+                if problems.len() < most {
+                    problems.push(format!("cannot read the schema: {error}"));
+                }
+                return Ok(found(check, problems));
+            }
+            schema => schema?,
+        };
+        let only = match name {
+            None => None,
+            Some(name) => Some(schema.table(name).ok_or_else(|| ErrorKind::NoSuch {
+                what: "table",
+                name: name.into(),
+            })?),
+        };
+        if check == Check::ForeignKeys {
+            return check_foreign_keys(&schema, only, &limits);
+        }
+        let problems = self.structure(only.map(|table| trees(table)).as_deref(), most)?;
+        let checking = Checking {
+            query: &limits,
+            run: self.options.running,
+            stop: Some(&*self.stop),
+            session: self.session(),
+            quick: check == Check::Quick,
+            most,
+        };
+        let problems = match &self.state {
+            State::Nothing => return Err(ErrorKind::Internal("nothing is open".into()).into()),
+            State::Reading(reader) => check_tables(reader, &checking, problems, &schema, only)?,
+            State::Writing(changes) => {
+                check_tables(&***changes, &checking, problems, &schema, only)?
+            }
+        };
+        Ok(found(check, problems))
+    }
+
+    /// Checks the pages of the database, or of these trees.
+    fn structure(&self, only: Option<&[(PageNumber, bool)]>, most: usize) -> Result<Vec<String>> {
+        let most_pages = self.options.running.steps.unwrap_or(u64::MAX);
+        let pages = Cell::new(0_u64);
+        let stop = || {
+            pages.set(pages.get().saturating_add(1));
+            pages.get() > most_pages || (self.stop)()
+        };
+        let problems = match &self.state {
+            State::Nothing => Vec::new(),
+            State::Reading(reader) => reader.check_with(only, most, &stop)?,
+            State::Writing(changes) => changes.check_with(only, most, &stop)?,
+        };
+        if (self.stop)() {
+            return Err(ErrorKind::Interrupted.into());
+        }
+        if pages.get() > most_pages {
+            return Err(ErrorKind::Limit("instructions run").into());
+        }
+        Ok(problems.iter().map(ToString::to_string).collect())
     }
 
     fn compile_query(&mut self, parsed: &Parsed, sql: &str) -> Result<()> {
@@ -786,6 +946,33 @@ impl<'d, S: Storage> Connection<'d, S> {
         self.points.truncate(place);
         Ok(())
     }
+}
+
+/// Checks one table, or all.
+fn check_tables(
+    source: &impl Source,
+    checking: &Checking<'_>,
+    problems: Vec<String>,
+    schema: &Schema,
+    only: Option<&Arc<Table>>,
+) -> Result<Vec<String>> {
+    let mut checker = Checker::new(source, checking, problems);
+    match only {
+        Some(table) => checker.table(schema, table)?,
+        None => schema
+            .tables()
+            .try_for_each(|table| checker.table(schema, table))?,
+    }
+    Ok(checker.finish())
+}
+
+/// A program that gives what a check found.
+fn found(check: Check, mut problems: Vec<String>) -> Program {
+    if problems.is_empty() {
+        problems.push("ok".into());
+    }
+    let rows = problems.iter().map(|what| vec![Value::text(what)]);
+    constant_rows(&[check.name()], rows.collect())
 }
 
 fn unknown_pragma(name: &Name) -> Error {

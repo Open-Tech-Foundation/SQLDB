@@ -10,6 +10,7 @@
 mod access;
 mod affinity;
 mod aggregate;
+mod check;
 mod compile;
 mod define;
 mod error;
@@ -33,7 +34,8 @@ mod value;
 
 pub use access::Planner;
 pub use affinity::Affinity;
-pub use compile::{check_later, compile, compile_with};
+pub use check::{Checker, Checking, check_foreign_keys, trees};
+pub use compile::{check_later, compile, compile_with, constant_rows};
 pub use define::{Made, Making, change_schema};
 pub use error::{Constraint, ConstraintKind, Error, ErrorCode, ErrorKind, Result, Undoes};
 pub use functions::{Function, FunctionKind};

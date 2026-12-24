@@ -137,6 +137,9 @@ exactly.
 | A replaced row's foreign keys can damage the indexes of the row that replaces it (RESEARCH §1.8) | Its foreign keys are checked, and its indexes are right |
 | `asinh`, `acosh` and `atanh` are those of the C library | Those of Rust; the last digits can differ |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates, whose stored SQL says `NOT NULL` for it; kept for existing ones |
+| `integrity_check` names a row by how many came before it, and can stay silent about an index out of order and an integer that a `REAL` column cannot hold exactly | By its row number, if it has one; both are reported |
+| `integrity_check` can skip the freelist and unused pages when there is a view (RESEARCH §1.5) | Always checked |
+| `integrity_check(0)` means 100 problems | An error |
 | The definition of a table made from a query is stored over several lines if it is long | Always on one line, with every name in quotes |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
@@ -219,7 +222,7 @@ folding would change indexes on disk, so it comes as an extension.
   functions, which Kysely uses. There the name can be a value of a table before it.
   `file` in `database_list` is always empty, as the engine knows no path (§2.4 has
   what else differs).
-- **Checks:** `integrity_check`, `quick_check`, `foreign_key_check`.
+- **Checks:** `integrity_check`, `quick_check`, `foreign_key_check` (§4.5).
 - **Settings:** `foreign_keys`, `defer_foreign_keys`, `recursive_triggers`,
   `busy_timeout`, `cache_size`, `synchronous` (`FULL`, `NORMAL`), `query_only`,
   `secure_delete`, `ignore_check_constraints`.
@@ -231,6 +234,25 @@ folding would change indexes on disk, so it comes as an extension.
 
 `synchronous = OFF` is refused except for in-memory databases, because a power
 cut can then corrupt the file.
+
+### 4.5 Checks
+
+| Pragma | Finds |
+|---|---|
+| `integrity_check` | Damaged, lost and doubly used pages; rows and index entries out of order; rows without their index entry, and entries without a row; equal entries in a unique index; values that `NOT NULL`, `CHECK`, `STRICT` or a column's type rule out |
+| `quick_check` | The same, but not whether each row's entries are in the indexes. The number of entries is still compared |
+| `foreign_key_check` | Rows whose foreign key refers to nothing: the table, the row number, the table referred to, and which key |
+
+- The first two give one line for each problem, or `ok`. They stop at 100 problems, or
+  at the number given: `integrity_check(10)`.
+- With the name of a table, they check only that table and its indexes.
+- Damage is an answer, not an error, even where the schema cannot be read. A table that
+  cannot be checked, as when its `CHECK` calls an unknown function, is a line too.
+- Broken foreign keys are no damage: only `foreign_key_check` finds them.
+- They see what the transaction has changed so far. They count towards the limits of §7
+  and can be cancelled. The permission check is asked about the pragma, and `ReadOnly`
+  allows it.
+- They are not tables: there is no `pragma_integrity_check`.
 
 ## 5. Transactions
 

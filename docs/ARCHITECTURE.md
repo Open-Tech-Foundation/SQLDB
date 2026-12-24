@@ -167,8 +167,12 @@ find whatever SQLite's finds.
 The structure is checked in the storage crate, without SQL: pages, the order of
 row numbers, depths, overflow chains, the freelist, the pointer map and
 unreferenced pages. Each page is visited once, from a list instead of by
-recursion. What the schema's SQL demands is checked by the engine: the order of
-index entries, index against table, and constraints.
+recursion. What the schema's SQL demands is checked by the engine, table by table. A
+compiled program gives each row as it is stored, whether a `CHECK` fails, and the
+entry each index should have for it. Each entry is looked up. Then each index is
+read once from end to end: its entries must be in order, unique where the index is,
+and as many as the rows that belong in it. With every row found and the numbers equal,
+no entry can be left over.
 
 ## 4. Concurrency
 

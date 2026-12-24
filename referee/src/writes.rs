@@ -372,8 +372,17 @@ fn compare(
             return differs(what);
         }
     }
-    drop(own);
     let end = statements.len();
+    // Of our own database we must say what SQLite says of the file. A foreign key can
+    // be broken until the transaction ends.
+    let mut ours = own.query("PRAGMA integrity_check", &[]).map_err(text)?;
+    let row = ours.next().map_err(text)?.ok_or("no answer")?;
+    let found: String = row.get(0).map_err(text)?;
+    if found != "ok" {
+        return Ok(Some((end, format!("our check says: {found}"))));
+    }
+    drop(ours);
+    drop(own);
     if !connection.is_autocommit() {
         connection.execute_batch("ROLLBACK").map_err(text)?;
     }

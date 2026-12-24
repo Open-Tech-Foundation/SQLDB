@@ -74,7 +74,7 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] Joins, subqueries, and what comes with them: views, CTEs, compound queries,
   row values
 - [x] Core and date functions; schema pragmas
-- [ ] The rest of `integrity_check`, which needs the schema's SQL
+- [x] The rest of `integrity_check`, which needs the schema's SQL
   (ARCHITECTURE §3.4)
 
 *Done when:* the ES-Runtime database tests pass, and every case in RESEARCH §1.1

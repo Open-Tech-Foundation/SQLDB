@@ -15,8 +15,8 @@ use otf_sqldb_format::PageNumber;
 use otf_sqldb_syntax::{Action, Binary, Conflict};
 
 use super::{
-    Compiler, Env, Label, Output, Routine, RowsOf, Stored, Use, count, internal, key_order, layout,
-    unsupported,
+    Compiler, Env, Inspection, Label, Output, Routine, RowsOf, Stored, Use, count, default,
+    internal, key_order, layout, unsupported,
 };
 use crate::affinity::Affinity;
 use crate::error::{Constraint, ConstraintKind, Result, Undoes};
@@ -64,6 +64,18 @@ impl Scans {
         Self {
             rows,
             children: Vec::new(),
+        }
+    }
+
+    /// Goes through the rows that have a foreign key.
+    pub(super) fn of_children(resolved: &Resolved) -> Self {
+        let children = resolved.links.iter().map(|link| Select {
+            from: vec![over(link.children, Vec::new())],
+            ..Select::default()
+        });
+        Self {
+            rows: Select::default(),
+            children: children.collect(),
         }
     }
 
@@ -354,6 +366,172 @@ impl<'a> Compiler<'a> {
         })?;
         self.end(opened)?;
         self.here(done)
+    }
+
+    /// Gives all there is to check about each row of a table.
+    pub(super) fn inspect(&mut self) -> Result<Inspection> {
+        let own = self.resolved.tables().first();
+        let own = own.ok_or_else(|| internal("the definition of a table"))?;
+        let table: &'a Table = &own.table;
+        let (Some(indexes), Some(values)) = (&own.indexes, &own.values) else {
+            return Err(internal("the definition of a table"));
+        };
+        let mut inspection = Inspection {
+            columns: 1,
+            failed: table.columns.len().saturating_add(1),
+            indexes: Vec::new(),
+        };
+        let mut width = inspection.failed.saturating_add(1);
+        for (place, index) in table.indexes.iter().enumerate() {
+            if index.root != table.root {
+                inspection.indexes.push((place, width));
+                width = width.saturating_add(index.parts.len()).saturating_add(1);
+            }
+        }
+        let first = self.take(width)?;
+        self.program.first = first;
+        self.program.columns = vec!["".into(); width];
+        let at = |place: usize| Ok::<_, crate::Error>(first.saturating_add(count(place)?));
+        self.nest();
+        let done = self.label()?;
+        let scans = self.scans;
+        let opened = self.open(&scans.rows, &[], &mut Output::none(done), done)?;
+        let row = own.row;
+        let RowsOf::Table(stored) = self.rows_of(row, None)?.2 else {
+            return Err(internal("a table"));
+        };
+        let (cursor, places) = (stored.cursor, stored.places.clone());
+        if table.without_rowid() {
+            let constant = self.constant(OwnedValue::Null)?;
+            self.emit(I::Constant {
+                constant,
+                to: first,
+            })?;
+        } else {
+            self.emit(I::Rowid { cursor, to: first })?;
+        }
+        for column in 0..table.columns.len() {
+            let to = at(column.saturating_add(inspection.columns))?;
+            let Some(place) = places.get(column).copied().flatten() else {
+                self.column((row, column), None, to)?;
+                self.run()?;
+                continue;
+            };
+            let missing = default(table, column)?;
+            let missing = self.constant(missing)?;
+            // Not as the column would show it. All are read, as a row can be damaged
+            // where nothing is asked of it.
+            self.emit(I::Column {
+                cursor,
+                place,
+                missing,
+                to,
+            })?;
+        }
+        let failed = at(inspection.failed)?;
+        self.emit(I::Integer {
+            value: 0,
+            to: failed,
+        })?;
+        let checked = self.label()?;
+        for check in &values.checks {
+            let value = self.take(1)?;
+            self.value(*check, value)?;
+            let right = self.label()?;
+            self.emit(I::JumpIfNull { value, at: right })?;
+            self.emit(I::JumpIf { value, at: right })?;
+            self.emit(I::Integer {
+                value: 1,
+                to: failed,
+            })?;
+            self.emit(I::Jump { at: checked })?;
+            self.here(right)?;
+        }
+        self.here(checked)?;
+        for (index, there) in &inspection.indexes {
+            let own = indexes.get(*index).ok_or_else(|| internal("an index"))?;
+            let there = at(*there)?;
+            let none = self.label()?;
+            match own.filter {
+                Some(filter) => {
+                    self.value(filter, there)?;
+                    self.emit(I::JumpUnless {
+                        value: there,
+                        at: none,
+                    })?;
+                }
+                None => self.emit(I::Integer {
+                    value: 1,
+                    to: there,
+                })?,
+            }
+            for (part, to) in own.parts.iter().zip(there.saturating_add(1)..) {
+                self.value(*part, to)?;
+            }
+            self.here(none)?;
+        }
+        self.emit(I::Row)?;
+        self.emit(I::Jump { at: opened.next })?;
+        self.end(opened)?;
+        self.here(done)?;
+        Ok(inspection)
+    }
+
+    /// Gives the rows that refer to a key that is not there.
+    pub(super) fn broken_keys(&mut self) -> Result<()> {
+        let resolved = self.resolved;
+        let names = ["table", "rowid", "parent", "fkid"];
+        let first = self.take(names.len())?;
+        self.program.first = first;
+        self.program.columns = names.iter().map(|name| (*name).into()).collect();
+        let scans = self.scans;
+        for (place, (link, scan)) in resolved.links.iter().zip(&scans.children).enumerate() {
+            let child = &link.child;
+            let own = child.foreign_keys.get(link.key);
+            let own = own.ok_or_else(|| internal("a foreign key"))?;
+            let id = child.foreign_keys.len().saturating_sub(link.key);
+            let outside = self.env;
+            self.nest();
+            let done = self.label()?;
+            let opened = self.open(scan, &[], &mut Output::none(done), done)?;
+            let key = self.take(link.columns.len())?;
+            for ((column, _), to) in link.columns.iter().zip(key..) {
+                self.column((link.children, *column), None, to)?;
+                self.emit(I::JumpIfNull {
+                    value: to,
+                    at: opened.next,
+                })?;
+            }
+            if !link.orphan {
+                let converted = self.as_parent(place, key)?;
+                self.has_parent(place, converted, opened.next)?;
+            }
+            let mut to = first;
+            for name in [&child.name, &own.table] {
+                let constant = self.constant(OwnedValue::text(name))?;
+                self.emit(I::Constant { constant, to })?;
+                to = to.saturating_add(2);
+            }
+            let rowid = first.saturating_add(1);
+            if child.without_rowid() {
+                let constant = self.constant(OwnedValue::Null)?;
+                self.emit(I::Constant {
+                    constant,
+                    to: rowid,
+                })?;
+            } else {
+                self.rowid(link.children, None, rowid)?;
+            }
+            self.emit(I::Integer {
+                value: i64::try_from(id).unwrap_or(i64::MAX).saturating_sub(1),
+                to: first.saturating_add(3),
+            })?;
+            self.emit(I::Row)?;
+            self.end(opened)?;
+            self.here(done)?;
+            self.env = outside;
+        }
+        Ok(())
     }
 
     /// Fails if rows refer to this key and it is not there. Otherwise it jumps.

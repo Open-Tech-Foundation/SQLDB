@@ -141,7 +141,8 @@ impl<B: Base> Rows<'_, B> {
             I::RowTaken { root, value, at } => {
                 let number = self.get(value)?.whole();
                 let taken = match number {
-                    Some(number) => self.changes()?.table(root).seek_row(number)?,
+                    Some(number) => otf_sqldb_storage::Cursor::on_table(self.base.source(), root)
+                        .seek_row(number)?,
                     None => false,
                 };
                 self.jump_if(taken, at);

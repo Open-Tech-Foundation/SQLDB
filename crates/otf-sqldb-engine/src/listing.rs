@@ -112,6 +112,9 @@ static LISTERS: [Lister; 11] = [
 /// The other pragmas there are.
 const SETTINGS: [&str; 2] = ["defer_foreign_keys", "foreign_keys"];
 
+/// The pragmas that check something.
+pub(crate) const CHECKS: [&str; 3] = ["foreign_key_check", "integrity_check", "quick_check"];
+
 impl Lister {
     /// The pragma of that name, if it is one that lists something.
     #[must_use]
@@ -330,7 +333,8 @@ impl Lists<'_> {
                 self.push("", Ok(rows.collect()))?;
             }
             "pragma_list" => {
-                let names = LISTERS.iter().map(|own| own.name).chain(SETTINGS);
+                let names = LISTERS.iter().map(|own| own.name);
+                let names = names.chain(SETTINGS).chain(CHECKS);
                 self.push("", Ok(names.map(|name| vec![text(name)]).collect()))?;
             }
             _ => {

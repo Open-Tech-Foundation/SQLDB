@@ -40,7 +40,7 @@
 | **Written in** | Rust, no `unsafe` | C | Rust, with `unsafe` |
 | **Used from** | Rust | Nearly every language | Several languages |
 | **File format** | SQLite's | SQLite's | SQLite's |
-| **SQL features** | About two thirds so far | All | Most |
+| **SQL features** | Over two thirds so far | All | Most |
 | **SQL Logic Test, wrong answers** | 0 of 5.9 million | 0 | 34 |
 | **Writers at one time** | One; waiting commits share a sync | One | Several |
 | **SQL can open files or load code** | Never | Yes | Yes |

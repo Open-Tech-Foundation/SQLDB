@@ -50,6 +50,9 @@ versioning: [SemVer](https://semver.org/).
 - `PRAGMA table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`,
   `index_xinfo`, `foreign_key_list`, `function_list`, `collation_list`, `pragma_list` and
   `database_list`, also as tables such as `pragma_table_info('t')`.
+- `PRAGMA integrity_check`, `quick_check` and `foreign_key_check`: rows against their
+  constraints, indexes against their tables, keys against their parents, and all pages.
+  `tsr referee:integrity` compares them with SQLite's.
 - `CREATE` and `DROP` for tables, indexes and views, and `CREATE TABLE … AS`. The primary
   key of a new table is `NOT NULL`, which its stored definition says too.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find

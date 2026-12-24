@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use otf_sqldb_format::{Error as FormatError, Frame, PageNumber, lock_byte_page};
+use otf_sqldb_format::{Error as FormatError, Frame, Header, PageNumber, lock_byte_page};
 
 use crate::cache::{Cache, PageRef};
 use crate::cursor::Cursor;
@@ -394,6 +394,14 @@ impl<S: Storage> Changes<S> {
     #[must_use]
     pub fn read(&self) -> Vec<PageNumber> {
         self.read.borrow().iter().collect()
+    }
+
+    /// The header, with the freelist as it is now.
+    pub(crate) fn header(&self) -> Header {
+        let mut header = self.base.header().clone();
+        header.first_trunk = self.first_trunk.map_or(0, PageNumber::get);
+        header.free_pages = self.free_pages;
+        header
     }
 
     /// A cursor on a table, as [`Reader::table`]. It sees the changes.

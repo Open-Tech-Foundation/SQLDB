@@ -16,7 +16,7 @@ use std::task::{Context as Wake, Poll, Waker};
 use otf_sqldb_syntax::{self as syntax, Name, Parsed, Statement, Tree};
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::listing::Lister;
+use crate::listing::{CHECKS, Lister};
 use crate::policy::{Access, Action, AllowAll, Inside, Policy};
 use crate::resolved::{
     Expr, ExprId, FiredId, Fixed, Join, Query, QueryId, Resolved, Source, SourceId, Write, WriteId,
@@ -177,6 +177,11 @@ pub(crate) fn later(
     resolver.finish().map(Some)
 }
 
+/// Whether the value of a pragma only says what it is about.
+fn is_about(pragma: &str) -> bool {
+    Lister::named(pragma).is_some() || CHECKS.contains(&pragma)
+}
+
 /// Asks whether a statement may run that has no names to settle, such as `BEGIN`.
 ///
 /// # Errors
@@ -201,6 +206,41 @@ pub(crate) fn definition(
     let purpose = Purpose::Define(index);
     let resolver = Resolver::new(schema, &AllowAll, limits, most, purpose);
     resolver.writes_to(table, index.is_none())?;
+    resolver.finish()
+}
+
+/// Settles the names in all that a table's definition says about its rows.
+pub(crate) fn own_expressions(
+    schema: &Schema,
+    table: &Arc<Table>,
+    limits: &QueryLimits,
+) -> Result<Resolved> {
+    let most = limits.expanded.saturating_add(table.definition.sql.len());
+    let resolver = Resolver::new(schema, &AllowAll, limits, most, Purpose::Run);
+    resolver.writes_to(table, true)?;
+    resolver.finish()
+}
+
+/// What it takes to check foreign keys: those of one table, or all.
+pub(crate) fn links(
+    schema: &Schema,
+    only: Option<&Arc<Table>>,
+    limits: &QueryLimits,
+) -> Result<Resolved> {
+    let resolver = Resolver::new(schema, &AllowAll, limits, limits.expanded, Purpose::Run);
+    for table in schema.tables() {
+        if only.is_some_and(|only| only.name != table.name) {
+            continue;
+        }
+        for (place, key) in table.foreign_keys.iter().enumerate() {
+            resolver.spend(1)?;
+            if schema.table(&key.table).is_some() {
+                resolver.link(table, place, |link| link.checked = true)?;
+            } else {
+                resolver.link_orphan(table, place)?;
+            }
+        }
+    }
     resolver.finish()
 }
 
@@ -621,7 +661,7 @@ impl<'a> Resolver<'a> {
                 folded = crate::table::folded(&name.name.text);
                 Action::Pragma {
                     name: &folded,
-                    value: value.is_some() && Lister::named(&folded).is_none(),
+                    value: value.is_some() && !is_about(&folded),
                 }
             }
             Statement::Reindex(_) => Action::Maintain("REINDEX"),

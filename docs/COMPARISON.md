@@ -11,7 +11,7 @@ was run or read on 2026-12-24; both others move on.
 - **Turso** is ahead of SQLDB in features and in use: it runs in production, although
   its makers do not call it 1.0 yet. It also has things that neither SQLite nor SQLDB
   has, such as concurrent writers and vectors.
-- **SQLDB** is not finished, and not for real data. It has about two thirds of the features
+- **SQLDB** is not finished, and not for real data. It has over two thirds of the features
   below. What it has gives SQLite's answers: no wrong one is known on the tests below.
   It is stricter than both about what it takes, and about what SQL can reach.
 
@@ -40,7 +40,7 @@ Each is used on a new database, and the measure is what SQLite gives. ✅ is the
 rows and errors, and — is an error. `tsr compare` runs them and writes these tables.
 
 <!-- features: written by `tsr compare` -->
-Of 53 features, SQLDB has 36 and Turso 43.
+Of 53 features, SQLDB has 38 and Turso 43.
 
 | Tables | SQLDB | Turso |
 |---|---|---|
@@ -103,8 +103,8 @@ Of 53 features, SQLDB has 36 and Turso 43.
 | `PRAGMA foreign_key_list` | ✅ | ✅ |
 | Pragmas as tables (`pragma_table_info`) | ✅ | ✅ |
 | `PRAGMA user_version` | — | ✅ |
-| `PRAGMA integrity_check` | — | ✅ |
-| `PRAGMA foreign_key_check` | — | ⚠️ another answer |
+| `PRAGMA integrity_check` | ✅ | ✅ |
+| `PRAGMA foreign_key_check` | ✅ | ⚠️ another answer |
 | `ANALYZE` | — | ✅ |
 | `VACUUM` | — | 🧪 behind a flag |
 | `REINDEX` | — | ✅ |

@@ -1,14 +1,14 @@
 use std::fmt;
 
 use otf_sqldb_format::{
-    Cell, Error as FormatError, Kind, Owner, Page, PageNumber, Payload, Record, Trunk, Value,
-    lock_byte_page, overflow,
+    Cell, Error as FormatError, Header, Kind, Owner, Page, PageNumber, Payload, Record, Trunk,
+    Value, lock_byte_page, overflow,
 };
 
 use crate::cache::PageRef;
-use crate::cursor::DEPTH;
+use crate::cursor::{Cursor, DEPTH};
 use crate::set::PageSet;
-use crate::{Error, Reader, Result, Source, Storage};
+use crate::{Changes, Error, Reader, Result, Source, Storage};
 
 /// Damage that [`Reader::check`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,26 +38,85 @@ impl<S: Storage> Reader<S> {
     ///
     /// When the storage fails. Damage is not an error here.
     pub fn check(&self, limit: usize) -> Result<Vec<Problem>> {
-        let mut check = Check {
-            reader: self,
-            limit,
-            problems: Vec::new(),
-            used: PageSet::default(),
-            map: None,
+        self.check_with(None, limit, &|| false)
+    }
+
+    /// The same, or only of the trees with these roots, each with whether it is that of
+    /// a table with row numbers. It asks `stop` before each page whether to end early,
+    /// and then gives what it has found.
+    ///
+    /// # Errors
+    ///
+    /// As [`check`](Self::check).
+    pub fn check_with(
+        &self,
+        only: Option<&[(PageNumber, bool)]>,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Problem>> {
+        check(self, self.header(), only, limit, stop)
+    }
+}
+
+impl<S: Storage> Changes<S> {
+    /// As [`Reader::check`], of the database as the changes leave it.
+    ///
+    /// # Errors
+    ///
+    /// When the storage fails. Damage is not an error here.
+    pub fn check(&self, limit: usize) -> Result<Vec<Problem>> {
+        self.check_with(None, limit, &|| false)
+    }
+
+    /// The same, or only of the trees with these roots, each with whether it is that of
+    /// a table with row numbers. It asks `stop` before each page whether to end early,
+    /// and then gives what it has found.
+    ///
+    /// # Errors
+    ///
+    /// As [`check`](Self::check).
+    pub fn check_with(
+        &self,
+        only: Option<&[(PageNumber, bool)]>,
+        limit: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Vec<Problem>> {
+        check(self, &self.header(), only, limit, stop)
+    }
+}
+
+fn check<S: Source>(
+    source: &S,
+    header: &Header,
+    only: Option<&[(PageNumber, bool)]>,
+    limit: usize,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<Problem>> {
+    let mut check = Check {
+        source,
+        header,
+        limit,
+        stop,
+        problems: Vec::new(),
+        used: PageSet::default(),
+        map: None,
+    };
+    if limit > 0 {
+        let done = match only {
+            Some(roots) => check.trees(roots),
+            None => check.run(),
         };
-        if limit > 0
-            && let Err(Stop::Storage(error)) = check.run()
-        {
+        if let Err(Stop::Storage(error)) = done {
             return Err(error);
         }
-        Ok(check.problems)
     }
+    Ok(check.problems)
 }
 
 /// Why a check ends early.
 enum Stop {
-    /// There are as many problems as were asked for.
-    Limit,
+    /// There are as many problems as were asked for, or someone wants it to end.
+    Enough,
     Storage(Error),
 }
 
@@ -75,17 +134,28 @@ struct Visit {
 }
 
 struct Check<'r, S> {
-    reader: &'r Reader<S>,
+    source: &'r S,
+    header: &'r Header,
     limit: usize,
+    stop: &'r dyn Fn() -> bool,
     problems: Vec<Problem>,
     used: PageSet,
     /// The page of the pointer map read last.
     map: Option<(PageNumber, PageRef)>,
 }
 
-impl<S: Storage> Check<'_, S> {
+impl<S: Source> Check<'_, S> {
+    fn trees(&mut self, roots: &[(PageNumber, bool)]) -> Step {
+        for (root, table) in roots {
+            if self.take(PageNumber::MIN, *root, Owner::Root)? {
+                self.tree(*root, Some(*table))?;
+            }
+        }
+        Ok(())
+    }
+
     fn run(&mut self) -> Step {
-        let header = self.reader.header();
+        let header = self.header;
         self.tree(PageNumber::MIN, Some(true))?;
         let mut largest = PageNumber::MIN;
         for (root, table) in self.roots()? {
@@ -121,7 +191,7 @@ impl<S: Storage> Check<'_, S> {
             what: what.into(),
         });
         if self.problems.len() >= self.limit {
-            return Err(Stop::Limit);
+            return Err(Stop::Enough);
         }
         Ok(())
     }
@@ -152,7 +222,7 @@ impl<S: Storage> Check<'_, S> {
     }
 
     fn map_page(&self, number: PageNumber) -> Option<PageNumber> {
-        let header = self.reader.header();
+        let header = self.header;
         if header.largest_root == 0 {
             return None;
         }
@@ -162,9 +232,12 @@ impl<S: Storage> Check<'_, S> {
     /// Marks a page that `from` refers to as used. `false` if that cannot be,
     /// so that no page is ever looked at twice.
     fn take(&mut self, from: PageNumber, number: PageNumber, owner: Owner) -> Step<bool> {
-        let wrong = if number.get() > self.reader.pages() {
+        if (self.stop)() {
+            return Err(Stop::Enough);
+        }
+        let wrong = if number.get() > self.source.pages() {
             "past the end of the database"
-        } else if lock_byte_page(self.reader.header().page_size) == Some(number) {
+        } else if lock_byte_page(self.header.page_size) == Some(number) {
             "which is kept free for locks"
         } else if self.map_page(number) == Some(number) {
             "which belongs to the pointer map"
@@ -186,7 +259,7 @@ impl<S: Storage> Check<'_, S> {
         let bytes = match &self.map {
             Some((last, bytes)) if *last == map => bytes.clone(),
             _ => {
-                let Some(bytes) = self.sound(self.reader.page(map))? else {
+                let Some(bytes) = self.sound(self.source.page(map))? else {
                     return Ok(());
                 };
                 self.map = Some((map, bytes.clone()));
@@ -203,9 +276,9 @@ impl<S: Storage> Check<'_, S> {
     /// The root of every tree, and whether it must be that of a table, if the
     /// schema tells. Stops at damage, which was reported before.
     fn roots(&mut self) -> Step<Vec<(PageNumber, Option<bool>)>> {
-        let reader = self.reader;
+        let source = self.source;
         let mut roots = Vec::new();
-        let mut cursor = reader.table(PageNumber::MIN);
+        let mut cursor = Cursor::on_table(source, PageNumber::MIN);
         let before = self.problems.len();
         let mut on = cursor.first();
         loop {
@@ -250,7 +323,7 @@ impl<S: Storage> Check<'_, S> {
                 self.report(number, "a tree that is too deep")?;
                 continue;
             }
-            let Some(bytes) = self.sound(self.reader.page(number))? else {
+            let Some(bytes) = self.sound(self.source.page(number))? else {
                 continue;
             };
             let Some(page) = self.valid(number, Page::parse(number, &bytes))? else {
@@ -357,7 +430,7 @@ impl<S: Storage> Check<'_, S> {
             if !self.take(from, number, owner)? {
                 return Ok(());
             }
-            let Some(bytes) = self.sound(self.reader.page(number))? else {
+            let Some(bytes) = self.sound(self.source.page(number))? else {
                 return Ok(());
             };
             let Some((after, content)) = self.valid(number, overflow(&bytes))? else {
@@ -373,7 +446,7 @@ impl<S: Storage> Check<'_, S> {
     }
 
     fn freelist(&mut self) -> Step {
-        let header = self.reader.header();
+        let header = self.header;
         let mut from = PageNumber::MIN;
         let mut next = PageNumber::new(header.first_trunk);
         let mut count = 0_u32;
@@ -381,7 +454,7 @@ impl<S: Storage> Check<'_, S> {
             if !self.take(from, number, Owner::Free)? {
                 return Ok(());
             }
-            let Some(bytes) = self.sound(self.reader.page(number))? else {
+            let Some(bytes) = self.sound(self.source.page(number))? else {
                 return Ok(());
             };
             let Some(trunk) = self.valid(number, Trunk::parse(&bytes))? else {
@@ -406,8 +479,8 @@ impl<S: Storage> Check<'_, S> {
     }
 
     fn unused(&mut self) -> Step {
-        let lock = lock_byte_page(self.reader.header().page_size);
-        for number in (1..=self.reader.pages()).filter_map(PageNumber::new) {
+        let lock = lock_byte_page(self.header.page_size);
+        for number in (1..=self.source.pages()).filter_map(PageNumber::new) {
             if !self.used.has(number)
                 && lock != Some(number)
                 && self.map_page(number) != Some(number)

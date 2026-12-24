@@ -92,6 +92,10 @@ pub(crate) enum Instruction {
         value: Register,
         affinity: Affinity,
     },
+    /// Makes an integer a real, and leaves other values.
+    Widen {
+        value: Register,
+    },
     /// Changes a value as a column would.
     Convert {
         value: Register,
@@ -837,6 +841,7 @@ impl Program {
                 } => register(value) && register(to),
                 I::Cast { value, affinity: _ }
                 | I::Convert { value, affinity: _ }
+                | I::Widen { value }
                 | I::Adapt { value, affinity: _ }
                 | I::WholeNumber { value } => register(value),
                 I::Call {

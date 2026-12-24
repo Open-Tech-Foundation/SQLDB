@@ -331,6 +331,57 @@ pub(crate) fn fill(resolved: &Resolved, index: usize, limits: &QueryLimits) -> R
     compiler.finish()
 }
 
+/// Where the values of a row are that is to be checked. The first is its number, or
+/// `NULL`.
+pub(crate) struct Inspection {
+    /// The first column, as it is stored.
+    pub columns: usize,
+    /// Whether a `CHECK` failed.
+    pub failed: usize,
+    /// For each index but the tree of the table itself, whether it should have the row,
+    /// followed by the parts of the entry.
+    pub indexes: Vec<(usize, usize)>,
+}
+
+/// A program that gives all there is to check about each row of the table that this
+/// defines.
+pub(crate) fn inspect(resolved: &Resolved, limits: &QueryLimits) -> Result<(Program, Inspection)> {
+    let scans = Scans::of_table(resolved);
+    // The indexes are what is checked.
+    let planner = Planner { lookups: false };
+    let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
+    let inspection = compiler.inspect()?;
+    Ok((compiler.finish()?, inspection))
+}
+
+/// A program that gives the rows that break one of these foreign keys.
+pub(crate) fn broken_keys(resolved: &Resolved, limits: &QueryLimits) -> Result<Program> {
+    let scans = Scans::of_children(resolved);
+    let mut compiler = Compiler::new(resolved, &scans, limits, Planner::default())?;
+    compiler.broken_keys()?;
+    compiler.finish()
+}
+
+/// A program that gives these rows.
+#[must_use]
+pub fn constant_rows(names: &[&str], rows: Vec<Vec<OwnedValue>>) -> Program {
+    let mut program = Program {
+        columns: names.iter().map(|name| (*name).into()).collect(),
+        registers: u32::try_from(names.len()).unwrap_or(u32::MAX),
+        ..Program::default()
+    };
+    for row in rows {
+        for (value, to) in row.into_iter().zip(0..program.registers) {
+            let constant = u32::try_from(program.constants.len()).unwrap_or(u32::MAX);
+            program.constants.push(value);
+            program.code.push(Instruction::Constant { constant, to });
+        }
+        program.code.push(Instruction::Row);
+    }
+    program.code.push(Instruction::Halt);
+    program
+}
+
 impl<'a> Compiler<'a> {
     fn new(
         resolved: &'a Resolved,
@@ -1080,10 +1131,7 @@ impl<'a> Compiler<'a> {
             })?;
             if own.affinity == Affinity::Real {
                 // It is stored as an integer where that is shorter.
-                self.emit(Instruction::Convert {
-                    value: to,
-                    affinity: Affinity::Real,
-                })?;
+                self.emit(Instruction::Widen { value: to })?;
             }
             return Ok(());
         }

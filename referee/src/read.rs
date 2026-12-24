@@ -20,6 +20,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::types::{Value as Sql, ValueRef};
 
 use crate::generate;
+use crate::integrity::check_reader;
 use crate::pool::Scratch;
 use crate::slt::{self, Expected};
 
@@ -547,6 +548,20 @@ fn compare(connection: &Connection, storage: MemoryStorage) -> Outcome<Count> {
     }
     if let Some(name) = roots.keys().next() {
         return Err(format!("{name} was not compared"));
+    }
+
+    // Last, so that it does not hide what is read wrongly.
+    let problems = check_reader(&reader, 100).map_err(|error| format!("we: {error}"))?;
+    // Some definitions call functions that we do not have yet, and we say so. SQLite
+    // never looks at what stands before `IN ()`, so that it can name a lost column.
+    let empty = "SELECT count(*) FROM sqlite_schema WHERE sql LIKE '%IN ()%'";
+    let empty = select(connection, empty)? != select(connection, "SELECT 0")?;
+    let is_known = |problem: &String| {
+        let unchecked = problem.starts_with("cannot check the rows");
+        unchecked && (empty || problem.contains("not supported: the function"))
+    };
+    if let Some(problem) = problems.iter().find(|problem| !is_known(problem)) {
+        return Err(format!("only our check finds: {problem}"));
     }
     Ok(count)
 }

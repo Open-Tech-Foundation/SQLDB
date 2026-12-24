@@ -4,9 +4,11 @@
 use std::io::{Seek, Write};
 use std::path::Path;
 
+use otf_sqldb::{Database, ErrorCode, ErrorKind, Options};
 use otf_sqldb_sim::Rng;
 use otf_sqldb_storage::{MemoryStorage, Problem, Reader, Result, Role, Storage};
 use rusqlite::{Connection, params_from_iter};
+use sqldb_referee::integrity::check_reader;
 
 mod common;
 use common::{build, directory, value};
@@ -18,13 +20,35 @@ fn ours(database: &[u8], wal: &[u8]) -> Result<Vec<Problem>> {
     Reader::open(storage)?.map_or(Ok(Vec::new()), |reader| reader.check(100))
 }
 
+/// Whether our `integrity_check`, which looks at the rows too, finds nothing.
+fn is_ok(database: &[u8]) -> bool {
+    let storage = MemoryStorage::new();
+    storage.write(Role::Database, 0, database).unwrap();
+    let again = storage.another();
+    let database = match Database::open(storage, Options::default()) {
+        Ok(database) => database,
+        Err(error) if error.code() == ErrorCode::ReadOnly => {
+            let reader = Reader::open(again).unwrap().unwrap();
+            return check_reader(&reader, 5).is_ok_and(|problems| problems.is_empty());
+        }
+        Err(_) => return false,
+    };
+    let mut connection = database.connect();
+    match connection.query("PRAGMA integrity_check(5)", &[]) {
+        Ok(mut rows) => rows.next().unwrap().unwrap().get::<&str>(0).unwrap() == "ok",
+        Err(error) => {
+            assert!(!matches!(error.kind, ErrorKind::Internal(_)), "{error}");
+            false
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Verdict {
     Sound,
     /// Pages, trees or the freelist are damaged.
     Structure(String),
-    /// The structure is sound, but not what the rows say: ours to find once
-    /// there is SQL.
+    /// The structure is sound, but not what the rows say.
     Content(String),
     /// It could not get as far as checking.
     Refused(String),
@@ -197,7 +221,16 @@ fn agrees_on(whole: &[u8], path: &Path, page_size: usize, seed: u64) {
         file.write_all(&bytes).unwrap();
         let found = ours(&bytes, &[]);
         let clean = matches!(&found, Ok(problems) if problems.is_empty());
-        match verdict(path) {
+        let ok = is_ok(&bytes);
+        let theirs = verdict(path);
+        if !matches!(theirs, Verdict::Refused(_)) {
+            let same = ok == (theirs == Verdict::Sound);
+            assert!(
+                same,
+                "step {step}, {change}: ok is {ok}, SQLite: {theirs:?}"
+            );
+        }
+        match theirs {
             Verdict::Sound => {
                 assert!(clean, "step {step}, {change}: only we find {found:?}");
                 good += 1;

@@ -7,7 +7,7 @@ use std::time::Duration;
 use sqldb_referee::engine::Kind;
 use sqldb_referee::pool::unescape;
 use sqldb_referee::{
-    crash, diff, features, generate, read, resolve, results, slt, speed, syntax, writes,
+    crash, diff, features, generate, integrity, read, resolve, results, slt, speed, syntax, writes,
 };
 
 const USAGE: &str = "\
@@ -31,6 +31,10 @@ referee results [--file FILE] [--seed N] [--seconds N] [--jobs N] [--report FILE
     The results of random queries of one table, or of those in FILE.
 referee writes [--file FILE] [--seed N] [--seconds N] [--jobs N] [--report FILE]
     What random statements that write do, or those in FILE.
+
+referee integrity [--file FILE] [--seed N] [--seconds N] [--jobs N] [--report FILE]
+    What `integrity_check` and its like say of databases that do not fit together,
+    random ones or those of the scripts in FILE.
 
 referee syntax [--seed N] [--seconds N] [--scripts DIR] [--every N] [--jobs N] [--report FILE]
     Our parser beside SQLite's: broken statements, random expressions, and the
@@ -185,6 +189,22 @@ fn read_writes(options: &Options<'_>) -> Result<bool, String> {
     Ok(summary.findings.is_empty())
 }
 
+fn read_integrity(options: &Options<'_>) -> Result<bool, String> {
+    let time = Duration::from_secs(options.number("--seconds", 20)?);
+    let jobs = usize::try_from(options.number("--jobs", jobs())?).unwrap_or(1);
+    let directory = std::env::temp_dir().join(format!("referee-integrity-{}", std::process::id()));
+    let summary = match options.text("--file")? {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| integrity::these(&directory, &text)),
+        None => integrity::many(&directory, options.number("--seed", 0)?, time, jobs),
+    };
+    let _ = std::fs::remove_dir_all(&directory);
+    let summary = summary?;
+    options.report(&integrity::summarize(&summary))?;
+    Ok(summary.findings.is_empty())
+}
+
 fn run(arguments: &[String]) -> Result<bool, String> {
     if arguments.first().is_some_and(|command| command == "read") {
         return read_files(&Options(&arguments[1..]));
@@ -203,6 +223,12 @@ fn run(arguments: &[String]) -> Result<bool, String> {
     }
     if arguments.first().is_some_and(|command| command == "writes") {
         return read_writes(&Options(&arguments[1..]));
+    }
+    if arguments
+        .first()
+        .is_some_and(|command| command == "integrity")
+    {
+        return read_integrity(&Options(&arguments[1..]));
     }
     if arguments
         .first()
