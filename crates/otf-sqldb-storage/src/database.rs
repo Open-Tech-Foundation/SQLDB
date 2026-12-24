@@ -784,3 +784,33 @@ fn move_pages<S: Storage>(
         .sync(Role::Database)
         .map_err(|error| Failure(error, true))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::MemoryStorage;
+
+    #[test]
+    fn writers_are_served_in_the_order_they_came() {
+        let database = Database::open(MemoryStorage::new(), Options::default()).unwrap();
+        let patience = Duration::from_secs(60);
+        let first = database.write(patience).unwrap();
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for number in 0..5 {
+                let (database, order) = (&database, &order);
+                scope.spawn(move || {
+                    let _turn = database.write(patience).unwrap();
+                    order.lock().unwrap().push(number);
+                });
+                // The next one comes when this one waits, however long that takes.
+                while database.shared.state().writers.len() < number + 2 {
+                    std::thread::yield_now();
+                }
+            }
+            drop(first);
+        });
+        assert_eq!(order.into_inner().unwrap(), [0, 1, 2, 3, 4]);
+    }
+}

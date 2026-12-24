@@ -308,19 +308,7 @@ fn writers_take_turns() {
     assert!(matches!(database.write(NOW), Err(Error::Busy)));
     let short = Duration::from_millis(5);
     assert!(matches!(database.write(short), Err(Error::Busy)));
-    let order = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|scope| {
-        for number in 0..5 {
-            let (database, order) = (&database, &order);
-            scope.spawn(move || {
-                let _turn = database.write(LONG).unwrap();
-                order.lock().unwrap().push(number);
-            });
-            std::thread::sleep(Duration::from_millis(15));
-        }
-        drop(transaction);
-    });
-    assert_eq!(order.into_inner().unwrap(), [0, 1, 2, 3, 4]);
+    drop(transaction);
     // From a snapshot, while nobody else commits.
     let mut transaction = database.write_from(&base, NOW).unwrap();
     put(&mut transaction, 1, 1, 10);
