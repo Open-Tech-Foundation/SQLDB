@@ -280,6 +280,7 @@ impl Table {
             constraints,
             without_rowid,
             strict,
+            close: _,
         } = &create.body
         else {
             return Err(invalid("a table defined by a query"));

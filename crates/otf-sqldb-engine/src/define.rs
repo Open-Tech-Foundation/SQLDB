@@ -1,5 +1,5 @@
 //! Statements that change the schema: they make and drop tables, indexes, views
-//! and triggers.
+//! and triggers, and alter tables.
 //!
 //! These change rows of the schema's table, the trees of what they make, and the
 //! schema's version. What takes a pass over rows, as filling an index does, is a
@@ -23,6 +23,8 @@ use crate::resolve::{ForeignKeys, QueryLimits, definition, emptying, permit, res
 use crate::schema::{Limits, Row, Schema, define};
 use crate::table::{Rules, Table, TableKind, same_name};
 use crate::value::OwnedValue;
+
+mod alter;
 
 /// What a statement that changes the schema may do, and is given.
 #[allow(missing_docs)]
@@ -49,7 +51,8 @@ pub struct Made {
     pub later: Vec<Later>,
 }
 
-/// Runs a statement that makes or drops a table, an index, a view or a trigger. Returns `None`
+/// Runs a statement that makes, alters or drops a table, or makes or drops an index, a view or a
+/// trigger. Returns `None`
 /// if there was nothing to do, as `IF EXISTS` and `IF NOT EXISTS` allow.
 ///
 /// `schema` must be that of `changes`. If this fails, what it did until then stays in
@@ -91,7 +94,7 @@ pub fn change_schema<S: Storage>(
                 create.module.text
             )));
         }
-        Statement::AlterTable(..) => return Err(unsupported("ALTER TABLE, for now")),
+        Statement::AlterTable(name, how) => Some(maker.alter(name, how)?),
         _ => return Err(ErrorKind::Internal("not a change of the schema".into()).into()),
     };
     let later = maker.later;
@@ -222,6 +225,11 @@ impl<S: Storage> Maker<'_, S> {
 
     /// Runs a statement that nobody wrote.
     fn run_text(&mut self, schema: &Schema, sql: &str, parameters: &[OwnedValue]) -> Result<()> {
+        let program = self.program_of(schema, sql)?;
+        self.run(&program, parameters)
+    }
+
+    fn program_of(&self, schema: &Schema, sql: &str) -> Result<Program> {
         let parsed = parse(sql, 0, self.making.statements)?;
         let parsed = parsed.ok_or_else(|| ErrorKind::Internal("no statement".into()))?;
         let limits = QueryLimits {
@@ -229,7 +237,7 @@ impl<S: Storage> Maker<'_, S> {
             ..*self.making.query
         };
         let resolved = resolve(&parsed, sql, schema, &AllowAll, &limits)?;
-        self.run(&compile(&resolved, &limits)?, parameters)
+        compile(&resolved, &limits)
     }
 
     fn table(&mut self, create: &CreateTable) -> Result<Option<Schema>> {

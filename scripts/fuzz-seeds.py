@@ -202,6 +202,13 @@ for number, script in enumerate([
     " BEGIN DELETE FROM p WHERE id = old.id; END; UPDATE p SET a = 1; DELETE FROM p; DROP TABLE p",
     "CREATE TRIGGER r AFTER UPDATE ON p BEGIN SELECT RAISE(FAIL, 'a' || new.a) WHERE old.a = 2; END;"
     "UPDATE OR IGNORE p SET a = a + 1; UPDATE p SET id = -id",
+    "ALTER TABLE p RENAME TO q; ALTER TABLE q RENAME a TO \"x y\"; ALTER TABLE q ADD z INT DEFAULT 5;"
+    "UPDATE q SET z = 6 WHERE id = 1; ALTER TABLE q DROP b; ALTER TABLE w DROP COLUMN v",
+    "CREATE VIEW v AS SELECT p.*, c.p FROM p JOIN c; CREATE TRIGGER r AFTER UPDATE OF a ON p BEGIN"
+    " UPDATE c SET p = new.a; END; ALTER TABLE p RENAME id TO n; ALTER TABLE p RENAME a TO b2;"
+    "ALTER TABLE c RENAME TO d; SELECT * FROM v; ALTER TABLE d DROP p",
+    "ALTER TABLE p ADD CONSTRAINT k CHECK (id > 0); ALTER TABLE p ALTER a SET NOT NULL;"
+    "ALTER TABLE p DROP CONSTRAINT k; ALTER TABLE p ALTER a DROP NOT NULL; INSERT INTO p DEFAULT VALUES",
 ]):
     seed("script", f"new-{number}", b"\0\0\0" + script.encode())
     seed("script", f"made-{number}", b"\1\0\0" + script.encode())

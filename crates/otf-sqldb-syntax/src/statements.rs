@@ -541,6 +541,7 @@ impl Parser<'_> {
             }
             columns.push(self.column().await?);
         }
+        let close = self.start();
         self.expect(Token::Close)?;
         let (mut without_rowid, mut strict) = (false, false);
         if is_name(self.token()) || self.is(Token::Comma) {
@@ -562,6 +563,7 @@ impl Parser<'_> {
         Ok(TableBody::Columns {
             columns,
             constraints,
+            close,
             without_rowid,
             strict,
         })
@@ -578,12 +580,15 @@ impl Parser<'_> {
     async fn column(&self) -> Result<Column> {
         let name = self.name()?;
         let (type_name, end) = self.column_type()?;
+        let constraints = self.column_constraints().await?;
         Ok(Column {
+            at: name.at.start..self.end(),
+            next: self.start(),
             // Without a type it ends where the name does.
             end: end.max(name.at.end),
             name,
             type_name,
-            constraints: self.column_constraints().await?,
+            constraints,
         })
     }
 
@@ -622,7 +627,9 @@ impl Parser<'_> {
     async fn column_constraints(&self) -> Result<Vec<Constraint<ColumnConstraint>>> {
         let mut constraints = Vec::new();
         let mut name = None;
+        let mut start = self.end();
         loop {
+            let (before, first) = (self.end(), self.start());
             if self.eat_word(Keyword::Constraint) {
                 // Of two names in a row the first belongs to nothing.
                 let next = self.name()?;
@@ -631,7 +638,9 @@ impl Parser<'_> {
                     constraints.push(Constraint {
                         name: Some(name),
                         rule,
+                        at: start..first,
                     });
+                    start = before;
                 }
                 continue;
             }
@@ -643,7 +652,9 @@ impl Parser<'_> {
             constraints.push(Constraint {
                 name: name.take(),
                 rule,
+                at: start..self.start(),
             });
+            start = self.end();
         }
     }
 
@@ -742,6 +753,7 @@ impl Parser<'_> {
 
     async fn table_constraint(&self) -> Result<Constraint<TableConstraint>> {
         let mut name = None;
+        let before = self.end();
         if self.eat_word(Keyword::Constraint) {
             name = Some(self.name()?);
         }
@@ -794,7 +806,11 @@ impl Parser<'_> {
             _ if name.is_some() => TableConstraint::Nothing,
             _ => return Err(self.unexpected()),
         };
-        Ok(Constraint { name, rule })
+        Ok(Constraint {
+            name,
+            rule,
+            at: before..self.start(),
+        })
     }
 
     fn reference(&self) -> Result<Reference> {

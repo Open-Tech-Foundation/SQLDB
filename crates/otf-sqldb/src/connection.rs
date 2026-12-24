@@ -866,6 +866,9 @@ impl<'d, S: Storage> Connection<'d, S> {
     }
 
     fn change_with(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<Done> {
+        if let Statement::AlterTable(name, _) = &parsed.statement {
+            self.settle_keys(&name.name.text)?;
+        }
         let schema = self.schema()?;
         let limits = self.limits();
         let session = self.session();
@@ -932,8 +935,42 @@ impl<'d, S: Storage> Connection<'d, S> {
         Ok(done?)
     }
 
+    /// Forgets the foreign keys of a table and to it that were broken for a while and no
+    /// longer are. It is about to be altered, and what is kept of them says how it was.
+    /// Fails if one is still broken, or if going back to a savepoint could break it again.
+    fn settle_keys(&mut self, table: &str) -> Result<()> {
+        let is_about = |later: &Later| {
+            let same = |name: &str| name.eq_ignore_ascii_case(table);
+            same(&later.child) || same(&later.parent.name)
+        };
+        if !self.later.iter().any(is_about) {
+            return Ok(());
+        }
+        let refused = || {
+            invalid(&format!(
+                "cannot alter {table}: a foreign key of it or to it is yet to be checked"
+            ))
+        };
+        let kept = self.points.last().map_or(0, |point| point.later);
+        if self.later.iter().take(kept).any(is_about) {
+            return Err(refused());
+        }
+        if let Err(error) = self.check_those(is_about) {
+            return Err(match error.kind {
+                ErrorKind::Constraint(_) => refused(),
+                _ => error,
+            });
+        }
+        self.later.retain(|later| !is_about(later));
+        Ok(())
+    }
+
     /// Checks the foreign keys that were broken for a while.
     fn check_keys(&mut self) -> Result<()> {
+        self.check_those(|_| true)
+    }
+
+    fn check_those(&mut self, which: impl Fn(&Later) -> bool) -> Result<()> {
         if self.later.is_empty() {
             return Ok(());
         }
@@ -944,7 +981,7 @@ impl<'d, S: Storage> Connection<'d, S> {
         };
         let stop = Some(&*self.stop as &dyn Fn() -> bool);
         let mut known: Option<(&Later, Option<Program>)> = None;
-        for later in &self.later {
+        for later in self.later.iter().filter(|later| which(later)) {
             let same = |of: &Later| {
                 let parent = Arc::ptr_eq(&of.parent, &later.parent);
                 of.child == later.child && of.key == later.key && parent

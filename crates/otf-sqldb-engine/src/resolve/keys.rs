@@ -112,7 +112,7 @@ impl<'a> Resolver<'a> {
     /// Notes the foreign keys that matter when rows of a table change, and what
     /// changes with them.
     pub(super) fn keys(&self, table: &'a Arc<Table>, change: Change) -> Result<()> {
-        if self.limits.foreign_keys == ForeignKeys::Off {
+        if self.limits.foreign_keys == ForeignKeys::Off || self.purpose == Purpose::Names {
             return Ok(());
         }
         let mut seen = BTreeSet::new();

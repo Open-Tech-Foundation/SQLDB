@@ -11,12 +11,13 @@ use super::scope::{
     Busy, Content, Entries, Entry, Path, Scope, ScopeId, SourceNames, Target, Visible, WithId,
     Within,
 };
-use super::{Answer, Context, Request, Resolver};
+use super::{Answer, Context, Request, Resolver, ResultNames};
 use crate::error::{ErrorKind, Result};
 use crate::listing::{Lister, Listing};
 use crate::policy::{Action, Inside};
 use crate::resolve::Purpose;
-use crate::resolved::{Expr, Item, Join, Source, SourceId, SourceKind};
+use crate::resolved::{Expr, Item, Join, QueryId, Source, SourceId, SourceKind};
+use crate::schema::View;
 use crate::table::{TableKind, folded, same_name};
 
 /// An item with the brackets around it undone, where they mean nothing.
@@ -437,6 +438,8 @@ impl<'a> Resolver<'a> {
                 };
                 let left = self.value(context, &left)?;
                 let right = self.value(context, &right)?;
+                self.note_joined(context, *written, left);
+                self.note_joined(context, *written, right);
                 join.on
                     .push(self.push(Expr::Binary(Binary::Equal, left, right))?);
             }
@@ -471,6 +474,7 @@ impl<'a> Resolver<'a> {
             for name in using {
                 all.push(Entry {
                     table: None,
+                    unnamed: false,
                     stored: false,
                     name: name.clone(),
                     shown: name.clone(),
@@ -494,6 +498,7 @@ impl<'a> Resolver<'a> {
                     let table = item.alias.as_deref().or(names.name()).unwrap_or_default();
                     let entry = |name: &str, target, rowid| Entry {
                         table: Some(table.into()),
+                        unnamed: item.alias.is_none() && matches!(names, SourceNames::Table(_)),
                         stored: !matches!(names, SourceNames::Query { view: false, .. }),
                         name: name.into(),
                         // So that it takes no name from a column called so.
@@ -644,6 +649,8 @@ impl<'a> Resolver<'a> {
                 indexed,
             };
             self.meet(table);
+            let own = super::Meaning::Table(folded(&table.name));
+            self.note_name(context, &name.name, own);
             return self.push_source(source, SourceNames::Table(Arc::clone(table)));
         }
         let Some(view) = self.schema.view(text) else {
@@ -678,7 +685,17 @@ impl<'a> Resolver<'a> {
                 ..self.inside(Inside::View(&view.name), context.inside, &view.definition)
             }
         };
-        let (query, names) = self.query(inside, view.create.select, None).await?;
+        let answer = self.query(inside, view.create.select, None).await?;
+        self.of_view(inside, view, answer)
+    }
+
+    /// A view as a source, by what its query came to.
+    fn of_view(
+        &self,
+        inside: Context<'a>,
+        view: &View,
+        (query, names): (QueryId, ResultNames),
+    ) -> Result<SourceId> {
         let names = if view.create.columns.is_empty() {
             names.settled
         } else {
@@ -701,6 +718,14 @@ impl<'a> Resolver<'a> {
             indexed: None,
         };
         self.push_source(source, names)
+    }
+
+    /// A view that no statement names here.
+    pub(super) fn view_source(&self, inside: Context<'a>, view: &'a View) -> Result<SourceId> {
+        match self.run(Request::Query(inside, view.create.select, None))? {
+            Answer::Query(query, names) => self.of_view(inside, view, (query, names)),
+            _ => Err(ErrorKind::Limit("nesting").into()),
+        }
     }
 
     /// A common table expression, copied for this use.

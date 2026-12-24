@@ -500,6 +500,7 @@ impl<'a> Resolver<'a> {
                 self.in_scope(scope, |scope| {
                     scope.results.push(ResultColumn {
                         expr: resolved,
+                        starred: false,
                         aggregate: scope.aggregates.len() > marks.0,
                         window: scope.windows.len() > marks.1,
                         own,
@@ -561,6 +562,9 @@ impl<'a> Resolver<'a> {
                     if !table.is_none_or(named) {
                         continue;
                     }
+                    if let Some(table) = table {
+                        self.note_table(context, table, item);
+                    }
                     for column in 0..own.width() {
                         let name = own.column_name(column).unwrap_or_default();
                         let target = Target::Column(*source, column);
@@ -568,6 +572,9 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 Content::Nested(entries) => {
+                    if let Some(table) = table {
+                        self.note_table(context, table, item);
+                    }
                     for entry in entries.all.iter().filter(|entry| !entry.rowid) {
                         let wanted = match table {
                             None => !entry.hidden,
@@ -610,6 +617,7 @@ impl<'a> Resolver<'a> {
                 self.in_scope(scope, |scope| {
                     scope.results.push(ResultColumn {
                         expr,
+                        starred: true,
                         aggregate: false,
                         window: false,
                         own: true,
@@ -750,7 +758,16 @@ impl<'a> Resolver<'a> {
                 .in_scope(scope, |scope| {
                     scope.aliases.get(&*folded(&column.text)).copied()
                 })
-                .and_then(result);
+                .and_then(|place| {
+                    let starred = self.in_scope(scope, |scope| {
+                        scope.results.get(place).is_some_and(|one| one.starred)
+                    });
+                    let value = result(place)?;
+                    if starred {
+                        self.note_value(context, column, value);
+                    }
+                    Some(value)
+                });
         }
         if let Some(number) = column_number(tree, inner) {
             let width = self.in_scope(scope, |scope| scope.results.len());
@@ -813,6 +830,13 @@ impl<'a> Resolver<'a> {
                             .as_ref()
                             .is_some_and(|alias| same_name(alias, &name.text))
                     });
+                    let starred = self.in_scope(result.scope, |scope| {
+                        let one = scope.results.get(column?)?;
+                        one.starred.then_some(one.expr)
+                    });
+                    if let Some(value) = starred {
+                        self.note_value(context, name, value);
+                    }
                 }
                 if column.is_none() {
                     column = self.written_as(context, result.scope, inner, part.columns())?;
@@ -857,6 +881,11 @@ impl<'a> Resolver<'a> {
             scope: Some(self.push_scope(own)),
             ..context
         };
+        // What it notes counts only if this is what is meant.
+        let before = {
+            let state = self.state.borrow();
+            state.noting.map(|_| state.notes.clone())
+        };
         // This does not nest, as there are no queries in it.
         let expr = match self.run(Request::Expr(context, expr)) {
             Ok(Answer::Expr(expr)) => expr,
@@ -870,10 +899,14 @@ impl<'a> Resolver<'a> {
                 };
             }
         };
-        let state = self.state.borrow();
-        Ok(columns
+        let mut state = self.state.borrow_mut();
+        let found = columns
             .iter()
-            .position(|column| same(&state.out, *column, expr)))
+            .position(|column| same(&state.out, *column, expr));
+        if let (None, Some(before)) = (found, before) {
+            state.notes = before;
+        }
+        Ok(found)
     }
 
     /// What the columns of a query are called, by who asks.

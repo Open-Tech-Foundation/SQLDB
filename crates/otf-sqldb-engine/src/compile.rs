@@ -1780,7 +1780,7 @@ fn literal_value(literal: &Literal) -> OwnedValue {
 
 /// What a row holds that was written before the column was added. SQLite adds only
 /// columns whose default needs no calculation.
-fn default(table: &Table, column: usize) -> Result<OwnedValue> {
+pub(crate) fn default(table: &Table, column: usize) -> Result<OwnedValue> {
     let Some(column) = table.columns.get(column) else {
         return Err(internal("a column"));
     };
@@ -1805,7 +1805,7 @@ fn default(table: &Table, column: usize) -> Result<OwnedValue> {
 }
 
 /// The value of an expression that is one, perhaps with a sign or a cast.
-fn written(tree: &Tree, mut expr: WrittenId) -> Option<OwnedValue> {
+pub(crate) fn written(tree: &Tree, mut expr: WrittenId) -> Option<OwnedValue> {
     let mut around = Vec::new();
     let mut value = loop {
         expr = match tree.expr(expr) {

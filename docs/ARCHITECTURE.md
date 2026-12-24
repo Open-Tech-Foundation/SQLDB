@@ -373,6 +373,13 @@ and read again if that is another, or after what was not committed.
 **Rows** are written straight into the host's buffer, encoded once, in whatever format
 the host's writer uses.
 
+**`ALTER TABLE`** (`define/alter.rs`) edits the stored text and leaves the rest of it as
+it was written. The resolver notes what each name in the schema stands for
+(`resolve/notes.rs`); those that mean the table or column are replaced. All names are
+resolved again after it, and each must stand for what it did, or the statement fails.
+Only `DROP COLUMN` rewrites rows, a batch at a time. A row older than the column stays
+short, but always keeps one value.
+
 **What describes the schema** (`PRAGMA table_info` and its like, `listing.rs`) is a
 source of its own kind. Its rows are made while the names are settled, for one name if
 that is written there and for all if it comes from another table, and count towards the

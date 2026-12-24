@@ -26,12 +26,14 @@ use crate::schema::Schema;
 use crate::table::Table;
 pub use keys::ForeignKeys;
 pub(crate) use keys::replaces;
+pub(crate) use notes::{Meaning, Note, Object, notes};
 use schema::{Job, Known};
 use scope::{Scope, ScopeId, SourceNames, With, WithId};
 
 mod expr;
 mod from;
 mod keys;
+mod notes;
 mod query;
 mod schema;
 mod scope;
@@ -284,6 +286,9 @@ enum Purpose {
     Drop,
     /// To know the columns of a view.
     Describe,
+    /// To know what the names in the schema stand for. What a statement would set off is
+    /// left alone, and whether it would fail for another reason.
+    Names,
 }
 
 /// Where a part of a statement stands.
@@ -439,6 +444,9 @@ struct State<'a> {
     /// often it was met there. A query that reads it depends on the row.
     changing: Option<Box<str>>,
     met: usize,
+    /// The text whose names are noted, by where it is in memory, and those so far.
+    noting: Option<*const u8>,
+    notes: BTreeSet<Note>,
     spent: usize,
 }
 

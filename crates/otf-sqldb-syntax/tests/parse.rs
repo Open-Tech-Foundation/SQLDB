@@ -488,3 +488,45 @@ fn limits() {
         );
     }
 }
+
+/// Where the parts of a table are, as `ALTER TABLE` needs to edit the text.
+#[test]
+fn the_parts_of_a_table_know_their_text() {
+    let sql = "CREATE TABLE t(a /* x */ INT NOT NULL -- y\n , \"b\" CONSTRAINT n CHECK (b>1) ,\
+               CONSTRAINT m CHECK (a) CHECK (b) ) STRICT";
+    let parsed = read(sql);
+    let Statement::CreateTable(create) = &parsed.statement else {
+        panic!("{:?}", parsed.statement);
+    };
+    let TableBody::Columns {
+        columns,
+        constraints,
+        close,
+        ..
+    } = &create.body
+    else {
+        panic!("{:?}", create.body);
+    };
+    let text = |at: &std::ops::Range<u32>| &sql[at.start as usize..at.end as usize];
+    let parts: Vec<_> = columns
+        .iter()
+        .map(|column| {
+            let own: Vec<_> = column.constraints.iter().map(|own| text(&own.at)).collect();
+            (text(&column.at), &sql[column.next as usize..][..1], own)
+        })
+        .collect();
+    assert_eq!(
+        parts,
+        [
+            ("a /* x */ INT NOT NULL", ",", vec![" NOT NULL -- y\n "]),
+            (
+                "\"b\" CONSTRAINT n CHECK (b>1)",
+                ",",
+                vec![" CONSTRAINT n CHECK (b>1) "]
+            ),
+        ]
+    );
+    let own: Vec<_> = constraints.iter().map(|own| text(&own.at)).collect();
+    assert_eq!(own, ["CONSTRAINT m CHECK (a) ", " CHECK (b) "]);
+    assert_eq!(&sql[*close as usize..], ") STRICT");
+}

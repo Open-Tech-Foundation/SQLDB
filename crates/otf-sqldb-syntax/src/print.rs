@@ -799,6 +799,7 @@ impl<'t> Line<'t> {
                 constraints,
                 without_rowid,
                 strict,
+                close: _,
             } => {
                 self.bracketed(|line| {
                     line.list(columns, Self::column);

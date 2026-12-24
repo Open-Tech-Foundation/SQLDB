@@ -55,6 +55,10 @@ versioning: [SemVer](https://semver.org/).
   `tsr referee:integrity` compares them with SQLite's.
 - `CREATE` and `DROP` for tables, indexes and views, and `CREATE TABLE … AS`. The primary
   key of a new table is `NOT NULL`, which its stored definition says too.
+- `ALTER TABLE`: renaming tables and columns, also in the views, triggers, indexes and
+  foreign keys that name them; adding and dropping columns, `CHECK` constraints and
+  `NOT NULL`. A change that would break a view or trigger, or give a name in it another
+  meaning, is an error.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
   followed. `Program::plan` says what was chosen.

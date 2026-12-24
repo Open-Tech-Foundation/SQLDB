@@ -73,6 +73,9 @@ impl<'a> Resolver<'a> {
     }
 
     fn add_job(&self, key: (Box<str>, usize, bool), job: Job<'a>) {
+        if self.purpose == Purpose::Names {
+            return;
+        }
         let mut state = self.state.borrow_mut();
         if state.asked.insert(key) {
             state.jobs.push_back(job);

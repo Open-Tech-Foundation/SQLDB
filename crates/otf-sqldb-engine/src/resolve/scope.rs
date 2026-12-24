@@ -190,6 +190,8 @@ pub(super) struct Entry {
     /// The table by which it can be named. `None` for a `USING` column, which is
     /// of no one table.
     pub(super) table: Option<Box<str>>,
+    /// Whether that is its own name and no alias.
+    pub(super) unnamed: bool,
     /// Whether that table can be called `main.table`.
     pub(super) stored: bool,
     pub(super) name: Box<str>,
@@ -220,6 +222,18 @@ impl Entries {
         let places = self.places.get(&*folded(name)).map(Vec::as_slice);
         let places = places.unwrap_or_default().iter();
         places.filter_map(|place| self.all.get(*place))
+    }
+
+    /// The table that is called so without an alias.
+    pub(super) fn own_table(&self, name: &str) -> Option<&str> {
+        let own = |entry: &Entry| {
+            let table = entry.table.as_deref().filter(|_| entry.unnamed)?;
+            same_name(table, name).then_some(())
+        };
+        self.all
+            .iter()
+            .find(|entry| own(entry).is_some())
+            .and_then(|entry| entry.table.as_deref())
     }
 
     fn shown(&self, name: &str) -> Option<&Entry> {
@@ -263,6 +277,8 @@ impl Visible {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ResultColumn {
     pub(super) expr: ExprId,
+    /// Whether it is one of those that a `*` stands for.
+    pub(super) starred: bool,
     /// Whether an aggregate, or a window function, of this query is in it.
     pub(super) aggregate: bool,
     pub(super) window: bool,
@@ -552,6 +568,16 @@ impl<'a> Resolver<'a> {
         at: Written,
         path: Path<'_>,
     ) -> Result<Option<ExprId>> {
+        let named = |value: Result<ExprId>, item: Option<&Visible>| {
+            let value = value?;
+            if let syntax::Expr::Column { table, column, .. } = context.tree.expr(at) {
+                self.note_value(context, column, value);
+                if let (Some(table), Some(item)) = (table, item) {
+                    self.note_table(context, table, item);
+                }
+            }
+            Ok(Some(value))
+        };
         let mut next = context.scope;
         while let Some(id) = next {
             let (items, parent) =
@@ -561,11 +587,11 @@ impl<'a> Resolver<'a> {
             let excluded = self.in_scope(id, |scope| scope.excluded);
             if matches!(found, Matches::None | Matches::One(Target::Rowid(_), _)) {
                 if let Some(target) = self.of_trigger(context, path) {
-                    return self.value(context, &target).map(Some);
+                    return named(self.value(context, &target), None);
                 }
                 if let Some(target) = self.of_row(excluded, "excluded", path) {
                     self.uses(context, id, None, at)?;
-                    return self.value(context, &target).map(Some);
+                    return named(self.value(context, &target), None);
                 }
             }
             match found {
@@ -574,7 +600,7 @@ impl<'a> Resolver<'a> {
                     if matches!(context.rule, Rule::Generated | Rule::Index) => {}
                 Matches::One(target, place) => {
                     self.uses(context, id, Some(place), at)?;
-                    return self.value(context, &target).map(Some);
+                    return named(self.value(context, &target), items.get(place));
                 }
                 Matches::Many => {
                     let kind = ErrorKind::Ambiguous(path.to_string());
@@ -590,7 +616,7 @@ impl<'a> Resolver<'a> {
             next = parent;
         }
         match self.of_trigger(context, path) {
-            Some(target) => self.value(context, &target).map(Some),
+            Some(target) => named(self.value(context, &target), None),
             None => Ok(None),
         }
     }
@@ -671,6 +697,11 @@ impl<'a> Resolver<'a> {
         if result.own {
             self.uses(context, id, result.last, at)?;
         }
+        if result.starred
+            && let syntax::Expr::Column { column, .. } = context.tree.expr(at)
+        {
+            self.note_value(context, column, result.expr);
+        }
         Ok(Some(result.expr))
     }
 
@@ -736,6 +767,7 @@ impl<'a> Resolver<'a> {
         if path.table.is_none() {
             // Old schemas have strings in double quotes.
             if column.quote == Quote::Double && context.inside.is_some() && !context.strict {
+                self.note_name(context, column, super::Meaning::Text);
                 let text = syntax::Literal::Text(column.text.clone());
                 return self.push(Expr::Literal(text));
             }

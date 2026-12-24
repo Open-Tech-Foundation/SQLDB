@@ -145,6 +145,11 @@ exactly.
 | A replaced row's foreign keys can damage the indexes of the row that replaces it (RESEARCH §1.8) | Its foreign keys are checked, and its indexes are right |
 | `asinh`, `acosh` and `atanh` are those of the C library | Those of Rust; the last digits can differ |
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates, whose stored SQL says `NOT NULL` for it; kept for existing ones |
+| `DROP NOT NULL` works on a column of the primary key | An error |
+| `ALTER TABLE` can change what a name in a view or trigger stands for, or break one, such as a trigger that gives the dropped column a value | An error that names the view or trigger |
+| `ALTER TABLE` works while a deferred foreign key of the table, or to it, is broken | An error. One mended since is no hindrance, unless `ROLLBACK TO` could break it again |
+| Of several rows that refer to one, a foreign key acts on that with the lowest number first, if a trigger can see it | In the order of the index that finds them; none is promised |
+| `INSERT OR REPLACE … SELECT` can read rows that its own delete triggers add | Only those that were there before the statement |
 | `integrity_check` names a row by how many came before it, and can stay silent about an index out of order and an integer that a `REAL` column cannot hold exactly | By its row number, if it has one; both are reported |
 | `integrity_check` can skip the freelist and unused pages when there is a view (RESEARCH §1.5) | Always checked |
 | `integrity_check(0)` means 100 problems | An error |
@@ -185,7 +190,7 @@ the end of the text and ignores the rest. Values bound to parameters may hold on
 | Area | Must | Later |
 |---|---|---|
 | Tables | `CREATE`/`DROP TABLE`, `IF [NOT] EXISTS`, `AS SELECT`, `STRICT`, `WITHOUT ROWID`, `AUTOINCREMENT`, `TEMP` | |
-| `ALTER TABLE` | `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN … SET/DROP NOT NULL` | |
+| `ALTER TABLE` | `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN … SET/DROP NOT NULL`, `ADD … CHECK`, `DROP CONSTRAINT` | Adding a generated column |
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, `COLLATE`, `ON CONFLICT`; foreign keys with every action, composite and deferred | |
 | Columns | Generated, stored and virtual | |
 | Indexes | Unique, multi-column, `DESC`, partial, on expressions; `REINDEX` | |

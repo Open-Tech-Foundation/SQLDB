@@ -237,6 +237,22 @@ fn text(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+/// Rows without their order, and without the numbers that they got by it.
+fn unordered(rows: &[String]) -> Vec<String> {
+    let is_other = |word: &&str| word.parse::<i64>().is_err();
+    let rows = rows.iter();
+    let mut rows: Vec<_> = rows
+        .map(|row| {
+            row.split(' ')
+                .filter(is_other)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
 fn first_difference(ours: &[String], theirs: &[String]) -> Option<String> {
     let longest = ours.len().max(theirs.len());
     (0..longest).find_map(|place| {
@@ -246,7 +262,7 @@ fn first_difference(ours: &[String], theirs: &[String]) -> Option<String> {
 }
 
 /// Whether they differ as `SPEC.md` says they do.
-fn is_set_aside(ours: &Done, theirs: &Done) -> bool {
+fn is_set_aside(sql: &str, ours: &Done, theirs: &Done) -> bool {
     // A foreign key that makes no sense is an error where it matters. SQLite has it
     // matter in more places, and with `REPLACE` in fewer.
     let senseless = |done: &Done| {
@@ -271,10 +287,38 @@ fn is_set_aside(ours: &Done, theirs: &Done) -> bool {
     let wrong_type = |error: &Failed| error.message.starts_with("cannot store ");
     // A trigger may not delete from a table while SQLite replaces one of its rows.
     // And a foreign key of a row to itself can make it lose its place.
+    let altered = sql.starts_with("ALTER TABLE");
+    // What we refuse to alter, and SQLite does not: `NOT NULL` of a primary key, a table
+    // with keys that wait, and a column that a trigger gives values for.
+    let stricter = |error: &Failed| {
+        let is_kept = error
+            .message
+            .ends_with("is in the primary key, which cannot be NULL");
+        let used = error.message.starts_with("cannot drop column ")
+            && error.message.contains(" as it is used in the trigger ");
+        altered && (is_kept || used || error.message.ends_with("is yet to be checked"))
+    };
+    let refuses = |error: &Failed| error.message == "constraint failed";
+    if ours.as_ref().is_err_and(stricter) && theirs.as_ref().err().is_none_or(refuses) {
+        return true;
+    }
     let busy = |error: &Failed| {
-        error.message == "constraint failed" || error.message == "database disk image is malformed"
+        (error.message == "constraint failed" && !altered)
+            || error.message == "database disk image is malformed"
     };
     theirs.as_ref().is_err_and(busy) || (ours != theirs && ours.as_ref().is_err_and(wrong_type))
+}
+
+/// Whether they name the same check that starts with a name in quotes. SQLite then says
+/// that name only.
+fn is_unquoted(ours: &str, theirs: &str) -> bool {
+    let check = |message: &str| {
+        let check = message.strip_prefix("CHECK constraint failed: ");
+        check.map(str::to_owned)
+    };
+    let quoted = check(ours).filter(|check| check.starts_with('"'));
+    let name = quoted.and_then(|check| check.split('"').nth(1).map(str::to_owned));
+    name.is_some() && name == check(theirs)
 }
 
 /// Whether SQLite says of its own database that it is damaged, or that a foreign key is
@@ -431,6 +475,16 @@ fn compare(
             && made.iter().chain(statements).any(kept);
         // SQLite counts broken keys, and miscounts if a trigger changes the row that is
         // about to be changed or deleted.
+        // Rows that a trigger adds, as `REPLACE` deletes others, to the table that is read.
+        let deletes = |sql: &String| sql.starts_with("CREATE TRIGGER") && sql.contains("DELETE ON");
+        let read_late = matches!((&our, &their), (Ok(our), Ok(their)) if our.changed < their.changed)
+            && sql.starts_with("INSERT OR REPLACE")
+            && sql.contains(") SELECT ")
+            && made.iter().chain(statements).any(deletes);
+        // Of a column that is not there.
+        let of_nothing = matches!((&our, &their), (Err(our), Ok(_)) if our.message.starts_with("no such column"))
+            && sql.starts_with("CREATE TRIGGER")
+            && sql.contains(" UPDATE OF ");
         let early = |sql: &String| sql.starts_with("CREATE TRIGGER") && !sql.contains(" AFTER ");
         let miscounted = matches!((&our, &their), (Ok(_), Err(their)) if their.message.starts_with("FOREIGN KEY"))
             && made.iter().chain(statements).any(early)
@@ -439,7 +493,9 @@ fn compare(
             && has_orphans(&connection)
             && !made.iter().any(|sql| sql.contains("DEFERRABLE"));
         if miscounted
-            || is_set_aside(&our, &their)
+            || read_late
+            || of_nothing
+            || is_set_aside(sql, &our, &their)
             || unseen
             || overwritten
             || (!same && is_broken(&connection)?)
@@ -486,7 +542,11 @@ fn compare(
                 let foreign = |error: &Failed| error.message.starts_with("FOREIGN KEY");
                 if foreign(our) || foreign(their) {
                 } else if our.constraint != their.constraint
-                    || (our.constraint && our.message != their.message)
+                    || (our.constraint
+                        && our.message != their.message
+                        && !is_unquoted(&our.message, &their.message)
+                        // SQLite does not say which.
+                        && !sql.starts_with("ALTER TABLE"))
                 {
                     return differs(format!(
                         "we say: {}, SQLite says: {}",
@@ -509,7 +569,12 @@ fn compare(
         let rows = our_rows(&mut own, &known).map_err(text)?;
         let their = their_rows(&connection).map_err(text)?;
         if let Some(what) = first_difference(&rows, &their) {
-            if guesses(&connection)? || is_broken(&connection)? {
+            // Triggers can see in which order a foreign key acts on rows.
+            let has = |what: &str| made.iter().chain(statements).any(|sql| sql.contains(what));
+            let only_order = has("CREATE TRIGGER")
+                && (has(" CASCADE") || has(" SET NULL") || has(" SET DEFAULT"))
+                && unordered(&rows) == unordered(&their);
+            if only_order || guesses(&connection)? || is_broken(&connection)? {
                 summary.set_aside += 1;
                 return Ok(None);
             }
@@ -1018,8 +1083,80 @@ impl Writer {
         format!("{sql} RETURNING {}", shown.join(", "))
     }
 
+    /// One that alters a table. What comes later mostly takes it as done.
+    fn alter(&mut self) -> String {
+        let place = self.rng.index(self.tables.len());
+        let (table, columns) = self.tables[place].clone();
+        let at = self.rng.index(columns.len());
+        let column = columns[at].clone();
+        let new = self.one(&["a", "e", "f", "\"g g\"", "\"select\"", "h"]);
+        let done = self.rng.percent(90);
+        let free = done && !columns.iter().any(|column| column == new);
+        match self.rng.below(12) {
+            0 | 1 => {
+                let to = self.one(&["w", "\"w w\"", "t0", "t1"]);
+                if done && !self.tables.iter().any(|(name, _)| name == to) {
+                    to.clone_into(&mut self.tables[place].0);
+                }
+                format!("ALTER TABLE {table} RENAME TO {to}")
+            }
+            2..=4 => {
+                if free {
+                    new.clone_into(&mut self.tables[place].1[at]);
+                }
+                format!("ALTER TABLE {table} RENAME COLUMN {column} TO {new}")
+            }
+            5 | 6 => {
+                let kind = self.one(&["", "", "INT", "TEXT", "REAL", "ANY"]);
+                let mut sql = format!("ALTER TABLE {table} ADD COLUMN {new} {kind}");
+                sql += self.collation();
+                if self.rng.percent(60) {
+                    sql += &format!(" DEFAULT {}", self.value());
+                }
+                if self.rng.percent(20) {
+                    sql += &format!(" NOT NULL{}", self.conflict(35));
+                }
+                if self.rng.percent(20) {
+                    sql += &format!(" CHECK ({})", self.condition(&[new.to_owned()]));
+                }
+                if self.rng.percent(10) {
+                    sql += &format!(" REFERENCES {table}(id)");
+                    self.related = true;
+                }
+                if free {
+                    self.tables[place].1.push(new.to_owned());
+                }
+                sql
+            }
+            7 | 8 => {
+                if done && columns.len() > 1 && column != "id" {
+                    self.tables[place].1.remove(at);
+                }
+                format!("ALTER TABLE {table} DROP COLUMN {column}")
+            }
+            9 => format!("ALTER TABLE {table} DROP CONSTRAINT small"),
+            10 => {
+                let conflict = self.conflict(35);
+                let how = if self.rng.percent(50) {
+                    "DROP NOT NULL".to_owned()
+                } else {
+                    format!("SET NOT NULL{conflict}")
+                };
+                format!("ALTER TABLE {table} ALTER COLUMN {column} {how}")
+            }
+            _ => {
+                let name = self.one(&["", "CONSTRAINT small ", "CONSTRAINT other "]);
+                let check = self.condition(&columns);
+                format!("ALTER TABLE {table} ADD {name}CHECK ({check})")
+            }
+        }
+    }
+
     /// One that changes the schema.
     fn change(&mut self) -> String {
+        if self.rng.percent(35) {
+            return self.alter();
+        }
         let (table, columns) = self.tables[self.rng.index(self.tables.len())].clone();
         let number = self.rng.below(4);
         let allowed = |own: &mut Self, what| if own.rng.percent(30) { what } else { "" };

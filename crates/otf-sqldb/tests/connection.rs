@@ -152,7 +152,7 @@ fn what_is_asked_wrongly() {
         "REINDEX",
         "PRAGMA journal_mode",
         "PRAGMA journal_mode = DELETE",
-        "ALTER TABLE t RENAME TO u",
+        "ALTER TABLE t ADD u AS (1)",
         "CREATE TEMP TABLE u (a)",
         "CREATE TABLE temp.u (a)",
         "CREATE TEMP VIEW u AS SELECT 1",

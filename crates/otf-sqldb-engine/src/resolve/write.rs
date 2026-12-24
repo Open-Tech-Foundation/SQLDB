@@ -15,7 +15,7 @@ use super::from::named_tables;
 use super::keys::{Change, replaces};
 use super::schema::Job;
 use super::scope::{Content, Scope, ScopeId, SourceNames, Visible, is_rowid};
-use super::{Context, Resolver, Rows, Rule, Writing, number};
+use super::{Context, Purpose, Resolver, Rows, Rule, Writing, number};
 use crate::error::{ErrorKind, Result};
 use crate::policy::{Action, Inside};
 use crate::resolved::{
@@ -213,7 +213,7 @@ impl<'a> Resolver<'a> {
             let none = !triggers.any(|trigger| event.sets_off(trigger));
             none.then(|| format!("cannot modify {own} because it is a view"))
         };
-        if let Some(why) = why {
+        if let Some(why) = why.filter(|_| self.purpose != Purpose::Names) {
             return Err(self.fail_name(context, &name.name, ErrorKind::Invalid(why)));
         }
         if let Some(table) = table {
@@ -241,6 +241,8 @@ impl<'a> Resolver<'a> {
             return Ok(rowid.then_some((Field::Rowid, None)));
         };
         if let Some(table) = goal.table {
+            let own = super::Meaning::Column(folded(&table.name), place);
+            self.note_name(context, name, own);
             if table.rowid_column == Some(place) {
                 return Ok(Some((Field::Rowid, Some(place))));
             }
@@ -325,7 +327,8 @@ impl<'a> Resolver<'a> {
             }
             rows = Some(query);
         }
-        if (rows.is_some() || !insert.columns.is_empty()) && width != fields.len() {
+        let checked = self.purpose != Purpose::Names;
+        if checked && (rows.is_some() || !insert.columns.is_empty()) && width != fields.len() {
             let why = if insert.columns.is_empty() {
                 format!(
                     "table {} has {} columns but {width} values were supplied",
@@ -342,7 +345,7 @@ impl<'a> Resolver<'a> {
             if replaces(table, conflict) {
                 self.keys(table, Change::Delete)?;
             }
-            if table.autoincrement {
+            if table.autoincrement && checked {
                 let numbers = self.schema.table("sqlite_sequence");
                 let root = numbers.and_then(|numbers| numbers.root);
                 let lost = || ErrorKind::Schema {
@@ -768,6 +771,9 @@ impl<'a> Resolver<'a> {
         conflict: Option<Conflict>,
         triggers: &mut Vec<FiredId>,
     ) -> Result<()> {
+        if self.purpose == Purpose::Names {
+            return Ok(());
+        }
         let own = self.schema.triggers_on(table);
         for trigger in own.filter(|trigger| event.sets_off(trigger)) {
             self.spend(1)?;

@@ -659,6 +659,8 @@ pub enum TableBody {
     Columns {
         columns: Vec<Column>,
         constraints: Vec<Constraint<TableConstraint>>,
+        /// The byte of the bracket after them all.
+        close: u32,
         without_rowid: bool,
         strict: bool,
     },
@@ -673,6 +675,10 @@ pub struct Column {
     /// The byte after its name and type, where the constraints start.
     pub end: u32,
     pub constraints: Vec<Constraint<ColumnConstraint>>,
+    /// The bytes of its text, from its name on.
+    pub at: Range<u32>,
+    /// The byte where the comma or the bracket after it is.
+    pub next: u32,
 }
 
 /// A constraint, with its name if it has one.
@@ -681,6 +687,9 @@ pub struct Column {
 pub struct Constraint<T> {
     pub name: Option<Name>,
     pub rule: T,
+    /// The bytes from the end of what is before it to the start of what follows, so
+    /// with the space and the comments around it.
+    pub at: Range<u32>,
 }
 
 /// An expression whose text matters too.
