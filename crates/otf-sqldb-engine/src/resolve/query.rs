@@ -1012,7 +1012,7 @@ pub(super) fn same(out: &Resolved, left: ExprId, right: ExprId) -> bool {
             | (Expr::Column(source, column), Expr::Rowid(row)) => {
                 let table = match &out.source(*source).kind {
                     SourceKind::Table(table) => table.rowid_column,
-                    SourceKind::Row(of) => match &out.source(*of).kind {
+                    SourceKind::Row(of) | SourceKind::Fired(of) => match &out.source(*of).kind {
                         SourceKind::Table(table) => table.rowid_column,
                         _ => None,
                     },

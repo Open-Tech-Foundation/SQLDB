@@ -4,9 +4,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use otf_sqldb_format::Collation;
 use otf_sqldb_syntax::{Action as Do, Binary, Conflict};
 
 use super::{Purpose, Resolver, Rule};
+use crate::affinity::Affinity;
 use crate::error::{Error, ErrorKind, Result};
 use crate::policy::Action;
 use crate::resolved::{Expr, Link, Source, SourceKind, Unique};
@@ -181,6 +183,18 @@ impl<'a> Resolver<'a> {
                 };
                 self.allowed(child, &next)?;
                 self.writes_to(child, true)?;
+                let mut children = None;
+                self.link(child, place, |link| children = Some(link.children))?;
+                if let Some(children) = children {
+                    let fired = self.set_off_by_key(child, children, &next)?;
+                    self.link(child, place, |link| {
+                        if deletes {
+                            link.on_delete = fired;
+                        } else {
+                            link.on_update = fired;
+                        }
+                    })?;
+                }
                 waiting.push((child, next));
             }
         }
@@ -310,6 +324,28 @@ impl<'a> Resolver<'a> {
             let one = self.push(Expr::Column(row, *to))?;
             let other = self.push(Expr::Column(children, *from))?;
             self.needs(child, *from, true);
+            let kinds = (parent.columns.get(*to), child.columns.get(*from));
+            let untyped = matches!(kinds, (Some(to), Some(from))
+                if to.affinity == Affinity::Text && from.affinity == Affinity::Blob);
+            if !untyped {
+                same.push(self.push(Expr::Binary(Binary::Equal, one, other))?);
+                continue;
+            }
+            // Between columns of these types nothing is converted, but a 1 refers to a
+            // '1' here. So the second is no column, and what an index can find comes in
+            // front: the text, or the number that it can be of.
+            let binary = kinds.0.and_then(|to| to.collation.as_deref());
+            if collation(binary) == collation(None) {
+                let value = self.push(Expr::Collate(other, Collation::Binary))?;
+                let number = self.push(Expr::Cast(one, Affinity::Numeric))?;
+                let list = vec![self.push(Expr::Plus(one))?, self.push(Expr::Plus(number))?];
+                same.push(self.push(Expr::InList {
+                    negated: false,
+                    value,
+                    list,
+                })?);
+            }
+            let other = self.push(Expr::Plus(other))?;
             same.push(self.push(Expr::Binary(Binary::Equal, one, other))?);
         }
         Ok(Link {
@@ -327,6 +363,8 @@ impl<'a> Resolver<'a> {
             checked: false,
             deletes: false,
             updates: false,
+            on_delete: Vec::new(),
+            on_update: Vec::new(),
         })
     }
 }

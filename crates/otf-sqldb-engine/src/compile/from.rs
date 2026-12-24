@@ -922,7 +922,7 @@ impl<'a> Compiler<'a> {
                 let place = self.take(1)?;
                 return self.fetch(store, place, to, state);
             }
-            SourceKind::Row(_) => return Err(internal("a source of rows")),
+            SourceKind::Row(_) | SourceKind::Fired(_) => return Err(internal("a source of rows")),
         };
         if unsorted {
             self.sorter(out)?;

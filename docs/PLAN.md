@@ -77,7 +77,7 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] The rest of `integrity_check`, which needs the schema's SQL
   (ARCHITECTURE §3.4)
 - [x] `RETURNING`
-- [ ] Triggers
+- [x] Triggers
 - [ ] `ALTER TABLE`
 - [ ] An adapter for the ES-Runtime database tests, which call Turso directly today
 

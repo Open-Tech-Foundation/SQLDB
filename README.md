@@ -18,8 +18,8 @@
 > The engine cannot open files itself: your program hands it the ones it may use.
 
 > [!WARNING]
-> **In development, and not for real data yet.** Tables, queries, transactions and
-> foreign keys work; triggers, `ALTER TABLE` and window functions do not. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
+> **In development, and not for real data yet.** Tables, queries, transactions,
+> foreign keys and triggers work; `ALTER TABLE` and window functions do not. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
 
 ## Why SQLDB
 

@@ -95,8 +95,6 @@ enum Routine {
     Remove(Box<str>),
     /// Looks for rows that refer to a key, by the number of the foreign key.
     Children(usize),
-    /// Does what foreign keys ask for.
-    Drain,
     /// Checks the foreign keys that had no parent.
     Checks,
 }
@@ -144,6 +142,8 @@ enum Use {
 #[derive(Clone)]
 enum Sink {
     Host,
+    /// Nowhere: what counts is that it ran.
+    Nowhere,
     /// To whoever called the routine.
     Yield {
         first: Register,
@@ -194,7 +194,7 @@ struct Compiler<'a> {
     /// The queries that have a routine for this use.
     called: BTreeMap<(QueryId, usize, Use), Called>,
     /// For each query a register that says whether it ran, and then those of a row.
-    results: Vec<Register>,
+    results: BTreeMap<QueryId, Register>,
     /// Whether what is being compiled can run several times.
     again: bool,
     expr_uses: RefCell<BTreeMap<ExprId, Rc<BTreeSet<SourceId>>>>,
@@ -206,14 +206,9 @@ struct Compiler<'a> {
     removers: BTreeMap<Box<str>, Remover>,
     /// By the number of a foreign key, as all that follows.
     children: BTreeMap<usize, Children>,
-    /// The sets of keys whose rows are gone, or else changed.
-    queues: BTreeMap<(usize, bool), u32>,
     /// What `RETURNING` shows of each row, the source that stands for the row, and
     /// where the results wait for the end.
     returning: Option<(SourceId, &'a [ExprId], u32)>,
-    /// The sets of keys that may have no parent.
-    pending: BTreeMap<usize, u32>,
-    drain: Option<Label>,
     checks: Option<Label>,
 }
 
@@ -296,10 +291,26 @@ pub fn compile_with(
     let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
     match (resolved.root, resolved.root_write) {
         (Some(query), _) => compiler.query(query, Sink::Host)?,
-        (None, Some(write)) => compiler.write(write)?,
+        (None, Some(write)) => compiler.statement(write)?,
         (None, None) => return Err(internal("a statement")),
     }
-    compiler.finish()
+    let mut program = compiler.finish()?;
+    // What it calls, and what that calls.
+    let mut left = limits.instructions.saturating_sub(program.code.len());
+    let mut done = 0;
+    while let Some(own) = scans.program(done) {
+        done = done.saturating_add(1);
+        let mut compiler = Compiler::called(resolved, &scans, left, planner);
+        compiler.program_of(own)?;
+        let mut called = compiler.finish()?;
+        left = left.saturating_sub(called.code.len());
+        program.plan.append(&mut called.plan);
+        program.called.push(called);
+    }
+    program.triggers = scans.triggers();
+    program.recursive = limits.recursive_triggers;
+    program.verify()?;
+    Ok(program)
 }
 
 /// A program that checks a foreign key which a row broke for a while, with its values
@@ -320,7 +331,8 @@ pub fn check_later(
     let mut compiler = Compiler::new(&resolved, &scans, limits, Planner::default())?;
     compiler.program.writes = true;
     compiler.check_key()?;
-    compiler.finish().map(Some)
+    compiler.links()?;
+    whole(compiler).map(Some)
 }
 
 /// A program that makes the entries of an index, which is empty and one of the table
@@ -331,7 +343,14 @@ pub(crate) fn fill(resolved: &Resolved, index: usize, limits: &QueryLimits) -> R
     let planner = Planner { lookups: false };
     let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
     compiler.fill(index)?;
-    compiler.finish()
+    whole(compiler)
+}
+
+/// The program of a compiler that calls no others.
+fn whole(compiler: Compiler<'_>) -> Result<Program> {
+    let program = compiler.finish()?;
+    program.verify()?;
+    Ok(program)
 }
 
 /// Where the values of a row are that is to be checked. The first is its number, or
@@ -354,7 +373,7 @@ pub(crate) fn inspect(resolved: &Resolved, limits: &QueryLimits) -> Result<(Prog
     let planner = Planner { lookups: false };
     let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
     let inspection = compiler.inspect()?;
-    Ok((compiler.finish()?, inspection))
+    Ok((whole(compiler)?, inspection))
 }
 
 /// A program that gives the rows that break one of these foreign keys.
@@ -362,7 +381,7 @@ pub(crate) fn broken_keys(resolved: &Resolved, limits: &QueryLimits) -> Result<P
     let scans = Scans::of_children(resolved);
     let mut compiler = Compiler::new(resolved, &scans, limits, Planner::default())?;
     compiler.broken_keys()?;
-    compiler.finish()
+    whole(compiler)
 }
 
 /// A program that gives these rows.
@@ -386,29 +405,19 @@ pub fn constant_rows(names: &[&str], rows: Vec<Vec<OwnedValue>>) -> Program {
 }
 
 impl<'a> Compiler<'a> {
-    fn new(
-        resolved: &'a Resolved,
-        scans: &'a Scans,
-        limits: &QueryLimits,
-        planner: Planner,
-    ) -> Result<Self> {
-        let mut compiler = Compiler {
+    /// For a program that others call, of at most so many instructions.
+    fn called(resolved: &'a Resolved, scans: &'a Scans, most: usize, planner: Planner) -> Self {
+        Compiler {
             resolved,
             scans,
             ends: BTreeMap::new(),
             removers: BTreeMap::new(),
             children: BTreeMap::new(),
-            queues: BTreeMap::new(),
             returning: None,
-            pending: BTreeMap::new(),
-            drain: None,
             checks: None,
             planner,
-            most: limits.instructions,
-            program: Program {
-                columns: resolved.names().to_vec(),
-                ..Program::default()
-            },
+            most,
+            program: Program::default(),
             labels: Vec::new(),
             work: Vec::new(),
             next: 0,
@@ -417,16 +426,40 @@ impl<'a> Compiler<'a> {
             routines: Vec::new(),
             known: BTreeMap::new(),
             called: BTreeMap::new(),
-            results: Vec::new(),
+            results: BTreeMap::new(),
             again: false,
             expr_uses: RefCell::default(),
             query_uses: RefCell::default(),
-        };
-        for query in resolved.queries() {
-            let first = compiler.take(query.columns.len().saturating_add(1))?;
-            compiler.results.push(first);
+        }
+    }
+
+    fn new(
+        resolved: &'a Resolved,
+        scans: &'a Scans,
+        limits: &QueryLimits,
+        planner: Planner,
+    ) -> Result<Self> {
+        let mut compiler = Self::called(resolved, scans, limits.instructions, planner);
+        compiler.program.columns = resolved.names().to_vec();
+        // A trigger's own come with its program.
+        let own = resolved
+            .root_write
+            .map(|write| resolved.within_write(write, true));
+        match own {
+            Some(own) => compiler.keep_results(own.queries)?,
+            None => compiler.keep_results((0..).map(QueryId).take(resolved.queries().len()))?,
         }
         Ok(compiler)
+    }
+
+    /// Takes the registers for the results of queries.
+    fn keep_results(&mut self, queries: impl IntoIterator<Item = QueryId>) -> Result<()> {
+        for query in queries {
+            let width = self.resolved.query(query).columns.len();
+            let first = self.take(width.saturating_add(1))?;
+            self.results.insert(query, first);
+        }
+        Ok(())
     }
 }
 
@@ -588,10 +621,6 @@ impl<'a> Compiler<'a> {
                     self.env = 0;
                     self.children_routine(link)?;
                 }
-                Routine::Drain => {
-                    self.env = 0;
-                    self.drain_routine()?;
-                }
                 Routine::Checks => {
                     self.env = 0;
                     self.checks_routine()?;
@@ -604,7 +633,6 @@ impl<'a> Compiler<'a> {
                 *at = place.ok_or_else(|| internal("a label"))?;
             }
         }
-        self.program.verify()?;
         Ok(self.program)
     }
 
@@ -1500,7 +1528,8 @@ impl<'a> Compiler<'a> {
                 let from = from.ok_or_else(|| internal("an aggregate out of its place"))?;
                 self.emit(I::Copy { from, to })
             }
-            Expr::Window(..) | Expr::Raise(..) => Err(internal("an expression out of its place")),
+            Expr::Raise(conflict, message) => self.raise(*conflict, *message, to),
+            Expr::Window(..) => Err(internal("an expression out of its place")),
         }
     }
 

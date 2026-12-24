@@ -1,4 +1,5 @@
-//! Statements that change the schema: they make and drop tables, indexes and views.
+//! Statements that change the schema: they make and drop tables, indexes, views
+//! and triggers.
 //!
 //! These change rows of the schema's table, the trees of what they make, and the
 //! schema's version. What takes a pass over rows, as filling an index does, is a
@@ -7,8 +8,8 @@
 use otf_sqldb_format::{PageNumber, Value};
 use otf_sqldb_storage::{Changes, Cursor, Source, Storage};
 use otf_sqldb_syntax::{
-    CreateIndex, CreateTable, CreateView, Name, ObjectKind, ObjectName, Options, Parsed, Statement,
-    TableBody, parse,
+    CreateIndex, CreateTable, CreateTrigger, CreateView, Name, ObjectKind, ObjectName, Options,
+    Parsed, Statement, TableBody, TriggerEvent, TriggerTime, parse,
 };
 
 use crate::affinity::Affinity;
@@ -20,7 +21,7 @@ use crate::policy::{AllowAll, Policy};
 use crate::program::Program;
 use crate::resolve::{ForeignKeys, QueryLimits, definition, emptying, permit, resolve};
 use crate::schema::{Limits, Row, Schema, define};
-use crate::table::{Rules, Table, same_name};
+use crate::table::{Rules, Table, TableKind, same_name};
 use crate::value::OwnedValue;
 
 /// What a statement that changes the schema may do, and is given.
@@ -48,7 +49,7 @@ pub struct Made {
     pub later: Vec<Later>,
 }
 
-/// Runs a statement that makes or drops a table, an index or a view. Returns `None`
+/// Runs a statement that makes or drops a table, an index, a view or a trigger. Returns `None`
 /// if there was nothing to do, as `IF EXISTS` and `IF NOT EXISTS` allow.
 ///
 /// `schema` must be that of `changes`. If this fails, what it did until then stays in
@@ -83,8 +84,7 @@ pub fn change_schema<S: Storage>(
             if_exists,
             name,
         } => maker.drop(*kind, *if_exists, name)?,
-        // They could not run, and would keep their tables from being written to.
-        Statement::CreateTrigger(_) => return Err(unsupported("triggers, for now")),
+        Statement::CreateTrigger(create) => maker.trigger(create)?,
         Statement::CreateVirtualTable(create) => {
             return Err(unsupported(&format!(
                 "tables of the module {}",
@@ -446,6 +446,75 @@ impl<S: Storage> Maker<'_, S> {
         let resolved = definition(&schema, table, Some(place), self.making.query)?;
         let program = fill(&resolved, place, self.making.query)?;
         self.run(&program, &[])?;
+        self.changes.schema_changed()?;
+        Ok(Some(schema))
+    }
+
+    /// What it does is not looked at before it runs, as in a view: it can name what is
+    /// yet to be made.
+    fn trigger(&mut self, create: &CreateTrigger) -> Result<Option<Schema>> {
+        if create.temporary {
+            return Err(unsupported("temporary triggers"));
+        }
+        in_main(&create.name)?;
+        in_main(&create.table)?;
+        let name = &create.name.name;
+        let on = &create.table.name;
+        let instead = create.time == Some(TriggerTime::InsteadOf);
+        let schema = self.schema;
+        let table = match (schema.table(&on.text), schema.view(&on.text)) {
+            (Some(_), _) if is_reserved(&on.text) => {
+                return Err(invalid("cannot create trigger on system table"));
+            }
+            (Some(table), _) if instead => {
+                let why = format!("cannot create INSTEAD OF trigger on table: {}", table.name);
+                return Err(invalid(why));
+            }
+            (Some(table), _) => table,
+            (None, Some(_)) if instead => {
+                return Err(unsupported("INSTEAD OF triggers, for now"));
+            }
+            (None, Some(view)) => {
+                let time = match create.time {
+                    Some(TriggerTime::After) => "AFTER",
+                    _ => "BEFORE",
+                };
+                let why = format!("cannot create {time} trigger on view: {}", view.name);
+                return Err(invalid(why));
+            }
+            (None, None) => return Err(no_such("table", on)),
+        };
+        if matches!(table.kind, TableKind::Virtual { .. }) {
+            return Err(invalid("cannot create triggers on virtual tables"));
+        }
+        if is_reserved(&name.text) {
+            let why = format!("object name reserved for internal use: {}", name.text);
+            return Err(invalid(why));
+        }
+        if schema.trigger(&name.text).is_some() {
+            if create.if_not_exists {
+                return Ok(None);
+            }
+            return Err(invalid(format!("trigger {} already exists", name.text)));
+        }
+        if let TriggerEvent::Update(columns) = &create.event {
+            // SQLite takes these, and never runs the trigger for them.
+            let missing = |column: &&Name| table.column(&column.text).is_none();
+            if let Some(column) = columns.iter().find(missing) {
+                return Err(no_such("column", column));
+            }
+        }
+        if !self.parsed.tree.parameters().is_empty() {
+            return Err(invalid("parameters are not allowed in triggers"));
+        }
+        let row = Row {
+            kind: "trigger".into(),
+            name: name.text.clone(),
+            table: on.text.clone(),
+            root: None,
+            sql: Some(format!("CREATE TRIGGER {}", self.text_from(name)).into()),
+        };
+        let schema = self.add(self.schema, &[row])?;
         self.changes.schema_changed()?;
         Ok(Some(schema))
     }

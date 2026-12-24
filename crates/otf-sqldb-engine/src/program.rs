@@ -8,7 +8,7 @@ use otf_sqldb_syntax::Binary;
 
 use crate::affinity::Affinity;
 use crate::aggregate::Grouping;
-use crate::error::{Constraint, ErrorKind, Result};
+use crate::error::{Constraint, ErrorKind, Result, Undoes};
 use crate::listing::Listing;
 use crate::resolved::{Comparison, Fixed};
 use crate::sort::{SortOrder, Sorting};
@@ -448,15 +448,15 @@ pub(crate) enum Instruction {
         shape: u32,
         first: Register,
     },
-    /// Makes a number at least as large as another.
-    Raise {
-        value: Register,
+    /// Notes a row number that a table with `AUTOINCREMENT` gave.
+    SequenceUsed {
+        sequence: u32,
         by: Register,
     },
-    /// A number for a new row: above all others, and above `least`.
+    /// A number for a new row: above all others, and above those of its sequence.
     NewRow {
         root: PageNumber,
-        least: Option<Register>,
+        sequence: Option<u32>,
         to: Register,
     },
     /// Jumps if there is a row with this number.
@@ -513,20 +513,47 @@ pub(crate) enum Instruction {
     Changed {
         inserted: Option<Register>,
     },
-    /// The highest row number that a table with `AUTOINCREMENT` ever had, from the
-    /// table at `root`, and the number of the row that says so, or `NULL`.
+    /// Reads the highest row number that a table with `AUTOINCREMENT` ever had, from
+    /// the table at `root`. All programs of a statement share it.
     SequenceRead {
         root: PageNumber,
         table: u32,
-        to: Register,
-        row: Register,
+        sequence: u32,
     },
     SequenceWrite {
         root: PageNumber,
         table: u32,
-        value: Register,
-        row: Register,
+        sequence: u32,
     },
+    /// Notes a key that has no parent, or had none for a while. All programs of a
+    /// statement share these.
+    NoteKey {
+        link: u32,
+        first: Register,
+    },
+    /// Takes one of them out and jumps, unless there is none.
+    NextKey {
+        link: u32,
+        first: Register,
+        at: Place,
+    },
+
+    /// Runs another program of the statement, with the values of its first registers.
+    /// Jumps if that says to leave the row alone.
+    Run {
+        program: u32,
+        first: Register,
+        at: Place,
+    },
+    /// Ends a trigger, and lets the row that set it off alone.
+    Leave,
+    /// Fails as a trigger asks, with this message.
+    Raise {
+        message: Register,
+        undoes: Undoes,
+    },
+    /// Ends a statement in a trigger: `changes()` tells what it did from here on.
+    Counted,
 
     /// Gives the host the row in the result registers.
     Row,
@@ -561,7 +588,7 @@ pub(crate) enum Part {
 /// Keys that could not be checked before the transaction ends.
 #[derive(Debug, Clone)]
 pub(crate) struct Later {
-    pub set: u32,
+    pub link: u32,
     /// The table with the foreign key, and which of its keys.
     pub child: Box<str>,
     pub key: usize,
@@ -737,8 +764,22 @@ pub struct Program {
     pub(crate) records: Vec<Vec<Part>>,
     /// For [`Instruction::EntryTaken`].
     pub(crate) places: Vec<Vec<u32>>,
-    /// The sets whose rows are left for the end of the transaction.
+    /// The keys that are left for the end of the transaction.
     pub(crate) later: Vec<Later>,
+    /// For [`Instruction::NoteKey`]: the keys of each foreign key.
+    pub(crate) links: Vec<SetOf>,
+    /// How many tables count their row numbers.
+    pub(crate) sequences: u32,
+    /// What [`Instruction::Run`] runs: triggers, and what foreign keys do. Those have
+    /// none themselves.
+    pub(crate) called: Vec<Program>,
+    /// How many values it expects in its first registers.
+    pub(crate) arguments: u32,
+    /// Which of the triggers it is, if it is one.
+    pub(crate) trigger: Option<u32>,
+    /// How many triggers there are, and whether one can set off itself.
+    pub(crate) triggers: u32,
+    pub(crate) recursive: bool,
     /// Whether it changes anything.
     pub(crate) writes: bool,
     /// How it finds the rows of each table.
@@ -774,6 +815,13 @@ impl Program {
     /// Checks that no instruction can use what the program does not have, so that
     /// the machine need not trust the compiler.
     pub(crate) fn verify(&self) -> Result<()> {
+        let mut all = std::iter::once(self).chain(&self.called);
+        all.try_for_each(|own| own.verify_in(self))
+    }
+
+    fn verify_in(&self, whole: &Self) -> Result<()> {
+        let counts = |sequence: &u32| *sequence < whole.sequences;
+        let linked = |link: &u32| whole.links.get(*link as usize);
         let wrong = |place: usize| {
             let what = format!("instruction {place} of {}", self.code.len());
             Err(ErrorKind::Internal(what).into())
@@ -1065,8 +1113,12 @@ impl Program {
                     let shape = self.shapes.get(*shape as usize);
                     shape.is_some_and(|shape| range(first, shape.columns.len()))
                 }
-                I::Raise { value, by } => register(value) && register(by),
-                I::NewRow { root: _, least, to } => least.iter().all(register) && register(to),
+                I::SequenceUsed { sequence, by } => counts(sequence) && register(by),
+                I::NewRow {
+                    root: _,
+                    sequence,
+                    to,
+                } => sequence.iter().all(counts) && register(to),
                 I::RowTaken { root: _, value, at } => register(value) && place(at),
                 I::EntryTaken {
                     root: _,
@@ -1108,16 +1160,28 @@ impl Program {
                 I::SequenceRead {
                     root: _,
                     table,
-                    to,
-                    row,
-                } => constant(table) && register(to) && register(row),
-                I::SequenceWrite {
+                    sequence,
+                }
+                | I::SequenceWrite {
                     root: _,
                     table,
-                    value,
-                    row,
-                } => constant(table) && register(value) && register(row),
-                I::Return | I::Row | I::Halt => true,
+                    sequence,
+                } => constant(table) && counts(sequence),
+                I::NoteKey { link, first } => {
+                    linked(link).is_some_and(|own| range(first, own.width as usize))
+                }
+                I::NextKey { link, first, at } => {
+                    linked(link).is_some_and(|own| range(first, own.width as usize)) && place(at)
+                }
+                I::Run { program, first, at } => {
+                    let called = whole.called.get(*program as usize);
+                    called.is_some_and(|called| range(first, called.arguments as usize))
+                        && place(at)
+                }
+                I::Raise { message, undoes: _ } => register(message),
+                I::Row => std::ptr::eq(self, whole),
+                I::Leave => !std::ptr::eq(self, whole),
+                I::Counted | I::Return | I::Halt => true,
             };
             if !right {
                 return wrong(at);
@@ -1126,15 +1190,18 @@ impl Program {
         if let Some(later) = self
             .later
             .iter()
-            .find(|of| of.set as usize >= self.sets.len())
+            .find(|of| of.link as usize >= self.links.len())
         {
-            return wrong(later.set as usize);
+            return wrong(later.link as usize);
         }
         let ends = matches!(
             self.code.last(),
             Some(Instruction::Halt | Instruction::Return | Instruction::Jump { .. })
         );
-        if ends && range(&self.first, self.columns.len()) {
+        let own = range(&0, self.arguments as usize)
+            && self.trigger.is_none_or(|own| own < whole.triggers)
+            && range(&self.first, self.columns.len());
+        if ends && own {
             Ok(())
         } else {
             wrong(self.code.len())
@@ -1208,6 +1275,8 @@ impl Instruction {
             | I::RowTaken { at, .. }
             | I::EntryTaken { at, .. }
             | I::Locate { at, .. }
+            | I::NextKey { at, .. }
+            | I::Run { at, .. }
             | I::LocateKey { at, .. } => Some(at),
             _ => None,
         }
@@ -1263,12 +1332,31 @@ mod tests {
             records: vec![vec![Part::Null, Part::Real(1)], vec![Part::Register(2)]],
             places: vec![vec![0, 1]],
             later: Vec::new(),
+            links: vec![SetOf {
+                orders: [SortOrder::plain(Collation::Binary); 2].into(),
+                width: 2,
+            }],
+            sequences: 1,
+            called: vec![called()],
+            triggers: 1,
             writes: true,
             plan: Vec::new(),
             registers: 2,
             cursors: 1,
             first: 1,
             columns: vec!["a".into()],
+            ..Program::default()
+        }
+    }
+
+    /// A trigger that expects two values.
+    fn called() -> Program {
+        Program {
+            code: vec![Instruction::Halt],
+            registers: 2,
+            arguments: 2,
+            trigger: Some(0),
+            ..Program::default()
         }
     }
 
@@ -1557,6 +1645,95 @@ mod tests {
                 matches!(error.kind, ErrorKind::Internal(_)),
                 "{instruction:?}"
             );
+        }
+        // What the programs of a statement share, and how they call each other.
+        let shared = [
+            I::NoteKey { link: 1, first: 0 },
+            I::NoteKey { link: 0, first: 1 },
+            I::NextKey {
+                link: 1,
+                first: 0,
+                at: 0,
+            },
+            I::NextKey {
+                link: 0,
+                first: 1,
+                at: 0,
+            },
+            I::NextKey {
+                link: 0,
+                first: 0,
+                at: 2,
+            },
+            I::SequenceUsed { sequence: 1, by: 0 },
+            I::SequenceUsed { sequence: 0, by: 2 },
+            I::NewRow {
+                root: PageNumber::MIN,
+                sequence: Some(1),
+                to: 0,
+            },
+            I::SequenceRead {
+                root: PageNumber::MIN,
+                table: 0,
+                sequence: 1,
+            },
+            I::SequenceWrite {
+                root: PageNumber::MIN,
+                table: 1,
+                sequence: 0,
+            },
+            I::Run {
+                program: 1,
+                first: 0,
+                at: 0,
+            },
+            I::Run {
+                program: 0,
+                first: 1,
+                at: 0,
+            },
+            I::Run {
+                program: 0,
+                first: 0,
+                at: 2,
+            },
+            I::Raise {
+                message: 2,
+                undoes: Undoes::Statement,
+            },
+        ];
+        let calls = |code: &[I]| Program {
+            called: vec![Program {
+                code: code.to_vec(),
+                constants: vec![OwnedValue::Null],
+                ..called()
+            }],
+            ..program(&[I::Halt])
+        };
+        for instruction in shared {
+            let code = [instruction, I::Halt];
+            program(&code).verify().unwrap_err();
+            calls(&code).verify().unwrap_err();
+        }
+        // Only a trigger lets a row alone, and only the statement gives rows.
+        program(&[I::Leave, I::Halt]).verify().unwrap_err();
+        calls(&[I::Leave, I::Halt]).verify().unwrap();
+        calls(&[I::Row, I::Halt]).verify().unwrap_err();
+        for own in [
+            Program {
+                registers: 1,
+                ..called()
+            },
+            Program {
+                trigger: Some(1),
+                ..called()
+            },
+        ] {
+            let program = Program {
+                called: vec![own],
+                ..program(&[I::Halt])
+            };
+            program.verify().unwrap_err();
         }
         // The end is never run past, and the result is there.
         program(&[]).verify().unwrap_err();

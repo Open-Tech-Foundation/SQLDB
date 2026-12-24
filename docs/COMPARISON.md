@@ -19,14 +19,14 @@ was run or read on 2026-12-24; both others move on.
 
 | | SQLite | SQLDB | Turso |
 |---|---|---|---|
-| **SQL Logic Test**, 5,939,879 records | 100 % | 99.999 % | 99.931 % |
+| **SQL Logic Test**, 5,939,879 records | 100 % | 99.9998 % | 99.931 % |
 | … of which wrong answers | 0 | 0 | 34 |
-| … of which refused | 0 | 33 | 4,062 |
+| … of which refused | 0 | 10 | 4,062 |
 | **Power cuts**, one at each write | nothing lost | nothing lost in 73,539 | nothing lost in about 19,900 |
 | **Files** that SQLite reads the same | — | all 6,823 | not measured |
 
-- Of the 33 records that SQLDB refuses, 5 run for longer than the test allows. The rest
-  is triggers, temporary tables and `REINDEX`.
+- Of the 10 records that SQLDB refuses, 5 run for longer than the test allows. The rest
+  is temporary views and `REINDEX`.
 - To repeat them: `tsr sqldb:slt:all`, `referee:crash:sqldb` and `referee:read:all`, and
   for Turso `tsr turso:slt:all` and `turso:crash`. How they work is in
   [TESTING](TESTING.md), and what was found in Turso in [RESEARCH](RESEARCH.md) §4.
@@ -40,7 +40,7 @@ Each is used on a new database, and the measure is what SQLite gives. ✅ is the
 rows and errors, and — is an error. `tsr compare` runs them and writes these tables.
 
 <!-- features: written by `tsr compare` -->
-Of 53 features, SQLDB has 39 and Turso 43.
+Of 53 features, SQLDB has 40 and Turso 43.
 
 | Tables | SQLDB | Turso |
 |---|---|---|
@@ -56,7 +56,7 @@ Of 53 features, SQLDB has 39 and Turso 43.
 | `ALTER TABLE`: rename, add and drop columns | — | ✅ |
 | Views | ✅ | ✅ |
 | Indexes: unique, partial, on expressions | ✅ | ✅ |
-| Triggers | — | ✅ |
+| Triggers | ✅ | ✅ |
 | Triggers on views (`INSTEAD OF`) | — | — |
 
 | Writing | SQLDB | Turso |

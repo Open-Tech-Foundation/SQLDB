@@ -169,9 +169,13 @@ impl<'a> Resolver<'a> {
 
     /// A source that stands for one row of another.
     pub(super) fn row(&self, of: SourceId, asked: bool) -> Result<SourceId> {
+        self.row_as(SourceKind::Row(of), of, asked)
+    }
+
+    fn row_as(&self, kind: SourceKind, of: SourceId, asked: bool) -> Result<SourceId> {
         let names = SourceNames::Row(Rc::new(self.names_of(of)), asked);
         let source = Source {
-            kind: SourceKind::Row(of),
+            kind,
             indexed: None,
         };
         self.push_source(source, names)
@@ -295,6 +299,7 @@ impl<'a> Resolver<'a> {
     }
 
     async fn insert(&self, context: Context<'a>, insert: &'a syntax::Insert) -> Result<Write> {
+        let conflict = context.or.or(insert.or);
         let goal = self
             .goal(context, &insert.table, None, &Event::Insert)
             .await?;
@@ -334,7 +339,7 @@ impl<'a> Resolver<'a> {
         }
         if let Some(table) = goal.table {
             self.keys(table, Change::Insert)?;
-            if replaces(table, insert.or) {
+            if replaces(table, conflict) {
                 self.keys(table, Change::Delete)?;
             }
             if table.autoincrement {
@@ -348,14 +353,14 @@ impl<'a> Resolver<'a> {
             }
         }
         let mut triggers = Vec::new();
-        self.fire(&goal, &Event::Insert, &mut triggers)?;
+        self.fire(&goal, &Event::Insert, conflict, &mut triggers)?;
         let row = self.row(goal.source, false)?;
         let upserts = self
             .upserts(context, insert, &goal, row, &mut triggers)
             .await?;
         Ok(Write {
             target: goal.source,
-            conflict: insert.or,
+            conflict,
             kind: WriteKind::Insert {
                 fields,
                 rows,
@@ -364,6 +369,7 @@ impl<'a> Resolver<'a> {
             },
             returning: None,
             triggers,
+            replaced: self.replaced(&goal, conflict)?,
         })
     }
 
@@ -409,7 +415,8 @@ impl<'a> Resolver<'a> {
                 None => None,
                 Some((set, filter)) => {
                     let (set, names) = self.set(setting, goal, set).await?;
-                    self.fire(goal, &Event::Update(&names), triggers)?;
+                    let conflict = context.or;
+                    self.fire(goal, &Event::Update(&names), conflict, triggers)?;
                     let filter = match filter {
                         Some(filter) => Some(self.scalar(setting, *filter).await?),
                         None => None,
@@ -591,6 +598,7 @@ impl<'a> Resolver<'a> {
     }
 
     async fn update(&self, context: Context<'a>, update: &'a syntax::Update) -> Result<Write> {
+        let conflict = context.or.or(update.or);
         let names = Self::set_names(&update.set);
         let event = Event::Update(&names);
         let goal = self
@@ -625,18 +633,19 @@ impl<'a> Resolver<'a> {
                 Field::Rowid => table.rowid_column,
             });
             self.keys(table, Change::Update(columns.collect()))?;
-            if replaces(table, update.or) {
+            if replaces(table, conflict) {
                 self.keys(table, Change::Delete)?;
             }
         }
         let mut triggers = Vec::new();
-        self.fire(&goal, &event, &mut triggers)?;
+        self.fire(&goal, &event, conflict, &mut triggers)?;
         Ok(Write {
             target: goal.source,
-            conflict: update.or,
+            conflict,
             kind: WriteKind::Update { set, from, filter },
             returning: None,
             triggers,
+            replaced: self.replaced(&goal, conflict)?,
         })
     }
 
@@ -694,28 +703,82 @@ impl<'a> Resolver<'a> {
             self.keys(table, Change::Delete)?;
         }
         let mut triggers = Vec::new();
-        self.fire(&goal, &event, &mut triggers)?;
+        self.fire(&goal, &event, None, &mut triggers)?;
         Ok(Write {
             target: goal.source,
             conflict: None,
             kind: WriteKind::Delete { filter },
             returning: None,
             triggers,
+            replaced: Vec::new(),
         })
     }
 
     /// Notes the triggers that something sets off, in the order in which they run.
     /// Each is resolved once, later, so they can set each other off.
-    fn fire(&self, goal: &Goal<'a>, event: &Event<'_>, triggers: &mut Vec<FiredId>) -> Result<()> {
-        let own = self.schema.triggers_on(goal.name);
+    fn fire(
+        &self,
+        goal: &Goal<'a>,
+        event: &Event<'_>,
+        conflict: Option<Conflict>,
+        triggers: &mut Vec<FiredId>,
+    ) -> Result<()> {
+        self.set_off((goal.name, goal.source), event, conflict, triggers)
+    }
+
+    /// The triggers of rows that a new one replaces.
+    fn replaced(&self, goal: &Goal<'a>, conflict: Option<Conflict>) -> Result<Vec<FiredId>> {
+        let mut triggers = Vec::new();
+        let replaces = goal.table.is_some_and(|table| replaces(table, conflict));
+        if self.limits.recursive_triggers && replaces {
+            let conflict = Some(Conflict::Replace);
+            self.fire(goal, &Event::Delete, conflict, &mut triggers)?;
+        }
+        Ok(triggers)
+    }
+
+    /// The triggers of rows that a foreign key changes.
+    pub(super) fn set_off_by_key(
+        &self,
+        table: &'a Table,
+        children: SourceId,
+        change: &Change,
+    ) -> Result<Vec<FiredId>> {
+        let mut triggers = Vec::new();
+        let own = (&*table.name, children);
+        match change {
+            Change::Insert => {}
+            Change::Delete => self.set_off(own, &Event::Delete, None, &mut triggers)?,
+            Change::Update(columns) => {
+                let names = columns
+                    .iter()
+                    .filter_map(|column| table.columns.get(*column));
+                let names: Vec<_> = names.map(|column| &*column.name).collect();
+                let conflict = Some(Conflict::Abort);
+                self.set_off(own, &Event::Update(&names), conflict, &mut triggers)?;
+            }
+        }
+        Ok(triggers)
+    }
+
+    fn set_off(
+        &self,
+        (table, source): (&str, SourceId),
+        event: &Event<'_>,
+        conflict: Option<Conflict>,
+        triggers: &mut Vec<FiredId>,
+    ) -> Result<()> {
+        let own = self.schema.triggers_on(table);
         for trigger in own.filter(|trigger| event.sets_off(trigger)) {
-            let known = {
-                let state = self.state.borrow();
-                state.fired.get(&*folded(&trigger.name)).copied()
-            };
+            self.spend(1)?;
+            let key = (
+                folded(&trigger.name),
+                conflict.map(|conflict| conflict as u8),
+            );
+            let known = self.state.borrow().fired.get(&key).copied();
             let id = match known {
                 Some(id) => id,
-                None => self.fired(goal.source, trigger)?,
+                None => self.fired(source, trigger, conflict)?,
             };
             if !triggers.contains(&id) {
                 triggers.push(id);
@@ -724,9 +787,17 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    fn fired(&self, target: SourceId, trigger: &'a Arc<Trigger>) -> Result<FiredId> {
+    fn fired(
+        &self,
+        target: SourceId,
+        trigger: &'a Arc<Trigger>,
+        conflict: Option<Conflict>,
+    ) -> Result<FiredId> {
         let event = &trigger.create.event;
-        let row = |has: bool| has.then(|| self.row(target, true)).transpose();
+        let row = |has: bool| {
+            let fired = || self.row_as(SourceKind::Fired(target), target, true);
+            has.then(fired).transpose()
+        };
         let old = row(*event != TriggerEvent::Insert)?;
         let new = row(*event != TriggerEvent::Delete)?;
         let mut state = self.state.borrow_mut();
@@ -738,10 +809,15 @@ impl<'a> Resolver<'a> {
             when: None,
             steps: Vec::new(),
         });
-        state.fired.insert(folded(&trigger.name), id);
+        let key = (
+            folded(&trigger.name),
+            conflict.map(|conflict| conflict as u8),
+        );
+        state.fired.insert(key, id);
+        let rows = Rows { old, new };
         state
             .jobs
-            .push_back(Job::Trigger(id, trigger, Rows { old, new }));
+            .push_back(Job::Trigger(id, trigger, rows, conflict));
         Ok(id)
     }
 
@@ -751,9 +827,11 @@ impl<'a> Resolver<'a> {
         id: FiredId,
         trigger: &'a Arc<Trigger>,
         rows: Rows,
+        or: Option<Conflict>,
     ) -> Result<()> {
         let context = Context {
             rows: Some(rows),
+            or,
             ..self.inside(Inside::Trigger(&trigger.name), None, &trigger.definition)
         };
         let when = match trigger.create.when {

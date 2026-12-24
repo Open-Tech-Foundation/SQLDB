@@ -66,11 +66,14 @@ pub struct Connection<'d, S: Storage> {
     /// The schema, and the version that the file gives it.
     schema: Option<(u32, Arc<Schema>)>,
     foreign_keys: bool,
+    recursive_triggers: bool,
     /// Until the transaction ends.
     defer_foreign_keys: bool,
     changes: u64,
     total_changes: u64,
     last_insert_rowid: i64,
+    /// What the last statement counted, until that is added up.
+    counted: Option<Counted>,
     interrupted: Arc<AtomicBool>,
     stop: Box<dyn Fn() -> bool + Send + Sync>,
     /// The query that runs.
@@ -84,6 +87,7 @@ impl<S: Storage> fmt::Debug for Connection<'_, S> {
         f.debug_struct("Connection")
             .field("in_transaction", &self.in_transaction())
             .field("foreign_keys", &self.foreign_keys)
+            .field("recursive_triggers", &self.recursive_triggers)
             .field("changes", &self.changes)
             .finish_non_exhaustive()
     }
@@ -215,11 +219,18 @@ fn version(source: &impl Source) -> Result<(u32, u32)> {
     Ok((header.schema_cookie, header.schema_format))
 }
 
+/// What a statement counted.
+#[derive(Default)]
+struct Counted {
+    changes: u64,
+    /// With those of foreign keys and triggers.
+    in_all: u64,
+    inserted: Option<i64>,
+}
+
 /// What a statement did.
 #[derive(Default)]
 struct Done {
-    changes: u64,
-    inserted: Option<i64>,
     /// The schema now, if it changed.
     schema: Option<Schema>,
     /// What `RETURNING` gave.
@@ -240,9 +251,11 @@ impl<'d, S: Storage> Connection<'d, S> {
             later: Vec::new(),
             schema: None,
             foreign_keys: options.foreign_keys,
+            recursive_triggers: options.recursive_triggers,
             defer_foreign_keys: false,
             changes: 0,
             total_changes: 0,
+            counted: None,
             last_insert_rowid: 0,
             interrupted,
             stop: Box::new(move || flag.load(Ordering::Relaxed)),
@@ -432,6 +445,7 @@ impl<'d, S: Storage> Connection<'d, S> {
                 (true, false) => ForeignKeys::On,
                 (true, true) => ForeignKeys::Deferred,
             },
+            recursive_triggers: self.recursive_triggers,
             ..self.options.queries
         }
     }
@@ -703,7 +717,13 @@ impl<'d, S: Storage> Connection<'d, S> {
                 };
                 return Err(ErrorKind::Unsupported(what.into()).into());
             }
-            _ => return Ok(self.change(parsed, sql, parameters)?.changes),
+            Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
+                self.change(parsed, sql, parameters)?;
+                return Ok(self.changes);
+            }
+            _ => {
+                self.change(parsed, sql, parameters)?;
+            }
         }
         Ok(0)
     }
@@ -712,6 +732,7 @@ impl<'d, S: Storage> Connection<'d, S> {
         match &*name.text.to_ascii_lowercase() {
             "foreign_keys" => Ok(self.foreign_keys),
             "defer_foreign_keys" => Ok(self.defer_foreign_keys),
+            "recursive_triggers" => Ok(self.recursive_triggers),
             _ => Err(unknown_pragma(name)),
         }
     }
@@ -741,6 +762,7 @@ impl<'d, S: Storage> Connection<'d, S> {
                 }
                 self.defer_foreign_keys = truth()?;
             }
+            "recursive_triggers" => self.recursive_triggers = truth()?,
             _ => return Err(unknown_pragma(name)),
         }
         Ok(())
@@ -771,6 +793,7 @@ impl<'d, S: Storage> Connection<'d, S> {
 
     /// Runs a statement that writes.
     fn change(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<Done> {
+        let before = self.total_changes;
         let done = self.change_open(parsed, sql, parameters);
         if self.begun.is_some() {
             return done;
@@ -780,6 +803,8 @@ impl<'d, S: Storage> Connection<'d, S> {
             .err()
             .is_none_or(|error| error.undoes() == Undoes::Nothing);
         if stays && let Err(error) = self.commit() {
+            self.changes = 0;
+            self.total_changes = before;
             self.end();
             return Err(error);
         }
@@ -806,7 +831,19 @@ impl<'d, S: Storage> Connection<'d, S> {
             }
             changes.release(before)?;
         }
-        let mut done = done?;
+        let mut done = match done {
+            Err(error) => {
+                if let Some(counted) = self.counted.take() {
+                    self.count(match undoes {
+                        Undoes::Nothing => counted,
+                        // What it did is gone.
+                        _ => Counted::default(),
+                    });
+                }
+                return Err(error);
+            }
+            Ok(done) => done,
+        };
         if let Some(schema) = done.schema.take() {
             if let State::Writing(changes) = &self.state {
                 let (cookie, _) = version(&***changes)?;
@@ -814,12 +851,18 @@ impl<'d, S: Storage> Connection<'d, S> {
             }
             return Ok(done);
         }
-        self.changes = done.changes;
-        self.total_changes = self.total_changes.saturating_add(done.changes);
-        if let Some(rowid) = done.inserted {
-            self.last_insert_rowid = rowid;
+        if let Some(counted) = self.counted.take() {
+            self.count(counted);
         }
         Ok(done)
+    }
+
+    fn count(&mut self, counted: Counted) {
+        self.changes = counted.changes;
+        self.total_changes = self.total_changes.saturating_add(counted.in_all);
+        if let Some(rowid) = counted.inserted {
+            self.last_insert_rowid = rowid;
+        }
     }
 
     fn change_with(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<Done> {
@@ -862,11 +905,14 @@ impl<'d, S: Storage> Connection<'d, S> {
             .within(session);
         let kept = rows.keep();
         self.later.extend(rows.take_later());
+        self.counted = Some(Counted {
+            changes: rows.changed(),
+            in_all: rows.changed_in_all(),
+            inserted: rows.inserted(),
+        });
         Ok(Done {
             rows: kept?,
             names: resolved.names().to_vec(),
-            changes: rows.changed(),
-            inserted: rows.inserted(),
             schema: None,
         })
     }

@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as Wake, Poll, Waker};
 
-use otf_sqldb_syntax::{self as syntax, Name, Parsed, Statement, Tree};
+use otf_sqldb_syntax::{self as syntax, Conflict, Name, Parsed, Statement, Tree};
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::listing::{CHECKS, Lister};
@@ -55,6 +55,9 @@ pub struct QueryLimits {
     pub instructions: usize,
     /// Not a limit, but as much a part of what a statement may do.
     pub foreign_keys: ForeignKeys,
+    /// Whether a trigger can set off itself, and rows that others replace set off
+    /// triggers for `DELETE`. Neither is so in SQLite, unless it is told.
+    pub recursive_triggers: bool,
 }
 
 impl Default for QueryLimits {
@@ -66,6 +69,7 @@ impl Default for QueryLimits {
             expanded: 1_000_000,
             instructions: 10_000_000,
             foreign_keys: ForeignKeys::On,
+            recursive_triggers: false,
         }
     }
 }
@@ -81,6 +85,7 @@ impl QueryLimits {
             expanded: 25_000,
             instructions: 25_000,
             foreign_keys: ForeignKeys::On,
+            recursive_triggers: false,
         }
     }
 }
@@ -263,6 +268,7 @@ pub(crate) fn emptying(
         kind: WriteKind::Delete { filter: None },
         returning: None,
         triggers: Vec::new(),
+        replaced: Vec::new(),
     });
     Ok(out)
 }
@@ -293,6 +299,8 @@ struct Context<'a> {
     inside: Option<usize>,
     /// In a trigger, the rows that set it off.
     rows: Option<Rows>,
+    /// In a trigger, what the `OR` of the statement that set it off says.
+    or: Option<Conflict>,
     /// Whether the host is not asked, as the statement does not read this.
     quiet: bool,
     /// Whether it is new to the schema, where old definitions may have strings in
@@ -311,6 +319,7 @@ impl<'a> Context<'a> {
             with: None,
             inside: None,
             rows: None,
+            or: None,
             quiet: false,
             strict: false,
             rule: Rule::Free,
@@ -420,8 +429,9 @@ struct State<'a> {
     /// whether quietly.
     jobs: VecDeque<Job<'a>>,
     asked: BTreeSet<(Box<str>, usize, bool)>,
-    /// Triggers and tables met so far, by their names in lower case.
-    fired: BTreeMap<Box<str>, FiredId>,
+    /// Triggers and tables met so far, by their names in lower case. A trigger is
+    /// another one for each `OR` outside.
+    fired: BTreeMap<(Box<str>, Option<u8>), FiredId>,
     tables: BTreeMap<Box<str>, Known>,
     /// The scopes that names were found in, one after another.
     found: Vec<ScopeId>,

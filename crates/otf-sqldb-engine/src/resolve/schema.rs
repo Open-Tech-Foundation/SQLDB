@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use otf_sqldb_syntax::ExprId as Written;
+use otf_sqldb_syntax::{Conflict, ExprId as Written};
 
 use super::scope::ScopeId;
 use super::{Context, Purpose, Resolver, Rows, Rule};
@@ -22,7 +22,7 @@ use crate::table::{Definition, Indexed, Table, folded};
 /// Something of the schema that is still to be resolved.
 #[derive(Clone, Copy)]
 pub(super) enum Job<'a> {
-    Trigger(FiredId, &'a Arc<Trigger>, Rows),
+    Trigger(FiredId, &'a Arc<Trigger>, Rows, Option<Conflict>),
     /// How a column of a table is calculated. `quiet` if the host is not asked
     /// about it, as the statement does not read it.
     Generated {
@@ -95,6 +95,7 @@ impl<'a> Resolver<'a> {
             with: None,
             inside: Some(state.insides.len().saturating_sub(1)),
             rows: None,
+            or: None,
             quiet: false,
             strict: false,
             rule: Rule::Free,
@@ -150,7 +151,7 @@ impl<'a> Resolver<'a> {
 
     pub(super) async fn job(&self, job: Job<'a>) -> Result<()> {
         match job {
-            Job::Trigger(id, trigger, rows) => self.trigger(id, trigger, rows).await,
+            Job::Trigger(id, trigger, rows, or) => self.trigger(id, trigger, rows, or).await,
             Job::Generated {
                 table,
                 column,

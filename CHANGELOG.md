@@ -116,4 +116,13 @@ versioning: [SemVer](https://semver.org/).
   `CURRENT_TIMESTAMP` and its like. `Options::host` gives the clock, the time zone and
   the randomness.
 - `RETURNING` on `INSERT`, `UPDATE` and `DELETE`, through `query`.
+- Triggers on tables: `CREATE TRIGGER`, before or after a row, with `UPDATE OF`, `WHEN`
+  and `RAISE`. `PRAGMA recursive_triggers`, or `Options::recursive_triggers`, lets one
+  set off itself. `RunLimits::triggers` says how deep they may go.
+
+### Fixed
+- A foreign key whose column has another type than its parent's is compared as the
+  parent does. Deleting a parent `'1'` could delete the rows of a parent `1`, and
+  children without a type were not found for a parent of type `TEXT`.
+- After a statement that failed, `changes()` is what it changed that stays, so mostly 0.
 

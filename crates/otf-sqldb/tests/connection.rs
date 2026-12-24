@@ -157,7 +157,7 @@ fn what_is_asked_wrongly() {
         "CREATE TABLE temp.u (a)",
         "CREATE TEMP VIEW u AS SELECT 1",
         "CREATE VIRTUAL TABLE u USING fts5(a)",
-        "CREATE TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END",
         "CREATE TABLE u (a, b AS (a))",
     ] {
         assert_eq!(code(&mut conn, sql), ErrorCode::Unsupported, "{sql}");
@@ -324,6 +324,47 @@ fn one_writer_at_a_time() {
     assert_eq!(rows(&mut two, "SELECT count(*) FROM t"), "0");
     drop(writing);
     two.execute("DELETE FROM t", &[]).unwrap();
+}
+
+#[test]
+fn a_foreign_key_is_equal_as_its_parent_says() {
+    // A key without a type, whose '1' and 1 are two. Both are 1.0 for the children.
+    let (_storage, db) = new();
+    let mut conn = db.connect();
+    conn.execute_script(
+        "CREATE TABLE p (a UNIQUE); INSERT INTO p VALUES ('1'), (1);
+        CREATE TABLE c (b REAL REFERENCES p (a) ON DELETE CASCADE); INSERT INTO c VALUES (1);
+        DELETE FROM p WHERE typeof(a) = 'text'",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut conn, "SELECT b FROM c"), "1.0");
+    conn.execute_script("DELETE FROM p").unwrap();
+    assert_eq!(rows(&mut conn, "SELECT b FROM c"), "");
+    // A key of texts, and children without a type.
+    for index in ["", "CREATE INDEX i ON n (b);"] {
+        conn.execute_script(&format!(
+            "CREATE TABLE t (a TEXT PRIMARY KEY); INSERT INTO t VALUES ('1'), ('2.5'), ('01');
+            CREATE TABLE n (b REFERENCES t (a) ON DELETE CASCADE); {index}
+            INSERT INTO n VALUES (1), ('1'), (2.5), ('01')"
+        ))
+        .unwrap();
+        let broken = code(&mut conn, "INSERT INTO n VALUES (3)");
+        assert_eq!(broken, ErrorCode::ForeignKeyViolation);
+        conn.execute("DELETE FROM t WHERE a = '1'", &[]).unwrap();
+        assert_eq!(rows(&mut conn, "SELECT b FROM n"), "2.5 | 01");
+        conn.execute("DELETE FROM t", &[]).unwrap();
+        assert_eq!(rows(&mut conn, "SELECT b FROM n"), "");
+        conn.execute_script("DROP TABLE n; DROP TABLE t").unwrap();
+    }
+    // A long number, that no real one is equal to.
+    conn.execute_script("CREATE TABLE r (a REAL UNIQUE); CREATE TABLE i (b INT REFERENCES r (a))")
+        .unwrap();
+    let long = "INSERT INTO i VALUES (9223372036854775807)";
+    assert_eq!(code(&mut conn, long), ErrorCode::ForeignKeyViolation);
+    conn.execute_script("INSERT INTO r VALUES (9223372036854775807), (4)")
+        .unwrap();
+    assert_eq!(code(&mut conn, long), ErrorCode::ForeignKeyViolation);
+    conn.execute("INSERT INTO i VALUES ('4')", &[]).unwrap();
 }
 
 #[test]

@@ -15,9 +15,12 @@ use crate::value::OwnedValue;
 const SHORT: i64 = 1 << 47;
 
 /// What a table for `AUTOINCREMENT` numbers says about one table.
-struct Sequence {
+#[derive(Debug, Default)]
+pub(super) struct Sequence {
     row: Option<i64>,
     value: i64,
+    /// What the row says.
+    was: Option<i64>,
 }
 
 fn sequence<S: Source>(source: &S, root: PageNumber, table: &[u8]) -> Result<Sequence> {
@@ -38,15 +41,13 @@ fn sequence<S: Source>(source: &S, root: PageNumber, table: &[u8]) -> Result<Seq
             return Ok(Sequence {
                 row: cursor.rowid()?,
                 value,
+                was: Some(value),
             });
         }
         drop(record);
         more = cursor.forward()?;
     }
-    Ok(Sequence {
-        row: None,
-        value: 0,
-    })
+    Ok(Sequence::default())
 }
 
 /// A number for a row after all others.
@@ -108,6 +109,11 @@ impl<B: Base> Rows<'_, B> {
         changes.ok_or_else(|| internal("a statement that writes, outside a transaction"))
     }
 
+    fn sequence(&mut self, sequence: u32) -> Result<&mut Sequence> {
+        let own = self.sequences.get_mut(sequence as usize);
+        own.ok_or_else(|| internal("a sequence"))
+    }
+
     pub(super) fn write(&mut self, instruction: Instruction) -> Result<()> {
         use Instruction as I;
         match instruction {
@@ -129,12 +135,15 @@ impl<B: Base> Rows<'_, B> {
                 let shape = program.shapes.get(shape as usize);
                 self.conform(shape.ok_or_else(|| internal("a shape"))?, first)
             }
-            I::Raise { value, by } => {
-                let high = self.integer(value)?.max(self.integer(by)?);
-                self.give(value, OwnedValue::Integer(high))
+            I::SequenceUsed { sequence, by } => {
+                let used = self.integer(by)?;
+                let own = self.sequence(sequence)?;
+                own.value = own.value.max(used);
+                Ok(())
             }
-            I::NewRow { root, least, to } => {
-                let least = least.map(|least| self.integer(least)).transpose()?;
+            I::NewRow { root, sequence, to } => {
+                let least = sequence.map(|own| self.sequence(own).map(|own| own.value));
+                let least = least.transpose()?;
                 let next = next_row(self.changes()?, root, least)?;
                 self.give(to, OwnedValue::Integer(next))
             }
@@ -213,31 +222,48 @@ impl<B: Base> Rows<'_, B> {
             I::SequenceRead {
                 root,
                 table,
-                to,
-                row,
+                sequence: to,
             } => {
                 let table = self.program.constants.get(table as usize);
                 let table = table.cloned().unwrap_or_default().into_bytes();
                 let found = sequence(self.changes()?, root, &table)?;
-                self.give(to, OwnedValue::Integer(found.value))?;
-                let place = found.row.map_or(OwnedValue::Null, OwnedValue::Integer);
-                self.give(row, place)
+                *self.sequence(to)? = found;
+                Ok(())
             }
             I::SequenceWrite {
                 root,
                 table,
-                value,
-                row,
+                sequence,
             } => {
                 let name = self.program.constants.get(table as usize);
                 let name = name.cloned().unwrap_or_default();
-                let value = self.integer(value)?;
+                let Sequence { row, value, was } = *self.sequence(sequence)?;
+                if was == Some(value) {
+                    // A trigger may have changed it.
+                    return Ok(());
+                }
                 let record = write_record(&[name.borrowed(), Value::Integer(value)]);
-                let row = match self.get(row)? {
-                    OwnedValue::Integer(row) => *row,
-                    _ => next_row(self.changes()?, root, None)?,
+                let row = match row {
+                    Some(row) => row,
+                    None => next_row(self.changes()?, root, None)?,
                 };
                 self.changes()?.put_row(root, row, &record)?;
+                Ok(())
+            }
+            I::Raise { message, undoes } => {
+                let message = match self.get(message)? {
+                    OwnedValue::Null => String::new(),
+                    message => {
+                        let text = message.clone().into_bytes();
+                        String::from_utf8_lossy(&text).into_owned()
+                    }
+                };
+                Err(ErrorKind::Raised { message, undoes }.into())
+            }
+            I::Counted => {
+                self.before = Some(self.changed);
+                self.more = self.more.saturating_add(self.changed);
+                self.changed = 0;
                 Ok(())
             }
             _ => Err(internal("a step that writes")),

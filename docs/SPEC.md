@@ -125,6 +125,12 @@ exactly.
 | A view's row number can be given a value, which is lost | An error |
 | `RETURNING` on a view that no trigger lets you write to is accepted, and does nothing | An error |
 | The alias of a view that is written to is unknown in `WHERE` | Known |
+| A trigger for `UPDATE OF` a column that is not there is accepted, and never runs | An error |
+| A foreign key that a trigger keeps from acting, or whose row a `BEFORE` trigger changes, can fail though no key is broken, as SQLite counts them | It fails if a row is left without its parent |
+| A row that a trigger does not let go is overwritten by `REPLACE`, if the conflict is about the key of a `WITHOUT ROWID` table | An error, as for any other key |
+| A trigger may not delete from a table while `UPDATE OR REPLACE` replaces a row of it | It may |
+| `total_changes()` counts what triggers did in a statement that was undone | Only what stays |
+| `changes()` after `DROP TABLE` can be the number of rows that others could refer to | Only `INSERT`, `UPDATE` and `DELETE` change it |
 | Statistics tables other than `sqlite_stat1` can be written to | An error (§6.2) |
 | Whether `1` is read as `1.0` where another part of a compound query has reals depends on the plan | It stays `1` |
 | Whether a column of a compound query is compared as text or as a number, where its parts differ in affinity, depends on the plan | It has no affinity, whatever the plan |

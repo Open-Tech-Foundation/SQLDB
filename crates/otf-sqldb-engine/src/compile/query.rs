@@ -41,7 +41,7 @@ impl<'a> Compiler<'a> {
             return Ok(*called);
         }
         let label = self.label()?;
-        let result = self.results.get(query.0 as usize).copied();
+        let result = self.results.get(&query).copied();
         let ran = result.ok_or_else(|| internal("a query"))?;
         let first = ran.saturating_add(1);
         let (place, sink) = match kind {
@@ -523,6 +523,7 @@ impl<'a> Compiler<'a> {
         let first = out.first;
         match &out.sink {
             Sink::Host => self.emit(I::Row),
+            Sink::Nowhere => Ok(()),
             Sink::Yield { first: to, routine } => {
                 self.copy_row(first, *to, out.width)?;
                 self.emit(I::Swap { routine: *routine })

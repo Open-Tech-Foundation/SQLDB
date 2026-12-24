@@ -18,6 +18,10 @@ pub struct Options {
     /// Whether foreign keys are looked after. `PRAGMA foreign_keys` changes it for one
     /// connection.
     pub foreign_keys: bool,
+    /// Whether a trigger can set off itself, and rows that others replace set off
+    /// triggers for `DELETE`. `PRAGMA recursive_triggers` changes it for one
+    /// connection.
+    pub recursive_triggers: bool,
     /// Whether every new table must be `STRICT`.
     pub strict_tables: bool,
     /// How long to wait for another writer.
@@ -39,6 +43,7 @@ impl Default for Options {
             policy: Arc::new(AllowAll),
             host: Arc::new(System::default()),
             foreign_keys: true,
+            recursive_triggers: false,
             strict_tables: false,
             busy_timeout: Duration::from_secs(5),
             statements: otf_sqldb_syntax::Options::default(),
@@ -72,6 +77,7 @@ impl fmt::Debug for Options {
         f.debug_struct("Options")
             .field("storage", &self.storage)
             .field("foreign_keys", &self.foreign_keys)
+            .field("recursive_triggers", &self.recursive_triggers)
             .field("strict_tables", &self.strict_tables)
             .field("busy_timeout", &self.busy_timeout)
             .field("statements", &self.statements)

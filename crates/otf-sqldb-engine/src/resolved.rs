@@ -341,6 +341,9 @@ pub enum SourceKind {
     /// The one row of another source that is being written: `OLD`, `NEW`,
     /// `excluded`, or the row that `RETURNING` shows.
     Row(SourceId),
+    /// The same for a trigger, as `old` or `new`. SQLite gives its columns no affinity:
+    /// `new.a = '1'` is false for the integer 1.
+    Fired(SourceId),
 }
 
 /// `INSERT`, `UPDATE` or `DELETE`, in the statement or a trigger.
@@ -348,7 +351,7 @@ pub enum SourceKind {
 pub struct Write {
     /// The table, or a view with a trigger for this.
     pub target: SourceId,
-    /// What `OR` says. In a trigger, that of the statement outside goes first.
+    /// What `OR` says. In a trigger, that of the statement that sets it off goes first.
     pub conflict: Option<Conflict>,
     /// What it does.
     pub kind: WriteKind,
@@ -356,6 +359,8 @@ pub struct Write {
     pub returning: Option<Returning>,
     /// The triggers it can set off.
     pub triggers: Vec<FiredId>,
+    /// Those set off by the rows that others replace.
+    pub replaced: Vec<FiredId>,
 }
 
 /// The results of a statement that writes.
@@ -431,7 +436,8 @@ pub enum Unique {
     Index(usize),
 }
 
-/// A trigger that a statement can set off, directly or through others.
+/// A trigger that a statement can set off, directly or through others. It is there
+/// once for each `OR` that can come from outside.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fired {
     /// Its definition.
@@ -499,6 +505,10 @@ pub(crate) struct Link {
     pub deletes: bool,
     /// Whether their key can change.
     pub updates: bool,
+    /// The triggers that rows of the child set off when the key deletes or changes
+    /// them, by whether the parent's row goes or gets another key.
+    pub on_delete: Vec<FiredId>,
+    pub on_update: Vec<FiredId>,
 }
 
 /// The expressions of an index.
@@ -611,7 +621,7 @@ impl Resolved {
     /// What the rows of a source are. That of one row is that of its source.
     fn kind(&self, source: SourceId) -> &SourceKind {
         match &self.source(source).kind {
-            SourceKind::Row(of) => &self.source(*of).kind,
+            SourceKind::Row(of) | SourceKind::Fired(of) => &self.source(*of).kind,
             kind => kind,
         }
     }
@@ -624,6 +634,12 @@ impl Resolved {
         let found = loop {
             expr = match self.expr(expr) {
                 Expr::Column(source, column) => match self.kind(*source) {
+                    SourceKind::Table(table)
+                        if matches!(self.source(*source).kind, SourceKind::Fired(_)) =>
+                    {
+                        let numbered = table.rowid_column == Some(*column);
+                        break numbered.then_some(Affinity::Integer);
+                    }
                     SourceKind::Table(table) => {
                         break table.columns.get(*column).map(|column| column.affinity);
                     }
@@ -632,7 +648,7 @@ impl Resolved {
                         break column.and_then(|column| column.affinity);
                     }
                     SourceKind::Listed(..) => break Some(Affinity::Blob),
-                    SourceKind::Row(_) => break None,
+                    SourceKind::Row(_) | SourceKind::Fired(_) => break None,
                 },
                 Expr::Rowid(_) => break Some(Affinity::Integer),
                 Expr::Cast(_, affinity) => break Some(*affinity),
@@ -695,7 +711,7 @@ impl Resolved {
                             Ok(Some(own.unwrap_or_default()))
                         }
                         SourceKind::Listed(..) => Ok(Some(Collation::Binary)),
-                        SourceKind::Row(_) => Ok(None),
+                        SourceKind::Row(_) | SourceKind::Fired(_) => Ok(None),
                     };
                 }
                 Expr::Cast(value, _) | Expr::Plus(value) => *value,
@@ -785,6 +801,12 @@ impl Left<'_> {
     }
 }
 
+/// What a walk came to.
+pub(crate) struct Met {
+    pub queries: BTreeSet<QueryId>,
+    pub sources: Vec<SourceId>,
+}
+
 impl Resolved {
     /// Visits expressions and all in them, also in their queries, each once. What is
     /// in one for which `visit` returns `false` is left out.
@@ -794,12 +816,61 @@ impl Resolved {
         queries: Vec<QueryId>,
         visit: &mut dyn FnMut(ExprId, &Expr) -> bool,
     ) {
-        let mut seen = (BTreeSet::new(), BTreeSet::new());
-        let mut left = Left {
+        let left = Left {
             exprs,
             queries,
             joins: Vec::new(),
         };
+        self.walk_from(left, visit);
+    }
+
+    /// The queries in what a statement that writes says itself, and the sources of
+    /// their rows. Without `shown`, not those of `RETURNING`.
+    pub(crate) fn within_write(&self, id: WriteId, shown: bool) -> Met {
+        let write = self.write(id);
+        let mut left = Left {
+            exprs: Vec::new(),
+            queries: Vec::new(),
+            joins: Vec::new(),
+        };
+        match &write.kind {
+            WriteKind::Insert { rows, upserts, .. } => {
+                left.queries.extend(rows);
+                for (set, filter) in upserts.iter().filter_map(|own| own.update.as_ref()) {
+                    left.exprs.extend(set.iter().map(|set| set.value));
+                    left.exprs.extend(filter);
+                }
+            }
+            WriteKind::Update { set, from, filter } => {
+                left.exprs.extend(set.iter().map(|set| set.value));
+                left.exprs.extend(filter);
+                left.joins.push(from);
+            }
+            WriteKind::Delete { filter } => left.exprs.extend(filter),
+        }
+        if let (true, Some(returning)) = (shown, &write.returning) {
+            left.exprs.extend(&returning.columns);
+        }
+        self.walk_from(left, &mut |_, _| true)
+    }
+
+    /// The same for a query, and for an expression.
+    pub(crate) fn within(&self, exprs: Vec<ExprId>, queries: Vec<QueryId>) -> Met {
+        let left = Left {
+            exprs,
+            queries,
+            joins: Vec::new(),
+        };
+        self.walk_from(left, &mut |_, _| true)
+    }
+
+    fn walk_from<'r>(
+        &'r self,
+        mut left: Left<'r>,
+        visit: &mut dyn FnMut(ExprId, &Expr) -> bool,
+    ) -> Met {
+        let mut seen = (BTreeSet::new(), BTreeSet::new());
+        let mut sources = Vec::new();
         loop {
             if let Some(id) = left.exprs.pop() {
                 let expr = self.expr(id);
@@ -831,11 +902,14 @@ impl Resolved {
                     left.exprs.extend(&join.on);
                     match &join.item {
                         Item::Nested(joins) => left.joins.push(joins),
-                        Item::Source(source) => match &self.source(*source).kind {
-                            SourceKind::Query(query) => left.queries.push(*query),
-                            SourceKind::Listed(_, name) => left.exprs.extend(name),
-                            _ => {}
-                        },
+                        Item::Source(source) => {
+                            sources.push(*source);
+                            match &self.source(*source).kind {
+                                SourceKind::Query(query) => left.queries.push(*query),
+                                SourceKind::Listed(_, name) => left.exprs.extend(name),
+                                _ => {}
+                            }
+                        }
                     }
                 }
             } else if let Some(id) = left.queries.pop() {
@@ -857,7 +931,10 @@ impl Resolved {
                     }
                 }
             } else {
-                return;
+                return Met {
+                    queries: seen.1,
+                    sources,
+                };
             }
         }
     }

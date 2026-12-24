@@ -23,6 +23,8 @@ pub struct Summary {
     pub ran: u64,
     /// The rows that these changed.
     pub changed: u64,
+    /// The same with those that foreign keys and triggers changed.
+    pub changed_in_all: u64,
     /// The rows that `RETURNING` gave.
     pub returned: u64,
     /// That both refused for a constraint.
@@ -42,6 +44,8 @@ type Done = Result<Did, Failed>;
 struct Did {
     /// How many rows it changed.
     changed: u64,
+    /// With those of foreign keys and triggers.
+    in_all: u64,
     /// The last row number.
     rowid: Option<i64>,
     /// What `RETURNING` gave, in any order, and the names.
@@ -61,7 +65,10 @@ struct Failed {
 
 fn failed(error: &otf_sqldb::Error) -> Failed {
     Failed {
-        constraint: matches!(error.kind, ErrorKind::Constraint(_)),
+        constraint: matches!(
+            error.kind,
+            ErrorKind::Constraint(_) | ErrorKind::Raised { .. }
+        ),
         message: error.to_string(),
     }
 }
@@ -87,6 +94,7 @@ fn is_counted(sql: &str) -> bool {
 }
 
 fn theirs(connection: &Connection, sql: &str) -> Done {
+    let before = connection.total_changes();
     let run = || -> rusqlite::Result<Did> {
         let rows = if returns(sql) {
             let mut rows = their_lines(connection, sql)?;
@@ -105,6 +113,7 @@ fn theirs(connection: &Connection, sql: &str) -> Done {
         };
         Ok(Did {
             changed: connection.changes(),
+            in_all: connection.total_changes() - before,
             rowid: Some(connection.last_insert_rowid()),
             rows,
         })
@@ -128,6 +137,10 @@ fn tables(connection: &Connection) -> rusqlite::Result<Vec<(String, bool)>> {
 }
 
 fn all_of((name, keyed): &(String, bool)) -> String {
+    if name == "sqlite_sequence" {
+        // SQLite can leave out a 0 if it sees that nothing can be inserted.
+        return "SELECT * FROM sqlite_sequence WHERE seq IS NOT 0 ORDER BY name".to_owned();
+    }
     let rowid = if *keyed { "" } else { "rowid, " };
     format!("SELECT {rowid}* FROM \"{name}\" NOT INDEXED")
 }
@@ -178,6 +191,7 @@ fn our_lines(
 
 /// Runs a statement of ours.
 fn ours(own: &mut Own<'_, MemoryStorage>, sql: &str) -> Result<Did, otf_sqldb::Error> {
+    let before = own.total_changes();
     let (changed, rows) = if returns(sql) {
         let (mut rows, names) = our_lines(own, sql)?;
         rows.sort();
@@ -188,6 +202,7 @@ fn ours(own: &mut Own<'_, MemoryStorage>, sql: &str) -> Result<Did, otf_sqldb::E
     };
     Ok(Did {
         changed,
+        in_all: own.total_changes() - before,
         rowid: Some(own.last_insert_rowid()),
         rows,
     })
@@ -254,7 +269,12 @@ fn is_set_aside(ours: &Done, theirs: &Done) -> bool {
     // We look at types before we look whether the row number is taken. SQLite may
     // ignore the row for that, and then find another one wrong.
     let wrong_type = |error: &Failed| error.message.starts_with("cannot store ");
-    ours != theirs && ours.as_ref().is_err_and(wrong_type)
+    // A trigger may not delete from a table while SQLite replaces one of its rows.
+    // And a foreign key of a row to itself can make it lose its place.
+    let busy = |error: &Failed| {
+        error.message == "constraint failed" || error.message == "database disk image is malformed"
+    };
+    theirs.as_ref().is_err_and(busy) || (ours != theirs && ours.as_ref().is_err_and(wrong_type))
 }
 
 /// Whether SQLite says of its own database that it is damaged, or that a foreign key is
@@ -317,23 +337,8 @@ fn follow(
     theirs(connection, &stored)
 }
 
-/// Runs statements in both, and compares what they do. `made` come first, and with
-/// `given` they are SQLite's alone, whose file we then open. Returns how many of the
-/// others ran before a difference, and that.
-///
-/// # Errors
-///
-/// When the database cannot be made.
-fn compare(
-    directory: &Path,
-    made: &[String],
-    statements: &[String],
-    given: bool,
-    summary: &mut Summary,
-) -> Result<Option<(usize, String)>, String> {
-    let path = directory.join("writes.db");
-    let _ = std::fs::remove_file(&path);
-    let connection = Connection::open(&path).map_err(text)?;
+fn opened(path: &Path) -> Result<Connection, String> {
+    let connection = Connection::open(path).map_err(text)?;
     connection
         .execute_batch(
             "PRAGMA synchronous = OFF; PRAGMA journal_mode = MEMORY; PRAGMA foreign_keys = ON;
@@ -346,15 +351,43 @@ fn compare(
     ] {
         connection.set_db_config(config, false).map_err(text)?;
     }
+    Ok(connection)
+}
+
+/// Triggers of random statements can take turns for very long.
+const MOST_STEPS: Option<u64> = Some(3_000_000);
+
+/// Runs statements in both, and compares what they do. `made` come first, and with
+/// `given` they are SQLite's alone, whose file we then open. Returns how many of the
+/// others ran before a difference, and that.
+///
+/// # Errors
+///
+/// When the database cannot be made.
+fn compare(
+    directory: &Path,
+    made: &[String],
+    statements: &[String],
+    given: bool,
+    steps: Option<u64>,
+    summary: &mut Summary,
+) -> Result<Option<(usize, String)>, String> {
+    let path = directory.join("writes.db");
+    let _ = std::fs::remove_file(&path);
+    let mut connection = opened(&path)?;
     let storage = MemoryStorage::new();
     if given {
         for sql in made {
             let _ = connection.execute_batch(sql);
         }
+        // It counts changes, and we were not there.
+        connection = opened(&path)?;
         let bytes = std::fs::read(&path).map_err(text)?;
         storage.write(Role::Database, 0, &bytes).map_err(text)?;
     }
-    let database = Database::open(storage.another(), Options::default()).map_err(text)?;
+    let mut options = Options::default();
+    options.running.steps = steps;
+    let database = Database::open(storage.another(), options).map_err(text)?;
     let mut own = database.connect();
     let first = if given { &[][..] } else { made };
     let all = first
@@ -371,21 +404,46 @@ fn compare(
             summary.unsupported += 1;
             return Ok(None);
         }
+        // SQLite lets triggers run ten times as deep.
+        if let Err(error) = &our
+            && matches!(error.kind, ErrorKind::Limit(_))
+        {
+            summary.set_aside += 1;
+            return Ok(None);
+        }
         let our = our.map_err(|error| failed(&error));
         let their = follow(&connection, &mut own, sql, our.is_ok());
         // `RESEARCH.md` §1.8: SQLite can damage its own database.
         let same = match (&our, &their) {
             (Ok(our), Ok(their)) => {
-                !is_counted(sql) || (our.changed == their.changed && our.rows == their.rows)
+                !is_counted(sql)
+                    || ((our.changed, our.in_all) == (their.changed, their.in_all)
+                        && our.rows == their.rows)
             }
             (Err(our), Err(their)) => our.constraint == their.constraint,
             _ => false,
         };
         // A broken key that SQLite did not see. Only a deferred one may wait.
+        // One that a trigger does not let go is overwritten all the same, if the
+        // conflict is about the key that the table is stored by.
+        let kept = |sql: &String| sql.contains(" DELETE ON ") && sql.contains("RAISE(IGNORE)");
+        let overwritten = matches!((&our, &their), (Err(our), Ok(_)) if our.message.starts_with("UNIQUE"))
+            && made.iter().chain(statements).any(kept);
+        // SQLite counts broken keys, and miscounts if a trigger changes the row that is
+        // about to be changed or deleted.
+        let early = |sql: &String| sql.starts_with("CREATE TRIGGER") && !sql.contains(" AFTER ");
+        let miscounted = matches!((&our, &their), (Ok(_), Err(their)) if their.message.starts_with("FOREIGN KEY"))
+            && made.iter().chain(statements).any(early)
+            && our_lines(&mut own, "PRAGMA foreign_key_check").is_ok_and(|rows| rows.0.is_empty());
         let unseen = matches!((&our, &their), (Err(our), Ok(_)) if our.message.starts_with("FOREIGN KEY"))
             && has_orphans(&connection)
             && !made.iter().any(|sql| sql.contains("DEFERRABLE"));
-        if is_set_aside(&our, &their) || unseen || (!same && is_broken(&connection)?) {
+        if miscounted
+            || is_set_aside(&our, &their)
+            || unseen
+            || overwritten
+            || (!same && is_broken(&connection)?)
+        {
             summary.set_aside += 1;
             return Ok(None);
         }
@@ -394,9 +452,11 @@ fn compare(
                 summary.ran += 1;
                 if is_counted(sql) {
                     summary.changed += our.changed;
-                    if our.changed != their.changed {
-                        let what = (our.changed, their.changed);
-                        return differs(format!("we changed {} rows, SQLite {}", what.0, what.1));
+                    summary.changed_in_all += our.in_all;
+                    let both = [our, their].map(|did| (did.changed, did.in_all));
+                    if both[0] != both[1] {
+                        let what = both.map(|(own, all)| format!("{own} ({all} in all)"));
+                        return differs(format!("we changed {} rows, SQLite {}", what[0], what[1]));
                     }
                 }
                 if our.changed > 0 && our.rowid != their.rowid && is_numbered(&connection, sql)? {
@@ -439,6 +499,11 @@ fn compare(
         }
         if own.in_transaction() == connection.is_autocommit() {
             return differs("only one of us is in a transaction".to_owned());
+        }
+        if sql.starts_with("DROP TABLE") {
+            // In SQLite `changes()` can be the rows that others referred to.
+            let none = "DELETE FROM log WHERE 0";
+            let _ = (ours(&mut own, none), theirs(&connection, none));
         }
         let known = tables(&connection).map_err(text)?;
         let rows = our_rows(&mut own, &known).map_err(text)?;
@@ -519,8 +584,10 @@ struct Writer {
     tables: Vec<(String, Vec<String>)>,
     /// What a foreign key can refer to, each with the types of the columns.
     keys: Vec<(Vec<String>, String)>,
-    /// Whether there are foreign keys.
+    /// Whether there are foreign keys or triggers.
     related: bool,
+    /// Whether there may be triggers.
+    triggers: bool,
     /// What made the tables and indexes, to make them again.
     made: Vec<String>,
 }
@@ -649,15 +716,15 @@ impl Writer {
             if sensible.is_empty() || self.rng.percent(30) {
                 sensible.extend(own_keys.iter().cloned());
             }
-            // Of the same types. Else SQLite can find the parent of a row, but not the
-            // row for the parent.
+            // Mostly of the same types.
+            let mixed = self.rng.percent(25);
             let mut sensible = sensible.iter().filter_map(|(kinds, parent)| {
                 let own = match kinds.as_slice() {
                     [one] => {
                         let mut pairs = types.iter().zip(["a", "b", "c", "d"]);
-                        pairs.find(|(kind, _)| *kind == one)?.1
+                        pairs.find(|(kind, _)| mixed || *kind == one)?.1
                     }
-                    both => types.starts_with(both).then_some("a, b")?,
+                    both => (mixed || types.starts_with(both)).then_some("a, b")?,
                 };
                 Some(format!("FOREIGN KEY ({own}) REFERENCES {parent}"))
             });
@@ -726,6 +793,85 @@ impl Writer {
         self.keys.extend(own_keys);
         self.made.extend(made.iter().cloned());
         made
+    }
+
+    /// A trigger, with what its rows can say in a table that logs them.
+    fn trigger(&mut self) -> String {
+        let (table, columns) = self.tables[self.rng.index(self.tables.len())].clone();
+        // What it does is seen, so the order of rows is too.
+        self.related = true;
+        let name = format!("r{}", self.rng.below(5));
+        let time = self.one(&["BEFORE ", "AFTER ", "AFTER ", ""]);
+        let (event, rows) = match self.rng.below(4) {
+            0 | 1 => ("INSERT".to_owned(), &["new"][..]),
+            2 => ("DELETE".to_owned(), &["old"][..]),
+            _ if self.rng.percent(30) => {
+                let of = columns[self.rng.index(columns.len())].clone();
+                (format!("UPDATE OF {of}"), &["old", "new"][..])
+            }
+            _ => ("UPDATE".to_owned(), &["old", "new"][..]),
+        };
+        let seen: Vec<_> = rows
+            .iter()
+            .flat_map(|row| columns.iter().map(move |column| format!("{row}.{column}")))
+            .collect();
+        let when = if self.rng.percent(35) {
+            let (one, two) = (self.seen(&seen), self.seen(&seen));
+            let compare = self.one(&["IS NOT", "=", "<", "IS"]);
+            format!(" WHEN {one} {compare} {two}")
+        } else {
+            String::new()
+        };
+        let there = self.one(&["", "", "IF NOT EXISTS "]);
+        let steps: Vec<_> = (0..1 + self.rng.below(3))
+            .map(|_| self.step(&name, &seen))
+            .collect();
+        format!(
+            "CREATE TRIGGER {there}{name} {time}{event} ON {table}{when} BEGIN {}; END",
+            steps.join("; ")
+        )
+    }
+
+    /// Mostly a value of a row that a trigger sees.
+    fn seen(&mut self, seen: &[String]) -> String {
+        if self.rng.percent(30) {
+            return self.value().to_owned();
+        }
+        let one = seen[self.rng.index(seen.len())].clone();
+        self.expression(&[one])
+    }
+
+    fn step(&mut self, name: &str, seen: &[String]) -> String {
+        let (table, columns) = self.tables[self.rng.index(self.tables.len())].clone();
+        let column = columns[self.rng.index(columns.len())].clone();
+        let (one, two) = (self.seen(seen), self.seen(seen));
+        // SQLite may go through an index here, and nothing can be said against it. So no
+        // condition that one is good for.
+        let filter = format!("WHERE +{column} = {two}");
+        let or = self.or();
+        match self.rng.below(16) {
+            0..=4 => format!("INSERT INTO log(what, x, y) VALUES ('{name}', {one}, {two})"),
+            5 => format!(
+                "INSERT INTO log(what, x, y) SELECT '{name}', changes(), count(*) FROM {table}"
+            ),
+            6 | 7 => {
+                let some = self.some(&columns);
+                let values: Vec<_> = some.iter().map(|_| self.seen(seen)).collect();
+                let list = some.join(", ");
+                format!(
+                    "INSERT{or} INTO {table}({list}) VALUES ({})",
+                    values.join(", ")
+                )
+            }
+            8..=10 => format!("UPDATE{or} {table} SET {column} = {one} {filter}"),
+            11 | 12 => format!("DELETE FROM {table} {filter}"),
+            13 => {
+                let how = self.one(&["ABORT", "FAIL", "ROLLBACK"]);
+                format!("SELECT RAISE({how}, 'stop ' || {one}) WHERE {one} = {two}")
+            }
+            14 => format!("SELECT CASE WHEN {one} < {two} THEN RAISE(IGNORE) END"),
+            _ => format!("SELECT {column}, {one} FROM {table}"),
+        }
     }
 
     /// The columns that this can be given for, mostly all.
@@ -877,7 +1023,9 @@ impl Writer {
         let (table, columns) = self.tables[self.rng.index(self.tables.len())].clone();
         let number = self.rng.below(4);
         let allowed = |own: &mut Self, what| if own.rng.percent(30) { what } else { "" };
-        match self.rng.below(12) {
+        match self.rng.below(15) {
+            12 | 13 if self.triggers => self.trigger(),
+            14 if self.triggers => format!("DROP TRIGGER r{number}"),
             0 | 1 => format!("DROP TABLE {table}"),
             2 => "DROP TABLE x".to_owned(),
             3 => format!("DROP INDEX {}{table}{number}", allowed(self, "IF EXISTS ")),
@@ -952,6 +1100,7 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
         tables: Vec::new(),
         keys: Vec::new(),
         related: false,
+        triggers: false,
         made: Vec::new(),
     };
     let mut made = writer.table("p", &[]);
@@ -964,11 +1113,33 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
     for _ in 0..12 {
         made.push(writer.insert());
     }
-    let statements = writer.statements(30);
+    let mut before = Vec::new();
+    if writer.rng.percent(50) {
+        writer.triggers = true;
+        made.push("CREATE TABLE log(n INTEGER PRIMARY KEY, what, x, y)".to_owned());
+        for _ in 0..1 + writer.rng.below(4) {
+            let trigger = writer.trigger();
+            writer.made.push(trigger.clone());
+            made.push(trigger);
+        }
+        if writer.rng.percent(40) {
+            before.push("PRAGMA recursive_triggers = ON".to_owned());
+        }
+    }
+    let mut statements = writer.statements(30);
+    statements.splice(0..0, before);
     let mut summary = Summary::default();
     let wrong = |error| format!("seed {seed}: {error}");
     let given = seed.is_multiple_of(2);
-    let found = compare(directory, &made, &statements, given, &mut summary).map_err(wrong)?;
+    let found = compare(
+        directory,
+        &made,
+        &statements,
+        given,
+        MOST_STEPS,
+        &mut summary,
+    )
+    .map_err(wrong)?;
     if let Some((count, what)) = found {
         let shorter = shrink(directory, made, statements, given, count, what);
         summary.findings.push(shorter);
@@ -988,9 +1159,16 @@ fn shrink(
     statements.truncate(count);
     // Another difference is as good, but not one that SQLite has with itself.
     let still = |made: &[String], statements: &[String]| {
-        compare(directory, made, statements, given, &mut Summary::default())
-            .ok()
-            .flatten()
+        compare(
+            directory,
+            made,
+            statements,
+            given,
+            MOST_STEPS,
+            &mut Summary::default(),
+        )
+        .ok()
+        .flatten()
     };
     for list in [true, false, true] {
         let mut place = if list { statements.len() } else { made.len() };
@@ -1037,7 +1215,7 @@ pub fn these(directory: &Path, script: &str) -> Result<Summary, String> {
         for given in [true, false] {
             let before = summary.statements;
             let (first, then) = (lines(made), lines(statements));
-            let found = compare(directory, &first, &then, given, &mut summary)?;
+            let found = compare(directory, &first, &then, given, None, &mut summary)?;
             let count = usize::try_from(summary.statements - before).map_err(text)?;
             let first = if given { 0 } else { first.len() };
             // Chosen ones must be compared to the end.
@@ -1077,6 +1255,7 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
             all.statements += found.statements;
             all.ran += found.ran;
             all.changed += found.changed;
+            all.changed_in_all += found.changed_in_all;
             all.refused += found.refused;
             all.returned += found.returned;
             all.unsupported += found.unsupported;
@@ -1100,12 +1279,14 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
 #[must_use]
 pub fn summarize(summary: &Summary) -> String {
     let mut text = format!(
-        "{} statements compared with SQLite, {} ran in both, changed {} rows and \
+        "{} statements compared with SQLite, {} ran in both, changed {} rows, {} with \
+         those of foreign keys and triggers, and \
          returned {}, {} broke a \
          constraint in both, {} not supported yet, {} set aside, {} differences.",
         summary.statements,
         summary.ran,
         summary.changed,
+        summary.changed_in_all,
         summary.returned,
         summary.refused,
         summary.unsupported,

@@ -69,7 +69,11 @@ fn a_file_goes_back_and_forth() {
     let changed = sqlite.execute("UPDATE person SET age = 37 WHERE name = 'Ada'", []);
     assert_eq!(changed.unwrap(), 1);
     sqlite
-        .execute_batch("CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, what)")
+        .execute_batch(
+            "CREATE TABLE log (id INTEGER PRIMARY KEY AUTOINCREMENT, what);
+             CREATE TRIGGER leaves AFTER DELETE ON person BEGIN
+                 INSERT INTO log (what) VALUES (old.name || ' left'); END",
+        )
         .unwrap();
     drop(sqlite);
 
@@ -80,13 +84,22 @@ fn a_file_goes_back_and_forth() {
     assert_eq!(rows.next().unwrap().unwrap().get::<&str>(0).unwrap(), "Ada");
     assert!(rows.next().unwrap().is_none());
     drop(rows);
-    conn.execute_script("INSERT INTO log (what) VALUES ('seen'); DROP INDEX by_age")
-        .unwrap();
+    conn.execute_script(
+        "INSERT INTO log (what) VALUES ('seen'); DROP INDEX by_age;
+         INSERT INTO person VALUES ('Eve', 1); DELETE FROM person WHERE name = 'Eve';
+         CREATE TRIGGER comes AFTER INSERT ON person BEGIN
+             INSERT INTO log (what) VALUES (new.name || ' came'); END",
+    )
+    .unwrap();
     assert!(db.close().unwrap());
 
     let sqlite = theirs();
     let one = |sql: &str| sqlite.query_row(sql, [], |row| row.get::<_, String>(0));
     assert_eq!(one("PRAGMA integrity_check").unwrap(), "ok");
-    let all = "SELECT group_concat(name || age) || (SELECT id || what FROM log) FROM person";
-    assert_eq!(one(all).unwrap(), "Ada37,Grace851seen");
+    let changed = sqlite.execute("INSERT INTO person VALUES ('Joan', 3)", []);
+    assert_eq!(changed.unwrap(), 1);
+    let all = "SELECT group_concat(name || age) FROM person";
+    assert_eq!(one(all).unwrap(), "Ada37,Grace85,Joan3");
+    let log = "SELECT group_concat(id || what) FROM log";
+    assert_eq!(one(log).unwrap(), "1seen,2Eve left,3Joan came");
 }

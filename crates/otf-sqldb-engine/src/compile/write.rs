@@ -4,16 +4,18 @@
 //! then change them, so they never meet a row they changed. What a query in the
 //! statement reads is read before anything changes too, if it is of a table that does.
 //!
-//! What foreign keys do to other rows is put in a queue for each, which is emptied
-//! after each row of the statement. So one that leads to itself is a loop and no
-//! recursion. A key that finds no parent is noted, and looked at again when the
+//! Each trigger is a program of its own, which is called with the old and the new row,
+//! and so is what a foreign key does to the rows that refer to one. They can call each
+//! other and themselves: the machine keeps those that wait, so that is no recursion
+//! here or there. A key that finds no parent is noted, and looked at again when the
 //! statement or the transaction ends, as it may have one by then.
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use otf_sqldb_format::PageNumber;
-use otf_sqldb_syntax::{Action, Binary, Conflict};
+use otf_sqldb_syntax::{Action, Binary, Conflict, TriggerTime};
 
 use super::{
     Compiler, Env, Inspection, Label, Output, Routine, RowsOf, Stored, Use, count, default,
@@ -22,12 +24,12 @@ use super::{
 use crate::affinity::Affinity;
 use crate::error::{Constraint, ConstraintKind, Result, Undoes};
 use crate::program::{
-    CursorId, Instruction as I, KeyOrder, Later, Part, Register, Shape, ShapeColumn,
+    CursorId, Instruction as I, KeyOrder, Later, Part, Register, SetOf, Shape, ShapeColumn,
 };
 use crate::resolve::replaces;
 use crate::resolved::{
-    ExprId, Field, Item, Join, Link, Resolved, Returning, Select, SourceId, SourceKind, TableExprs,
-    Unique, WriteId, WriteKind, collation, unknown_collation,
+    ExprId, Field, FiredId, Item, Join, Link, QueryId, Resolved, Returning, Select, SourceId,
+    SourceKind, Step, TableExprs, Unique, WriteId, WriteKind, collation, unknown_collation,
 };
 use crate::sort::SortOrder;
 use crate::table::{Table, folded, same_name};
@@ -36,10 +38,25 @@ use crate::value::{OwnedValue, PLAIN};
 /// Queries that a statement needs but nobody wrote.
 #[derive(Default)]
 pub(super) struct Scans {
-    /// Finds the rows that are updated or deleted.
-    rows: Select,
+    /// For each statement that writes, finds the rows it updates or deletes.
+    rows: Vec<Select>,
     /// For each foreign key, finds the rows that refer to one.
     children: Vec<Select>,
+    /// The tables that count their row numbers.
+    counting: Vec<Box<str>>,
+    /// The programs that are called, with their numbers.
+    called: RefCell<Numbers<Called>>,
+    /// The names of the triggers among them. One can have several programs.
+    triggers: RefCell<Numbers<Box<str>>>,
+}
+
+/// What a program that is called does.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Called {
+    Trigger(FiredId),
+    /// What the foreign key with this number does when a parent's row goes, or else
+    /// its key changes.
+    Key(usize, bool),
 }
 
 fn over(source: SourceId, on: Vec<ExprId>) -> Join {
@@ -63,8 +80,8 @@ impl Scans {
                 .map(|table| over(table.row, Vec::new())),
         );
         Self {
-            rows,
-            children: Vec::new(),
+            rows: vec![rows],
+            ..Self::default()
         }
     }
 
@@ -75,24 +92,34 @@ impl Scans {
             ..Select::default()
         });
         Self {
-            rows: Select::default(),
             children: children.collect(),
+            ..Self::default()
         }
     }
 
     pub(super) fn new(resolved: &Resolved) -> Self {
-        let mut rows = Select::default();
-        if let Some(write) = resolved.root_write.map(|id| resolved.write(id)) {
+        let mut counting: Vec<Box<str>> = Vec::new();
+        let rows = resolved.writes().iter().map(|write| {
+            let mut rows = Select::default();
             rows.from.push(over(write.target, Vec::new()));
             match &write.kind {
-                WriteKind::Insert { .. } => {}
+                WriteKind::Insert { .. } => {
+                    if let SourceKind::Table(table) = &resolved.source(write.target).kind
+                        && table.autoincrement
+                        && !counting.contains(&table.name)
+                    {
+                        counting.push(table.name.clone());
+                    }
+                }
                 WriteKind::Update { from, filter, .. } => {
                     rows.from.extend(from.iter().cloned());
                     rows.filter = *filter;
                 }
                 WriteKind::Delete { filter } => rows.filter = *filter,
             }
-        }
+            rows
+        });
+        let rows = rows.collect();
         let children = resolved.links.iter().map(|link| Select {
             from: vec![over(link.children, link.same.clone())],
             ..Select::default()
@@ -100,7 +127,46 @@ impl Scans {
         Self {
             rows,
             children: children.collect(),
+            counting,
+            ..Self::default()
         }
+    }
+
+    /// A program that is called, by its number.
+    pub(super) fn program(&self, number: usize) -> Option<Called> {
+        self.called.borrow().all.get(number).copied()
+    }
+
+    /// How many triggers there are.
+    pub(super) fn triggers(&self) -> u32 {
+        u32::try_from(self.triggers.borrow().all.len()).unwrap_or(u32::MAX)
+    }
+}
+
+/// Things that get a number when they are first asked for.
+struct Numbers<T> {
+    all: Vec<T>,
+    known: BTreeMap<T, u32>,
+}
+
+impl<T> Default for Numbers<T> {
+    fn default() -> Self {
+        Self {
+            all: Vec::new(),
+            known: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: Clone + Ord> Numbers<T> {
+    fn number(&mut self, own: T) -> Result<u32> {
+        if let Some(number) = self.known.get(&own) {
+            return Ok(*number);
+        }
+        let number = count(self.all.len())?;
+        self.all.push(own.clone());
+        self.known.insert(own, number);
+        Ok(number)
     }
 }
 
@@ -155,13 +221,14 @@ struct Entry {
 
 /// How rows that a statement gives are written.
 #[derive(Clone, Copy)]
-struct How {
+struct How<'a> {
     /// What `OR` says.
     conflict: Option<Conflict>,
+    /// The triggers it sets off, and those that rows it replaces do.
+    fired: &'a [FiredId],
+    replaced: &'a [FiredId],
     /// Where to go on with the next row.
     next: Label,
-    /// Whether rows count as changed.
-    counted: bool,
 }
 
 /// The routine that removes a row of a table: where it starts, where it expects the
@@ -209,43 +276,258 @@ fn acts(link: &Link, deletes: bool) -> bool {
 
 /// Whether it can leave a row whose parent is missing.
 fn can_break(link: &Link) -> bool {
-    let by = |deletes: bool, can: bool| can && action(link, deletes) == Action::NoAction;
+    let by = |deletes: bool, can: bool| {
+        can && (action(link, deletes) == Action::NoAction || can_fail(link, deletes))
+    };
     link.checked || by(true, link.deletes) || by(false, link.updates)
 }
 
+/// Whether a trigger can keep it from doing what it should.
+fn can_fail(link: &Link, deletes: bool) -> bool {
+    let fired = if deletes {
+        &link.on_delete
+    } else {
+        &link.on_update
+    };
+    acts(link, deletes) && !fired.is_empty()
+}
+
+/// Whether the columns of a foreign key take values as those of the parent do.
+fn alike(link: &Link) -> bool {
+    link.columns.iter().all(|(from, to)| {
+        let from = link.child.columns.get(*from);
+        let to = link.parent.columns.get(*to);
+        from.map(|own| own.affinity) == to.map(|own| own.affinity)
+    })
+}
+
 impl<'a> Compiler<'a> {
-    pub(super) fn write(&mut self, id: WriteId) -> Result<()> {
+    /// The statement itself.
+    pub(super) fn statement(&mut self, id: WriteId) -> Result<()> {
+        let resolved = self.resolved;
+        self.links()?;
+        self.program.sequences = count(self.scans.counting.len())?;
+        self.sequences(|root, table, sequence| I::SequenceRead {
+            root,
+            table,
+            sequence,
+        })?;
+        if let Some(Returning { row, columns, .. }) = &resolved.write(id).returning {
+            let store = count(self.program.stores.len())?;
+            self.program.stores.push(count(columns.len())?);
+            self.program.first = self.take(columns.len())?;
+            self.returning = Some((*row, columns, store));
+        }
+        self.write(id)?;
+        self.sequences(|root, table, sequence| I::SequenceWrite {
+            root,
+            table,
+            sequence,
+        })?;
+        self.check_keys()?;
+        let Some((_, _, store)) = self.returning else {
+            return Ok(());
+        };
+        let top = self.loop_over(store, self.program.first)?;
+        self.emit(I::Row)?;
+        self.over(top)
+    }
+
+    /// Notes the foreign keys that the statement looks after.
+    pub(super) fn links(&mut self) -> Result<()> {
+        for (place, link) in self.resolved.links.iter().enumerate() {
+            let width = link.columns.len();
+            let order = SortOrder::plain(otf_sqldb_format::Collation::Binary);
+            self.program.links.push(SetOf {
+                orders: vec![order; width].into(),
+                width: count(width)?,
+            });
+            if can_break(link) && link.deferred {
+                self.program.later.push(Later {
+                    link: count(place)?,
+                    child: link.child.name.clone(),
+                    key: link.key,
+                    parent: Arc::clone(&link.parent),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Does something for each table that counts its row numbers, the last first, as
+    /// SQLite does.
+    fn sequences(&mut self, does: impl Fn(PageNumber, u32, u32) -> I) -> Result<()> {
+        let scans = self.scans;
+        let Some(root) = self.resolved.sequence else {
+            return Ok(());
+        };
+        for (sequence, table) in scans.counting.iter().enumerate().rev() {
+            let name = self.constant(OwnedValue::text(table))?;
+            self.emit(does(root, name, count(sequence)?))?;
+        }
+        Ok(())
+    }
+
+    /// A program that is called.
+    pub(super) fn program_of(&mut self, own: Called) -> Result<()> {
+        self.program.writes = true;
+        match own {
+            Called::Trigger(id) => self.trigger(id),
+            Called::Key(link, deletes) => self.act(link, deletes),
+        }
+    }
+
+    /// The program of a trigger. It gets the old row and the new one, as far as there
+    /// are any, each with its number first.
+    fn trigger(&mut self, id: FiredId) -> Result<()> {
+        let resolved = self.resolved;
+        let fired = resolved.triggers().get(id.0 as usize);
+        let fired = fired.ok_or_else(|| internal("a trigger"))?;
+        let name = folded(&fired.trigger.name);
+        self.program.trigger = Some(self.scans.triggers.borrow_mut().number(name)?);
+        let mut env = Env::default();
+        for source in fired.old.iter().chain(&fired.new) {
+            let SourceKind::Fired(of) = &resolved.source(*source).kind else {
+                return Err(internal("the row of a trigger"));
+            };
+            let SourceKind::Table(table) = &resolved.source(*of).kind else {
+                return Err(unsupported("triggers of views, for now"));
+            };
+            let rowid = self.take(table.columns.len().saturating_add(1))?;
+            let list = count(self.program.lists.len())?;
+            self.program.lists.push(Vec::new());
+            let first = rowid.saturating_add(1);
+            env.stored
+                .insert(*source, RowsOf::Registers { first, list });
+            env.columns.insert((*source, None), rowid);
+        }
+        self.program.arguments = self.next;
+        // Nothing is further out than the rows.
+        self.envs = vec![env];
+        let mut queries = resolved
+            .within(fired.when.into_iter().collect(), Vec::new())
+            .queries;
+        for step in &fired.steps {
+            queries.extend(match step {
+                Step::Query(query) => resolved.within(Vec::new(), vec![*query]).queries,
+                Step::Write(write) => resolved.within_write(*write, true).queries,
+            });
+        }
+        self.keep_results(queries)?;
+        let end = self.label()?;
+        if let Some(when) = fired.when {
+            let value = self.take(1)?;
+            self.value(when, value)?;
+            self.emit(I::JumpUnless { value, at: end })?;
+        }
+        for step in &fired.steps {
+            match step {
+                Step::Query(query) => self.step_query(*query)?,
+                Step::Write(write) => {
+                    self.write(*write)?;
+                    self.emit(I::Counted)?;
+                }
+            }
+        }
+        self.here(end)
+    }
+
+    fn step_query(&mut self, query: QueryId) -> Result<()> {
+        self.query(query, super::Sink::Nowhere)
+    }
+
+    /// `RAISE`
+    pub(super) fn raise(
+        &mut self,
+        conflict: Conflict,
+        message: Option<ExprId>,
+        to: Register,
+    ) -> Result<()> {
+        let Some(message) = message.filter(|_| conflict != Conflict::Ignore) else {
+            return self.emit(I::Leave);
+        };
+        let mut steps = vec![super::Work::Value {
+            expr: message,
+            row: None,
+            to,
+        }];
+        if conflict == Conflict::Fail
+            && let Some(at) = self.checks()?
+        {
+            steps.push(super::Work::Emit(I::Enter { at }));
+        }
+        steps.push(super::Work::Emit(I::Raise {
+            message: to,
+            undoes: undoes(conflict),
+        }));
+        self.plan(steps);
+        Ok(())
+    }
+
+    /// Runs the triggers of a kind, with the rows they are about.
+    fn fire(
+        &mut self,
+        target: &Target<'a>,
+        fired: &[FiredId],
+        time: TriggerTime,
+        rows: [Option<New>; 2],
+        leave: Label,
+    ) -> Result<()> {
+        let mut given = None;
+        for id in fired {
+            if !self.fires(&[*id], time)? {
+                continue;
+            }
+            let first = match given {
+                Some(first) => first,
+                None => {
+                    let width = target.table.columns.len();
+                    let there = rows.iter().flatten().count();
+                    let first = self.take(width.saturating_add(1).saturating_mul(there))?;
+                    let mut to = first;
+                    for row in rows.into_iter().flatten() {
+                        match row.rowid {
+                            Some(from) => self.emit(I::Copy { from, to })?,
+                            None => {
+                                let constant = self.constant(OwnedValue::Null)?;
+                                self.emit(I::Constant { constant, to })?;
+                            }
+                        }
+                        to = to.saturating_add(1);
+                        self.copy_row(row.first, to, width)?;
+                        to = to.saturating_add(count(width)?);
+                    }
+                    *given.insert(first)
+                }
+            };
+            self.run_program(Called::Trigger(*id), first, leave)?;
+        }
+        Ok(())
+    }
+
+    fn run_program(&mut self, own: Called, first: Register, at: Label) -> Result<()> {
+        let program = self.scans.called.borrow_mut().number(own)?;
+        self.emit(I::Run { program, first, at })
+    }
+
+    /// `INSERT`, `UPDATE` or `DELETE`, in the statement or a trigger.
+    fn write(&mut self, id: WriteId) -> Result<()> {
         let resolved = self.resolved;
         let write = resolved.write(id);
         let SourceKind::Table(table) = &resolved.source(write.target).kind else {
             return Err(unsupported("writing to views, for now"));
         };
-        if !write.triggers.is_empty() {
-            return Err(unsupported("triggers, for now"));
-        }
         self.program.writes = true;
         let target = self.target(table)?;
-        if let Some(Returning { row, columns, .. }) = &write.returning {
-            let store = count(self.program.stores.len())?;
-            self.program.stores.push(count(columns.len())?);
-            self.program.columns = resolved.names().to_vec();
-            self.program.first = self.take(columns.len())?;
-            self.returning = Some((*row, columns, store));
-        }
-        for (place, link) in resolved.links.iter().enumerate() {
-            if can_break(link) {
-                let set = self.plain_set(link.columns.len())?;
-                self.pending.insert(place, set);
-                if link.deferred {
-                    self.program.later.push(Later {
-                        set,
-                        child: link.child.name.clone(),
-                        key: link.key,
-                        parent: Arc::clone(&link.parent),
-                    });
-                }
-            }
-        }
+        let scans = self.scans;
+        let select = scans.rows.get(id.0 as usize);
+        let select = select.ok_or_else(|| internal("a statement that writes"))?;
+        let how = |next| How {
+            conflict: write.conflict,
+            fired: &write.triggers,
+            replaced: &write.replaced,
+            next,
+        };
         match &write.kind {
             WriteKind::Insert {
                 fields,
@@ -256,18 +538,19 @@ impl<'a> Compiler<'a> {
                 if !upserts.is_empty() {
                     return Err(unsupported("ON CONFLICT … DO, for now"));
                 }
-                self.insert(&target, write.target, fields, *rows, write.conflict)?;
+                // What sets off triggers must not be read while they run.
+                let kept = !write.triggers.is_empty()
+                    || !write.replaced.is_empty()
+                    || self.reads_what_it_writes(id, table);
+                let next = self.label()?;
+                self.insert(&target, fields, rows.map(|rows| (rows, kept)), how(next))
             }
             WriteKind::Update { set, from, .. } => {
-                let how = |next| How {
-                    conflict: write.conflict,
-                    next,
-                    counted: true,
-                };
-                let before = !from.is_empty() || self.reads_what_it_writes(write.target, table);
+                let before = !from.is_empty() || self.reads_what_it_writes(id, table);
                 let widths: Vec<_> = set.iter().map(|set| resolved.width(set.value)).collect();
                 let values = if before { widths.iter().sum() } else { 0 };
-                let (row, top) = self.find_rows(&target, write.target, values, |own, mut to| {
+                let own = (write.target, select);
+                let (row, top) = self.find_rows(&target, own, values, |own, mut to| {
                     if before {
                         for (set, width) in set.iter().zip(&widths) {
                             own.value(set.value, to)?;
@@ -294,11 +577,13 @@ impl<'a> Compiler<'a> {
                     to = to.saturating_add(count(*width)?);
                 }
                 self.update(&target, env, row, &given, how(top))?;
-                self.over(top)?;
+                self.over(top)
             }
             WriteKind::Delete { filter } => {
-                let all = filter.is_none() && write.returning.is_none();
-                if all && !resolved.links.iter().any(|link| link.deletes) {
+                let all =
+                    filter.is_none() && write.returning.is_none() && write.triggers.is_empty();
+                let referred = |link: &Link| link.deletes && link.parent.name == table.name;
+                if all && !resolved.links.iter().any(referred) {
                     for index in target.indexes() {
                         let root = target.table.indexes.get(index).and_then(|index| index.root);
                         let root = root.ok_or_else(|| internal("an index that is not stored"))?;
@@ -312,31 +597,33 @@ impl<'a> Compiler<'a> {
                         counted: true,
                     });
                 }
-                let (row, top) = self.find_rows(&target, write.target, 0, |_, _| Ok(()))?;
-                let old = match self.returning {
-                    Some(_) => Some(self.old_row(&target, row, top)?),
-                    None => None,
-                };
-                let found = self.remove(&target, row)?;
-                self.emit(I::JumpUnless {
-                    value: found,
-                    at: top,
-                })?;
-                self.emit(I::Changed { inserted: None })?;
-                self.drain()?;
-                if let Some(old) = old {
-                    self.show(old)?;
-                }
-                self.over(top)?;
+                let own = (write.target, select);
+                let (row, top) = self.find_rows(&target, own, 0, |_, _| Ok(()))?;
+                self.delete(&target, row, how(top))?;
+                self.over(top)
             }
         }
-        self.check_keys()?;
-        let Some((_, _, store)) = self.returning else {
-            return Ok(());
+    }
+
+    /// Deletes the row at a place, and all that comes with that. Goes on with the next
+    /// if it is not there, or a trigger lets it stay.
+    fn delete(&mut self, target: &Target<'a>, row: Register, how: How<'a>) -> Result<()> {
+        let old = match (self.returning, how.fired) {
+            (None, []) => None,
+            _ => Some(self.old_row(target, row, how.next)?),
         };
-        let top = self.loop_over(store, self.program.first)?;
-        self.emit(I::Row)?;
-        self.over(top)
+        let rows = [old, None];
+        self.fire(target, how.fired, TriggerTime::Before, rows, how.next)?;
+        let found = self.remove(target, row)?;
+        self.emit(I::JumpUnless {
+            value: found,
+            at: how.next,
+        })?;
+        self.emit(I::Changed { inserted: None })?;
+        if let Some(old) = old {
+            self.show(old)?;
+        }
+        self.fire(target, how.fired, TriggerTime::After, rows, how.next)
     }
 
     /// Keeps what `RETURNING` shows of a row, which was just written or removed. What
@@ -368,10 +655,17 @@ impl<'a> Compiler<'a> {
             first: self.take(target.table.columns.len())?,
             env,
         };
-        for (column, to) in (0..target.table.columns.len()).zip(old.first..) {
-            self.in_env(env, |own| own.column((target.own.row, column), None, to))?;
-        }
+        self.read_row(target, old)?;
         Ok(old)
+    }
+
+    fn read_row(&mut self, target: &Target<'a>, row: New) -> Result<()> {
+        for (column, to) in (0..target.table.columns.len()).zip(row.first..) {
+            self.in_env(row.env, |own| {
+                own.column((target.own.row, column), None, to)
+            })?;
+        }
+        Ok(())
     }
 
     /// Checks one foreign key, whose values are parameters.
@@ -398,7 +692,8 @@ impl<'a> Compiler<'a> {
         self.nest();
         let done = self.label()?;
         let scans = self.scans;
-        let opened = self.open(&scans.rows, &[], &mut Output::none(done), done)?;
+        let rows = scans.rows.first().ok_or_else(|| internal("a table"))?;
+        let opened = self.open(rows, &[], &mut Output::none(done), done)?;
         let entries = self.entries(&target, self.env, &[index])?;
         let row = self.take(target.width())?;
         self.place_of(&target, own.row, row)?;
@@ -409,8 +704,9 @@ impl<'a> Compiler<'a> {
         };
         let how = How {
             conflict: None,
+            fired: &[],
+            replaced: &[],
             next: opened.next,
-            counted: false,
         };
         // The row is not new, so only the index is looked at.
         self.check_unique(&target, new, &entries, Some((row, false)), how)?;
@@ -450,7 +746,8 @@ impl<'a> Compiler<'a> {
         self.nest();
         let done = self.label()?;
         let scans = self.scans;
-        let opened = self.open(&scans.rows, &[], &mut Output::none(done), done)?;
+        let rows = scans.rows.first().ok_or_else(|| internal("a table"))?;
+        let opened = self.open(rows, &[], &mut Output::none(done), done)?;
         let row = own.row;
         let RowsOf::Table(stored) = self.rows_of(row, None)?.2 else {
             return Err(internal("a table"));
@@ -591,9 +888,9 @@ impl<'a> Compiler<'a> {
 
     /// Fails if rows refer to this key and it is not there. Otherwise it jumps.
     fn must_have_parent(&mut self, link: usize, key: Register, right: Label) -> Result<()> {
+        let key = self.as_parent(link, key)?;
         if !self.link(link)?.orphan {
-            let converted = self.as_parent(link, key)?;
-            self.has_parent(link, converted, right)?;
+            self.has_parent(link, key, right)?;
         }
         let there = self.has_children(link, key)?;
         self.emit(I::JumpUnless {
@@ -642,35 +939,21 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Whether a query of the statement reads a table that it changes.
-    fn reads_what_it_writes(&self, target: SourceId, table: &Table) -> bool {
+    /// Whether a query of a statement reads a table that it changes, itself or through
+    /// foreign keys. What `RETURNING` reads comes after the row is written.
+    fn reads_what_it_writes(&self, id: WriteId, table: &Table) -> bool {
         let resolved = self.resolved;
-        let links = || resolved.links.iter();
         let changed = |name: &str| {
             let through = |link: &Link| {
                 (acts(link, true) || acts(link, false)) && link.child.name.as_ref() == name
             };
-            same_name(name, &table.name) || links().any(through)
+            same_name(name, &table.name) || resolved.links.iter().any(through)
         };
-        // What `RETURNING` reads comes after the row is written.
-        let shown = |id: SourceId| {
-            let mut all = resolved
-                .writes()
-                .iter()
-                .filter_map(|own| own.returning.as_ref());
-            all.any(|own| (own.row..own.end).contains(&id))
-        };
-        let mut own: BTreeSet<_> = resolved.tables.iter().map(|table| table.row).collect();
-        own.insert(target);
-        own.extend(links().flat_map(|link| [link.children, link.of]));
-        (0..)
-            .map(SourceId)
-            .zip(&resolved.sources)
-            .any(|(id, source)| {
-                matches!(&source.kind, SourceKind::Table(table) if changed(&table.name))
-                    && !own.contains(&id)
-                    && !shown(id)
-            })
+        let met = resolved.within_write(id, false);
+        met.sources.iter().any(|source| {
+            let kind = &resolved.source(*source).kind;
+            matches!(kind, SourceKind::Table(table) if changed(&table.name))
+        })
     }
 
     /// Does something where names mean what they do there.
@@ -702,7 +985,7 @@ impl<'a> Compiler<'a> {
     fn find_rows(
         &mut self,
         target: &Target<'a>,
-        source: SourceId,
+        (source, select): (SourceId, &'a Select),
         values: usize,
         also: impl FnOnce(&mut Self, Register) -> Result<()>,
     ) -> Result<(Register, Label)> {
@@ -713,10 +996,9 @@ impl<'a> Compiler<'a> {
         let outside = self.env;
         self.nest();
         let done = self.label()?;
-        let scans = self.scans;
-        let several = scans.rows.from.len() > 1;
+        let several = select.from.len() > 1;
         let mut out = Output::none(done);
-        let opened = self.open(&scans.rows, &[], &mut out, done)?;
+        let opened = self.open(select, &[], &mut out, done)?;
         self.place_of(target, source, row)?;
         if several {
             // The first row that fits decides.
@@ -935,7 +1217,7 @@ impl<'a> Compiler<'a> {
         target: &Target<'a>,
         new: New,
         changed: Option<&BTreeSet<usize>>,
-        how: How,
+        how: How<'a>,
     ) -> Result<()> {
         let table = target.table;
         let values = target.own.values.as_ref();
@@ -1076,7 +1358,7 @@ impl<'a> Compiler<'a> {
         new: New,
         entries: &[Entry],
         old: Option<(Register, bool)>,
-        how: How,
+        how: How<'a>,
     ) -> Result<bool> {
         let table = target.table;
         let of = |index: usize| table.indexes.get(index);
@@ -1146,9 +1428,20 @@ impl<'a> Compiler<'a> {
             match how.conflict.or(own).unwrap_or(Conflict::Abort) {
                 Conflict::Ignore => self.emit(I::Jump { at: how.next })?,
                 Conflict::Replace => {
-                    self.remove(target, row)?;
-                    // Its foreign keys act before anything else is looked at.
-                    self.drain()?;
+                    // Its foreign keys and triggers act before anything else is looked
+                    // at.
+                    if how.replaced.is_empty() {
+                        self.remove(target, row)?;
+                    } else {
+                        let old = [Some(self.old_row(target, row, free)?), None];
+                        self.fire(target, how.replaced, TriggerTime::Before, old, free)?;
+                        let found = self.remove(target, row)?;
+                        self.emit(I::JumpUnless {
+                            value: found,
+                            at: free,
+                        })?;
+                        self.fire(target, how.replaced, TriggerTime::After, old, free)?;
+                    }
                     replaced = true;
                 }
                 conflict => {
@@ -1319,33 +1612,21 @@ impl<'a> Compiler<'a> {
     fn insert(
         &mut self,
         target: &Target<'a>,
-        source: SourceId,
         fields: &[Option<Field>],
-        rows: Option<crate::resolved::QueryId>,
-        conflict: Option<Conflict>,
+        rows: Option<(QueryId, bool)>,
+        how: How<'a>,
     ) -> Result<()> {
         let table = target.table;
-        let sequence = match self.resolved.sequence.filter(|_| table.autoincrement) {
-            Some(root) => {
-                let name = self.constant(OwnedValue::text(&table.name))?;
-                let (value, row) = (self.take(1)?, self.take(1)?);
-                self.emit(I::SequenceRead {
-                    root,
-                    table: name,
-                    to: value,
-                    row,
-                })?;
-                Some((root, name, value, row))
-            }
-            None => None,
-        };
+        let mut counting = self.scans.counting.iter();
+        let sequence = counting.position(|own| *own == table.name);
+        let sequence = sequence.map(count).transpose()?;
         // `DEFAULT VALUES` gives nothing.
         let fields = if rows.is_some() { fields } else { &[] };
         let given = self.take(fields.len())?;
-        let (top, next, done) = (self.label()?, self.label()?, self.label()?);
+        let (top, next, done) = (self.label()?, how.next, self.label()?);
         match rows {
             None => {}
-            Some(query) if self.reads_what_it_writes(source, table) => {
+            Some((query, true)) => {
                 let called = self.routine(query, Use::Store)?;
                 self.emit(I::Enter { at: called.label })?;
                 let place = self.take(1)?;
@@ -1361,7 +1642,7 @@ impl<'a> Compiler<'a> {
                     at: done,
                 })?;
             }
-            Some(query) => {
+            Some((query, false)) => {
                 let (routine, ended) = (self.take(1)?, self.take(1)?);
                 let start = self.coroutine(query, given, routine, ended)?;
                 self.emit(I::Start { routine, at: start })?;
@@ -1384,33 +1665,31 @@ impl<'a> Compiler<'a> {
         let new = self.new_row(target)?;
         let numbered = find(Field::Rowid).transpose()?;
         if let Some(rowid) = new.rowid {
-            let ready = self.label()?;
-            if let Some(from) = numbered {
-                let none = self.label()?;
-                self.emit(I::Copy { from, to: rowid })?;
-                self.emit(I::JumpIfNull {
-                    value: rowid,
-                    at: none,
-                })?;
-                self.emit(I::WholeNumber { value: rowid })?;
-                self.emit(I::Jump { at: ready })?;
-                self.here(none)?;
+            let none = self.label()?;
+            match numbered {
+                Some(from) => {
+                    self.emit(I::Copy { from, to: rowid })?;
+                    self.emit(I::JumpIfNull {
+                        value: rowid,
+                        at: none,
+                    })?;
+                    self.emit(I::WholeNumber { value: rowid })?;
+                }
+                None => {
+                    let constant = self.constant(OwnedValue::Null)?;
+                    self.emit(I::Constant {
+                        constant,
+                        to: rowid,
+                    })?;
+                }
             }
-            self.emit(I::NewRow {
-                root: target.root,
-                least: sequence.map(|(_, _, value, _)| value),
-                to: rowid,
-            })?;
-            self.here(ready)?;
-            if let Some((_, _, value, _)) = sequence {
-                self.emit(I::Raise { value, by: rowid })?;
-            }
+            self.here(none)?;
         }
         let values = target.own.values.as_ref();
         let values = values.ok_or_else(|| internal("the values of a table"))?;
         for (column, to) in (0..table.columns.len()).zip(new.first..) {
-            if let (true, Some(from)) = (table.rowid_column == Some(column), new.rowid) {
-                self.emit(I::Copy { from, to })?;
+            if table.rowid_column == Some(column) && new.rowid.is_some() {
+                // Once it is known.
             } else if let Some(from) = find(Field::Column(column)).transpose()? {
                 self.emit(I::Copy { from, to })?;
             } else if let Some(default) = values.defaults.get(column).copied().flatten() {
@@ -1420,15 +1699,53 @@ impl<'a> Compiler<'a> {
                 self.emit(I::Constant { constant, to })?;
             }
         }
-        let how = How {
-            conflict,
-            next,
-            counted: true,
-        };
+        if self.fires(how.fired, TriggerTime::Before)? {
+            // They see the row as it is to be, but no number that is yet to be found.
+            let seen = self.new_row(target)?;
+            self.copy_row(new.first, seen.first, table.columns.len())?;
+            if let (Some(from), Some(to)) = (new.rowid, seen.rowid) {
+                let (none, ready) = (self.label()?, self.label()?);
+                self.emit(I::Copy { from, to })?;
+                self.emit(I::JumpIfNull {
+                    value: from,
+                    at: none,
+                })?;
+                self.emit(I::Jump { at: ready })?;
+                self.here(none)?;
+                self.emit(I::Integer { value: -1, to })?;
+                self.here(ready)?;
+            }
+            self.number_row(target, seen)?;
+            self.conform(target, seen)?;
+            let rows = [None, Some(seen)];
+            self.fire(target, how.fired, TriggerTime::Before, rows, next)?;
+        }
+        if let Some(rowid) = new.rowid {
+            let (none, ready) = (self.label()?, self.label()?);
+            self.emit(I::JumpIfNull {
+                value: rowid,
+                at: none,
+            })?;
+            self.emit(I::Jump { at: ready })?;
+            self.here(none)?;
+            self.emit(I::NewRow {
+                root: target.root,
+                sequence,
+                to: rowid,
+            })?;
+            self.here(ready)?;
+            if let Some(sequence) = sequence {
+                self.emit(I::SequenceUsed {
+                    sequence,
+                    by: rowid,
+                })?;
+            }
+        }
+        self.number_row(target, new)?;
         self.check_row(target, new, None, how)?;
         let entries = self.entries(target, new.env, &target.indexes())?;
         let replaced = self.check_unique(target, new, &entries, None, how)?;
-        if replaced && self.affects_itself(target) {
+        if replaced && self.affects_itself(target, how) {
             // What was free may be taken now.
             let how = How {
                 conflict: Some(Conflict::Abort),
@@ -1442,28 +1759,46 @@ impl<'a> Compiler<'a> {
             inserted: new.rowid,
         })?;
         self.show(new)?;
+        let written = [None, Some(new)];
+        self.fire(target, how.fired, TriggerTime::After, written, next)?;
         self.here(next)?;
         if rows.is_some() {
             self.emit(I::Jump { at: top })?;
         }
-        self.here(done)?;
-        if let Some((root, name, value, row)) = sequence {
-            self.emit(I::SequenceWrite {
-                root,
-                table: name,
-                value,
-                row,
-            })?;
+        self.here(done)
+    }
+
+    /// Whether some of the triggers run at this time.
+    fn fires(&self, fired: &[FiredId], time: TriggerTime) -> Result<bool> {
+        for id in fired {
+            let own = self.resolved.triggers().get(id.0 as usize);
+            let own = own.ok_or_else(|| internal("a trigger"))?;
+            if own.trigger.create.time.unwrap_or(TriggerTime::Before) == time {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Lets the column that names the row number show it.
+    fn number_row(&mut self, target: &Target<'a>, new: New) -> Result<()> {
+        if let (Some(column), Some(from)) = (target.table.rowid_column, new.rowid) {
+            let to = new.first.saturating_add(count(column)?);
+            self.emit(I::Copy { from, to })?;
         }
         Ok(())
     }
 
-    /// Whether a foreign key can change rows of a table when others of it go.
-    fn affects_itself(&self, target: &Target<'a>) -> bool {
+    /// Whether rows of a table can change when others of it are replaced, by a foreign
+    /// key or a trigger.
+    fn affects_itself(&self, target: &Target<'a>, how: How<'a>) -> bool {
         let mut links = self.resolved.links.iter();
-        links.any(|link| {
-            (acts(link, true) || acts(link, false)) && link.child.name == target.table.name
-        })
+        !how.replaced.is_empty()
+            || links.any(|link| {
+                let own = link.child.name == target.table.name;
+                let more = !link.on_delete.is_empty() || !link.on_update.is_empty();
+                (acts(link, true) || acts(link, false)) && (own || more)
+            })
     }
 
     /// Changes the row at `row`, which a cursor is on, to have the given values.
@@ -1473,7 +1808,7 @@ impl<'a> Compiler<'a> {
         env: usize,
         row: Register,
         given: &[(Field, Register)],
-        how: How,
+        how: How<'a>,
     ) -> Result<()> {
         let table = target.table;
         let mut changed = BTreeSet::new();
@@ -1509,11 +1844,39 @@ impl<'a> Compiler<'a> {
                 self.in_env(env, |own| own.column((target.own.row, column), None, to))?;
             }
         }
+        let old = match how.fired {
+            [] => None,
+            _ => {
+                let old = New {
+                    rowid: target.key.is_none().then_some(row),
+                    first: self.take(table.columns.len())?,
+                    env,
+                };
+                self.read_row(target, old)?;
+                Some(old)
+            }
+        };
+        let env = if self.fires(how.fired, TriggerTime::Before)? {
+            self.conform(target, new)?;
+            let rows = [old, Some(new)];
+            self.fire(target, how.fired, TriggerTime::Before, rows, how.next)?;
+            // They can have changed the row, or removed it.
+            let (_, env) = self.opened(target, &[], row, how.next)?;
+            for (column, to) in (0..table.columns.len()).zip(new.first..) {
+                let numbered = table.rowid_column == Some(column) && new.rowid.is_some();
+                if !numbered && find(Field::Column(column)).is_none() {
+                    self.in_env(env, |own| own.column((target.own.row, column), None, to))?;
+                }
+            }
+            env
+        } else {
+            env
+        };
         let mut indexes = target.indexes();
         let exprs = target.own.indexes.as_ref();
         // Rows that are replaced can change this one through a foreign key. Then all of
         // it is written, and what was there is only known after that.
-        let unsure = replaces(table, how.conflict) && self.affects_itself(target);
+        let unsure = replaces(table, how.conflict) && self.affects_itself(target, how);
         indexes.retain(|index| {
             let own = exprs.and_then(|indexes| indexes.get(*index));
             moves
@@ -1527,14 +1890,14 @@ impl<'a> Compiler<'a> {
         let mut keys = self.old_keys(target, env, Some(&changed))?;
         self.check_row(target, new, Some(&changed), how)?;
         let entries = self.entries(target, new.env, &indexes)?;
-        let old = Some((row, moves));
-        self.check_unique(target, new, &entries, old, how)?;
+        let place = Some((row, moves));
+        self.check_unique(target, new, &entries, place, how)?;
         if unsure {
             let again = How {
                 conflict: Some(Conflict::Abort),
                 ..how
             };
-            self.check_unique(target, new, &entries, old, again)?;
+            self.check_unique(target, new, &entries, place, again)?;
             let (_, env) = self.opened(target, &[], row, how.next)?;
             before = self.entries(target, env, &indexes)?;
             keys = self.old_keys(target, env, None)?;
@@ -1556,13 +1919,10 @@ impl<'a> Compiler<'a> {
         }
         let changed = (!unsure).then_some(&changed);
         self.has_new_keys(target, new, changed)?;
-        if how.counted {
-            self.emit(I::Changed { inserted: None })?;
-            // In the queue itself the next one comes anyway.
-            self.drain()?;
-            self.show(new)?;
-        }
-        Ok(())
+        self.emit(I::Changed { inserted: None })?;
+        self.show(new)?;
+        let rows = [old, Some(new)];
+        self.fire(target, how.fired, TriggerTime::After, rows, how.next)
     }
 
     fn remove_at(&mut self, target: &Target<'a>, row: Register) -> Result<()> {
@@ -1684,25 +2044,7 @@ impl<'a> Compiler<'a> {
             self.emit(I::JumpIfNull { value, at: nothing })?;
         }
         if !deletes {
-            let how = link.columns.iter().map(|(_, column)| {
-                let own = link.parent.columns.get(*column);
-                let name = own.and_then(|own| own.collation.as_deref());
-                crate::resolved::Comparison {
-                    collation: name.and_then(collation).unwrap_or_default(),
-                    ..PLAIN
-                }
-            });
-            let how = how.collect();
-            let comparison = count(self.program.comparisons.len())?;
-            self.program.comparisons.push(how);
-            let same = self.take(1)?;
-            self.emit(I::CompareRows {
-                operator: Binary::Is,
-                how: comparison,
-                left: old,
-                right: old.saturating_add(count(width)?),
-                to: same,
-            })?;
+            let same = self.same_key(place, old, old.saturating_add(count(width)?))?;
             self.emit(I::JumpIf {
                 value: same,
                 at: nothing,
@@ -1715,30 +2057,34 @@ impl<'a> Compiler<'a> {
                     value: there,
                     at: nothing,
                 })?;
-                match self.pending.get(&place).copied() {
-                    Some(set) if action(link, deletes) == Action::NoAction => {
-                        self.emit(I::SetAdd { set, first: old })?;
-                    }
-                    _ => self.key_failure()?,
+                if action(link, deletes) == Action::NoAction {
+                    self.emit(I::NoteKey {
+                        link: count(place)?,
+                        first: old,
+                    })?;
+                } else {
+                    self.key_failure()?;
                 }
             }
+            // Only an update that puts back what an action changed comes here.
+            _ if !acts(link, deletes) => {}
             _ => {
-                let set = self.queue(place, deletes)?;
-                self.emit(I::SetAdd { set, first: old })?;
+                if can_fail(link, deletes) {
+                    // It may leave a row alone, or stop before it is done.
+                    let there = self.has_children(place, old)?;
+                    self.emit(I::JumpUnless {
+                        value: there,
+                        at: nothing,
+                    })?;
+                    self.emit(I::NoteKey {
+                        link: count(place)?,
+                        first: old,
+                    })?;
+                }
+                self.run_program(Called::Key(place, deletes), old, nothing)?;
             }
         }
         self.here(nothing)
-    }
-
-    /// The set of the keys that are gone, for which something is still to be done.
-    fn queue(&mut self, link: usize, deletes: bool) -> Result<u32> {
-        if let Some(set) = self.queues.get(&(link, deletes)) {
-            return Ok(*set);
-        }
-        let width = self.link(link)?.columns.len();
-        let set = self.plain_set(width.saturating_mul(if deletes { 1 } else { 2 }))?;
-        self.queues.insert((link, deletes), set);
-        Ok(set)
     }
 
     /// Says in the register returned whether rows refer to a key.
@@ -1792,10 +2138,61 @@ impl<'a> Compiler<'a> {
             let done = own.label()?;
             let mut out = Output::none(done);
             let opened = own.open(select, &[], &mut out, done)?;
+            own.is_child(place, row, opened.next)?;
             act(own, done)?;
             own.end(opened)?;
             own.here(done)
         })
+    }
+
+    /// Goes on with the next row if this one does not refer to the key. That is found
+    /// with the types of both columns, but the parent alone says what is equal: 1.0 is
+    /// '1' for a column of reals, and no key of that in one without a type.
+    fn is_child(&mut self, place: usize, row: Register, next: Label) -> Result<()> {
+        let link = self.link(place)?;
+        if alike(link) {
+            return Ok(());
+        }
+        let width = link.columns.len();
+        let (key, own) = (self.take(width)?, self.take(width)?);
+        for (((from, to), key), own) in link.columns.iter().zip(key..).zip(own..) {
+            self.emit(I::Copy {
+                from: row.saturating_add(count(*to)?),
+                to: key,
+            })?;
+            self.column((link.children, *from), None, own)?;
+        }
+        let own = self.as_parent(place, own)?;
+        let same = self.same_key(place, key, own)?;
+        self.emit(I::JumpUnless {
+            value: same,
+            at: next,
+        })
+    }
+
+    /// Says in the register returned whether two keys are equal for the parent.
+    fn same_key(&mut self, place: usize, left: Register, right: Register) -> Result<Register> {
+        let link = self.link(place)?;
+        let how = link.columns.iter().map(|(_, column)| {
+            let own = link.parent.columns.get(*column);
+            let name = own.and_then(|own| own.collation.as_deref());
+            crate::resolved::Comparison {
+                collation: name.and_then(collation).unwrap_or_default(),
+                ..PLAIN
+            }
+        });
+        let how = how.collect();
+        let comparison = count(self.program.comparisons.len())?;
+        self.program.comparisons.push(how);
+        let same = self.take(1)?;
+        self.emit(I::CompareRows {
+            operator: Binary::Is,
+            how: comparison,
+            left,
+            right,
+            to: same,
+        })?;
+        Ok(same)
     }
 
     /// Writes the routine of [`Children`].
@@ -1822,7 +2219,12 @@ impl<'a> Compiler<'a> {
         for (((_, column), from), to) in link.columns.iter().zip(key..).zip(converted..) {
             self.emit(I::Copy { from, to })?;
             let column = link.parent.columns.get(*column);
-            let affinity = column.map_or(Affinity::Blob, |column| column.affinity);
+            let affinity = match column.map(|column| column.affinity) {
+                None => Affinity::Blob,
+                // An integer that no real number is equal to stays what it is.
+                Some(Affinity::Real) => Affinity::Numeric,
+                Some(affinity) => affinity,
+            };
             if affinity != Affinity::Blob {
                 self.emit(I::Convert {
                     value: to,
@@ -1898,78 +2300,51 @@ impl<'a> Compiler<'a> {
             }
             let converted = self.as_parent(place, key)?;
             self.has_parent(place, converted, fine)?;
-            let set = self.pending.get(&place).copied();
-            let set = set.ok_or_else(|| internal("a foreign key"))?;
-            self.emit(I::SetAdd { set, first: key })?;
+            self.emit(I::NoteKey {
+                link: count(place)?,
+                first: key,
+            })?;
             self.here(fine)?;
         }
         Ok(())
     }
 
-    /// Does what is in the queues.
-    fn drain(&mut self) -> Result<()> {
-        let mut links = self.resolved.links.iter();
-        if !links.any(|link| acts(link, true) || acts(link, false)) {
-            return Ok(());
-        }
-        let label = match self.drain {
-            Some(label) => label,
-            None => {
-                let label = self.label()?;
-                self.drain = Some(label);
-                self.routines.push(Routine::Drain);
-                label
-            }
-        };
-        self.emit(I::Enter { at: label })
-    }
-
-    /// Writes the routine that does so.
-    pub(super) fn drain_routine(&mut self) -> Result<()> {
-        let start = self.drain.ok_or_else(|| internal("a routine"))?;
-        self.here(start)?;
-        let mut handlers = Vec::new();
-        for (place, link) in self.resolved.links.iter().enumerate() {
-            for deletes in [true, false] {
-                if !acts(link, deletes) {
-                    continue;
-                }
-                let set = self.queue(place, deletes)?;
-                let key = self.take(link.columns.len().saturating_mul(2))?;
-                let label = self.label()?;
-                self.emit(I::SetNext {
-                    set,
-                    first: key,
-                    at: label,
-                })?;
-                handlers.push((place, link, deletes, key, label));
-            }
-        }
-        self.emit(I::Return)?;
-        for (place, link, deletes, key, label) in handlers {
-            self.here(label)?;
-            let child = self.target(&link.child)?;
-            let width = child.width();
-            let store = count(self.program.stores.len())?;
-            self.program.stores.push(count(width)?);
-            self.emit(I::Drop { store })?;
-            let row = self.take(width)?;
-            let parent = self.take(link.parent.columns.len())?;
-            self.parent_row(place, key, parent)?;
-            self.each_child(place, parent, |own, _| {
-                own.place_of(&child, link.children, row)?;
-                own.emit(I::Put { store, first: row })
-            })?;
-            let top = self.loop_over(store, row)?;
-            if deletes && action(link, true) == Action::Cascade {
-                self.remove(&child, row)?;
+    /// The program that does what a foreign key asks for. It gets the old key and, if
+    /// that only changes, the new one.
+    fn act(&mut self, place: usize, deletes: bool) -> Result<()> {
+        let link = self.link(place)?;
+        let width = link.columns.len();
+        let key = self.take(width.saturating_mul(if deletes { 1 } else { 2 }))?;
+        self.program.arguments = self.next;
+        let child = self.target(&link.child)?;
+        let store = count(self.program.stores.len())?;
+        self.program.stores.push(count(child.width())?);
+        let row = self.take(child.width())?;
+        let parent = self.take(link.parent.columns.len())?;
+        self.parent_row(place, key, parent)?;
+        self.each_child(place, parent, |own, _| {
+            own.place_of(&child, link.children, row)?;
+            own.emit(I::Put { store, first: row })
+        })?;
+        let top = self.loop_over(store, row)?;
+        let how = How {
+            conflict: Some(Conflict::Abort),
+            fired: if deletes {
+                &link.on_delete
             } else {
-                self.follow(&child, link, (row, key), action(link, deletes), top)?;
-            }
-            self.over(top)?;
-            self.emit(I::Jump { at: start })?;
+                &link.on_update
+            },
+            replaced: &[],
+            next: top,
+        };
+        if deletes && action(link, true) == Action::Cascade {
+            self.delete(&child, row, how)?;
+        } else {
+            let does = action(link, deletes);
+            self.follow(&child, link, (row, key), does, how)?;
         }
-        Ok(())
+        self.over(top)?;
+        self.emit(I::Counted)
     }
 
     /// Changes the foreign key of a row as its parent's did.
@@ -1979,8 +2354,9 @@ impl<'a> Compiler<'a> {
         link: &'a Link,
         (row, key): (Register, Register),
         action: Action,
-        next: Label,
+        how: How<'a>,
     ) -> Result<()> {
+        let next = how.next;
         let (_, env) = self.opened(child, &[], row, next)?;
         let width = count(link.columns.len())?;
         let values = child.own.values.as_ref();
@@ -2009,52 +2385,45 @@ impl<'a> Compiler<'a> {
             };
             given.push((field, from));
         }
-        let how = How {
-            conflict: Some(Conflict::Abort),
-            next,
-            counted: false,
-        };
         self.update(child, env, row, &given, how)
     }
 
     /// Whether some foreign keys are checked when the statement ends.
     fn has_checks(&self) -> bool {
-        let mut pending = self.pending.keys();
-        pending.any(|place| self.link(*place).is_ok_and(|link| !link.deferred))
+        let mut links = self.resolved.links.iter();
+        links.any(|link| can_break(link) && !link.deferred)
     }
 
     /// Looks again at the foreign keys that had no parent, now that all is done.
     fn check_keys(&mut self) -> Result<()> {
-        if self.has_checks() {
-            let label = match self.checks {
-                Some(label) => label,
-                None => {
-                    let label = self.label()?;
-                    self.checks = Some(label);
-                    self.routines.push(Routine::Checks);
-                    label
-                }
-            };
-            self.emit(I::Enter { at: label })?;
+        match self.checks()? {
+            Some(at) => self.emit(I::Enter { at }),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The routine that does so, if there is something to check.
+    fn checks(&mut self) -> Result<Option<Label>> {
+        if self.checks.is_none() && self.has_checks() {
+            self.checks = Some(self.label()?);
+            self.routines.push(Routine::Checks);
+        }
+        Ok(self.checks)
     }
 
     /// Writes the routine that does so.
     pub(super) fn checks_routine(&mut self) -> Result<()> {
         let label = self.checks.ok_or_else(|| internal("a routine"))?;
         self.here(label)?;
-        let pending: Vec<_> = self.pending.iter().map(|own| (*own.0, *own.1)).collect();
-        for (place, set) in pending {
-            let link = self.link(place)?;
-            if link.deferred {
+        for (place, link) in self.resolved.links.iter().enumerate() {
+            if link.deferred || !can_break(link) {
                 continue;
             }
             let (again, one, end) = (self.label()?, self.label()?, self.label()?);
             let key = self.take(link.columns.len())?;
             self.here(again)?;
-            self.emit(I::SetNext {
-                set,
+            self.emit(I::NextKey {
+                link: count(place)?,
                 first: key,
                 at: one,
             })?;

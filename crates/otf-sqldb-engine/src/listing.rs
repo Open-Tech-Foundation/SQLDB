@@ -110,7 +110,7 @@ static LISTERS: [Lister; 11] = [
 ];
 
 /// The other pragmas there are.
-const SETTINGS: [&str; 2] = ["defer_foreign_keys", "foreign_keys"];
+const SETTINGS: [&str; 3] = ["defer_foreign_keys", "foreign_keys", "recursive_triggers"];
 
 /// The pragmas that check something.
 pub(crate) const CHECKS: [&str; 3] = ["foreign_key_check", "integrity_check", "quick_check"];

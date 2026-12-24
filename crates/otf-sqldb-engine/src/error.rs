@@ -40,6 +40,9 @@ pub enum ErrorKind {
     Invalid(String),
     /// A row that a constraint of its table does not allow.
     Constraint(Constraint),
+    /// What a trigger does not allow, by `RAISE`. Holds its message.
+    #[allow(missing_docs)]
+    Raised { message: String, undoes: Undoes },
     /// More of something than the limits allow. Names it.
     Limit(&'static str),
     /// The host stopped the statement.
@@ -143,6 +146,8 @@ pub enum ErrorCode {
     ForeignKeyViolation,
     /// A type that a `STRICT` table does not take.
     TypeViolation,
+    /// A trigger said so, by `RAISE`.
+    Raised,
     LimitExceeded,
     Interrupted,
     /// Someone else uses the database. Trying again can help.
@@ -197,6 +202,7 @@ impl Error {
                 ConstraintKind::ForeignKey => ErrorCode::ForeignKeyViolation,
                 ConstraintKind::Type(_) => ErrorCode::TypeViolation,
             },
+            ErrorKind::Raised { .. } => ErrorCode::Raised,
             ErrorKind::Interrupted => ErrorCode::Interrupted,
             ErrorKind::Internal(_) => ErrorCode::Internal,
         }
@@ -207,6 +213,7 @@ impl Error {
     pub fn undoes(&self) -> Undoes {
         match &self.kind {
             ErrorKind::Constraint(constraint) => constraint.undoes,
+            ErrorKind::Raised { undoes, .. } => *undoes,
             _ => Undoes::Statement,
         }
     }
@@ -271,6 +278,7 @@ impl fmt::Display for Error {
             ErrorKind::Unsupported(what) => write!(f, "not supported: {what}")?,
             ErrorKind::Invalid(why) => f.write_str(why)?,
             ErrorKind::Constraint(constraint) => constraint.fmt(f)?,
+            ErrorKind::Raised { message, .. } => f.write_str(message)?,
             ErrorKind::Limit(what) => write!(f, "over the limit: {what}")?,
             ErrorKind::Interrupted => f.write_str("interrupted")?,
             ErrorKind::Internal(what) => write!(f, "a fault in SQLDB: {what}")?,

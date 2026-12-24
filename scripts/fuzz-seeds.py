@@ -194,7 +194,15 @@ for number, script in enumerate([
     "INSERT INTO p(a) VALUES (7), (8) RETURNING *, rowid, (SELECT count(*) FROM p);"
     "UPDATE p SET id = id + 9 RETURNING b, id IN (SELECT p FROM c);"
     "DELETE FROM p RETURNING a, (SELECT max(a) FROM p); DELETE FROM w RETURNING *",
+    "PRAGMA recursive_triggers = ON; CREATE TRIGGER r AFTER INSERT ON p WHEN new.id < 9 BEGIN"
+    " INSERT INTO p(id) VALUES (new.id + 1); UPDATE c SET p = new.id; SELECT changes(); END;"
+    "INSERT INTO p(id) VALUES (4) RETURNING *; REPLACE INTO p(id, a) VALUES (5, 1); DROP TRIGGER r",
+    "CREATE TRIGGER r BEFORE DELETE ON c BEGIN SELECT RAISE(IGNORE) WHERE old.p = 1;"
+    " INSERT OR REPLACE INTO w VALUES (old.p, 1); END; CREATE TRIGGER s BEFORE UPDATE OF a ON p"
+    " BEGIN DELETE FROM p WHERE id = old.id; END; UPDATE p SET a = 1; DELETE FROM p; DROP TABLE p",
+    "CREATE TRIGGER r AFTER UPDATE ON p BEGIN SELECT RAISE(FAIL, 'a' || new.a) WHERE old.a = 2; END;"
+    "UPDATE OR IGNORE p SET a = a + 1; UPDATE p SET id = -id",
 ]):
     seed("script", f"new-{number}", b"\0\0\0" + script.encode())
     seed("script", f"made-{number}", b"\1\0\0" + script.encode())
-    seed("script", f"hurt-{number}", bytes([2, number * 5, number * 31]) + script.encode())
+    seed("script", f"hurt-{number}", bytes([2, number * 5, number * 31 % 256]) + script.encode())

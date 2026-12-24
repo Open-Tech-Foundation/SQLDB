@@ -34,6 +34,8 @@ pub struct RunLimits {
     pub memory: usize,
     /// How many instructions it may run. Long texts count for more.
     pub steps: Option<u64>,
+    /// How many triggers may run inside each other.
+    pub triggers: usize,
 }
 
 impl Default for RunLimits {
@@ -43,6 +45,7 @@ impl Default for RunLimits {
             pattern: 50_000,
             memory: 256 << 20,
             steps: None,
+            triggers: 100,
         }
     }
 }
@@ -56,6 +59,7 @@ impl RunLimits {
             pattern: 50,
             memory: 16 << 20,
             steps: None,
+            triggers: 10,
         }
     }
 }
@@ -191,9 +195,39 @@ fn step_back<S: Source>(cursor: &mut Cursor<'_, S>) -> otf_sqldb_storage::Result
     }
 }
 
+/// What a program had when it called another.
+struct Frame<'a> {
+    program: &'a Program,
+    at: Place,
+    registers: Vec<Slot>,
+    scans: Vec<Option<Scan>>,
+    returns: Vec<Place>,
+    sorters: Vec<Sorter>,
+    sets: Vec<Seen>,
+    groups: Vec<Groups>,
+    stores: Vec<Store>,
+    memory: usize,
+    changed: u64,
+    before: Option<u64>,
+    inserted: Option<i64>,
+    /// Where it goes on if the row is to be left alone.
+    leave: Place,
+}
+
 /// The rows of a running statement.
 pub struct Rows<'a, B> {
+    /// The statement's own program, and the one that runs.
+    whole: &'a Program,
     program: &'a Program,
+    /// Those that wait for it.
+    frames: Vec<Frame<'a>>,
+    /// How often each trigger is among them, and how many there are in all.
+    active: Vec<u32>,
+    depth: usize,
+    /// For each foreign key the keys that have no parent, and what they take.
+    keys: Vec<Seen>,
+    noted: usize,
+    sequences: Vec<change::Sequence>,
     base: B,
     parameters: &'a [OwnedValue],
     limits: RunLimits,
@@ -212,6 +246,9 @@ pub struct Rows<'a, B> {
     memory: usize,
     /// Rows inserted, updated or deleted.
     changed: u64,
+    /// The same of the last statement in a trigger, and of all of them.
+    before: Option<u64>,
+    more: u64,
     /// The number of the last row inserted.
     inserted: Option<i64>,
     later: Vec<Later>,
@@ -301,7 +338,14 @@ impl Program {
         stop: Option<Stop<'a>>,
     ) -> Rows<'a, B> {
         Rows {
+            whole: self,
             program: self,
+            frames: Vec::new(),
+            active: vec![0; self.triggers as usize],
+            depth: 0,
+            keys: vec![Seen::new(); self.links.len()],
+            noted: 0,
+            sequences: (0..self.sequences).map(|_| <_>::default()).collect(),
             base,
             parameters,
             limits,
@@ -318,6 +362,8 @@ impl Program {
             stores: self.stores.iter().map(|_| Store::default()).collect(),
             memory: 0,
             changed: 0,
+            before: None,
+            more: 0,
             inserted: None,
             later: Vec::new(),
             steps: 0,
@@ -447,6 +493,8 @@ impl<B: Base> Rows<'_, B> {
             self.keep_later();
         }
         if !more? {
+            self.frames.clear();
+            self.keys.clear();
             self.scans.clear();
             self.sorters.clear();
             self.sets.clear();
@@ -496,8 +544,8 @@ impl<B: Base> Rows<'_, B> {
 
     /// Hands over the keys that are to be checked later.
     fn keep_later(&mut self) {
-        for of in &self.program.later {
-            let set = self.sets.get_mut(of.set as usize).map(std::mem::take);
+        for of in &self.whole.later {
+            let set = self.keys.get_mut(of.link as usize).map(std::mem::take);
             let keys = set.into_iter().flatten().map(|key| Later {
                 child: of.child.clone(),
                 key: of.key,
@@ -509,16 +557,25 @@ impl<B: Base> Rows<'_, B> {
     }
 
     /// How many rows it inserted, updated or deleted. Not those it replaced or
-    /// changed for a foreign key.
+    /// changed for a foreign key, and not those that triggers changed.
     #[must_use]
     pub fn changed(&self) -> u64 {
-        self.changed
+        // It can have failed in a trigger.
+        let own = self.frames.first();
+        own.map_or(self.changed, |own| own.changed)
+    }
+
+    /// The same with those of foreign keys and triggers.
+    #[must_use]
+    pub fn changed_in_all(&self) -> u64 {
+        self.changed().saturating_add(self.more)
     }
 
     /// The number of the last row it inserted, if it did.
     #[must_use]
     pub fn inserted(&self) -> Option<i64> {
-        self.inserted
+        let own = self.frames.first();
+        own.map_or(self.inserted, |own| own.inserted)
     }
 
     /// The foreign keys that are to be checked when the transaction ends, if what the
@@ -555,7 +612,7 @@ impl<B: Base> Rows<'_, B> {
         self.memory = self.memory.saturating_sub(old.made);
         let made = self.registers.get(to as usize).map_or(0, |slot| slot.made);
         self.memory = self.memory.saturating_add(made);
-        if self.memory > self.limits.memory {
+        if self.memory.saturating_add(self.noted) > self.limits.memory {
             return Err(ErrorKind::Limit("memory").into());
         }
         Ok(())
@@ -623,6 +680,124 @@ impl<B: Base> Rows<'_, B> {
         self.on(cursor, act)
     }
 
+    /// Lets another program run, and waits for it. A trigger that waits already is not
+    /// run again, unless that is asked for.
+    fn call(&mut self, program: u32, first: Register, leave: Place) -> Result<()> {
+        let program = self.whole.called.get(program as usize);
+        let program = program.ok_or_else(|| internal("a program"))?;
+        if let Some(trigger) = program.trigger {
+            let active = self.active.get_mut(trigger as usize);
+            let active = active.ok_or_else(|| internal("a trigger"))?;
+            if *active > 0 && !self.whole.recursive {
+                return Ok(());
+            }
+            if self.depth >= self.limits.triggers {
+                return Err(ErrorKind::Limit("triggers inside each other").into());
+            }
+            *active = active.saturating_add(1);
+            self.depth = self.depth.saturating_add(1);
+        }
+        let first = first as usize;
+        let given = self.registers.get(first..).unwrap_or_default();
+        let given = given.get(..program.arguments as usize).unwrap_or_default();
+        let mut registers = Vec::with_capacity(program.registers as usize);
+        registers.extend_from_slice(given);
+        registers.resize_with(program.registers as usize, Slot::default);
+        let made: usize = given.iter().map(|slot| slot.made).sum();
+        let frame = Frame {
+            at: std::mem::replace(&mut self.at, 0),
+            registers: std::mem::replace(&mut self.registers, registers),
+            scans: std::mem::replace(
+                &mut self.scans,
+                (0..program.cursors).map(|_| None).collect(),
+            ),
+            returns: std::mem::take(&mut self.returns),
+            sorters: std::mem::replace(
+                &mut self.sorters,
+                program.sorters.iter().map(|_| Sorter::default()).collect(),
+            ),
+            sets: std::mem::replace(&mut self.sets, vec![Seen::new(); program.sets.len()]),
+            groups: std::mem::replace(
+                &mut self.groups,
+                program
+                    .groupings
+                    .iter()
+                    .map(|_| Groups::default())
+                    .collect(),
+            ),
+            stores: std::mem::replace(
+                &mut self.stores,
+                program.stores.iter().map(|_| Store::default()).collect(),
+            ),
+            memory: self.memory,
+            changed: std::mem::take(&mut self.changed),
+            before: self.before,
+            inserted: self.inserted,
+            leave,
+            program: std::mem::replace(&mut self.program, program),
+        };
+        self.frames.push(frame);
+        let slots = (program.registers as usize).saturating_mul(size_of::<Slot>());
+        let size = slots.saturating_add(size_of::<Frame<'_>>());
+        self.holds(0, size.saturating_add(made))?;
+        self.spend(size.saturating_add(made))
+    }
+
+    /// Goes on with the program that called this one.
+    fn back(&mut self, leaves: bool) -> Result<()> {
+        let frame = self.frames.pop();
+        let frame = frame.ok_or_else(|| internal("a program that waits"))?;
+        if let Some(trigger) = self.program.trigger {
+            if let Some(active) = self.active.get_mut(trigger as usize) {
+                *active = active.saturating_sub(1);
+            }
+            self.depth = self.depth.saturating_sub(1);
+        }
+        self.program = frame.program;
+        self.at = if leaves { frame.leave } else { frame.at };
+        self.registers = frame.registers;
+        self.scans = frame.scans;
+        self.returns = frame.returns;
+        self.sorters = frame.sorters;
+        self.sets = frame.sets;
+        self.groups = frame.groups;
+        self.stores = frame.stores;
+        self.memory = frame.memory;
+        self.changed = frame.changed;
+        self.before = frame.before;
+        self.inserted = frame.inserted;
+        Ok(())
+    }
+
+    /// The instructions for keys that have no parent.
+    fn key(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        let (I::NoteKey { link, first } | I::NextKey { link, first, .. }) = instruction else {
+            return Err(internal("a step with a key"));
+        };
+        let wrong = || internal("a foreign key");
+        let of = self.whole.links.get(link as usize).ok_or_else(wrong)?;
+        if let I::NextKey { at, .. } = instruction {
+            let next = self.keys.get_mut(link as usize).ok_or_else(wrong)?;
+            if let Some(next) = next.pop_first() {
+                self.noted = self.noted.saturating_sub(size(&next.row));
+                self.unpack(first, next.row)?;
+                self.at = at;
+            }
+            return Ok(());
+        }
+        let row = self.row(first, of.width as usize)?;
+        let count = self.keys.get(link as usize).map_or(0, Seen::len);
+        self.spend(search(&row, count))?;
+        let taken = size(&row);
+        let orders = Arc::clone(&of.orders);
+        let own = self.keys.get_mut(link as usize).ok_or_else(wrong)?;
+        let old = own.replace(RowKey { row, orders });
+        let old = old.map_or(0, |old| size(&old.row));
+        self.noted = self.noted.saturating_sub(old).saturating_add(taken);
+        self.holds(0, 0)
+    }
+
     fn jump_if(&mut self, jump: bool, at: Place) {
         if jump {
             self.at = at;
@@ -631,15 +806,15 @@ impl<B: Base> Rows<'_, B> {
 
     /// Runs on to the next row, and says whether there is one.
     fn advance(&mut self) -> Result<bool> {
-        let program = self.program;
         loop {
-            let instruction = program.code.get(self.at as usize);
+            let instruction = self.program.code.get(self.at as usize);
             let instruction = *instruction.ok_or_else(|| internal("the end of a program"))?;
             self.at = self.at.saturating_add(1);
             self.spend(0)?;
             match instruction {
                 Instruction::Row => return Ok(true),
-                Instruction::Halt => return Ok(false),
+                Instruction::Halt if self.frames.is_empty() => return Ok(false),
+                Instruction::Halt => self.back(false)?,
                 other => self.step(other)?,
             }
         }
@@ -712,6 +887,9 @@ impl<B: Base> Rows<'_, B> {
                 self.at = at;
                 Ok(())
             }
+            I::Run { program, first, at } => self.call(program, first, at),
+            I::Leave => self.back(true),
+            I::NoteKey { .. } | I::NextKey { .. } => self.key(instruction),
             I::Return => {
                 self.at = self.returns.pop().ok_or_else(|| internal("a return"))?;
                 Ok(())
@@ -888,6 +1066,8 @@ impl<B: Base> Rows<'_, B> {
             | I::Fail { .. }
             | I::Conform { .. }
             | I::Raise { .. }
+            | I::Counted
+            | I::SequenceUsed { .. }
             | I::NewRow { .. }
             | I::RowTaken { .. }
             | I::EntryTaken { .. }
@@ -1054,7 +1234,7 @@ impl<B: Base> Rows<'_, B> {
     /// Counts what something holds now and did before as memory.
     fn holds(&mut self, before: usize, after: usize) -> Result<()> {
         self.memory = self.memory.saturating_sub(before).saturating_add(after);
-        if self.memory > self.limits.memory {
+        if self.memory.saturating_add(self.noted) > self.limits.memory {
             return Err(ErrorKind::Limit("memory").into());
         }
         Ok(())
@@ -1668,8 +1848,11 @@ impl<B: Base> Rows<'_, B> {
         self.spend(size)?;
         let most = self.limits.length;
         match function {
-            Builtin::Changes => Ok(number(self.session.changes)),
-            Builtin::TotalChanges => Ok(number(self.session.total_changes)),
+            Builtin::Changes => Ok(number(self.before.unwrap_or(self.session.changes))),
+            Builtin::TotalChanges => {
+                let all = self.session.total_changes.saturating_add(self.more);
+                Ok(number(all))
+            }
             Builtin::LastRowid => {
                 let own = self.inserted.unwrap_or(self.session.last_insert_rowid);
                 Ok(OwnedValue::Integer(own))

@@ -307,8 +307,8 @@ cursors. Before its first run a **verifier** confirms every register, cursor and
 jump is in range, so a fault in the compiler is an error and no worse. Every
 instruction counts as work, and a long value as more, so that limits and cancelling
 need no points of their own. A generated column is a routine too, called where it is
-used and done once for each row. Subqueries and
-triggers are routines with an explicit stack, so depth is a counter.
+used and done once for each row. Subqueries are
+routines with an explicit stack, so depth is a counter.
 
 **Joins** (`compile/from.rs`) are loops in loops. `RIGHT` is `LEFT` with the sides
 swapped. For `FULL`, the rows of the right side are kept, with a mark on those that
@@ -336,12 +336,22 @@ is written. For each row the order is: `NOT NULL`, types, `CHECK`, what is uniqu
 then the changes to the table and its indexes.
 
 - Rows that `REPLACE` removes go through one routine for each table.
-- What foreign keys do to other rows is put in a queue, which is emptied after each row
-  of the statement and after each one that is replaced. So a chain of them is a loop,
-  and costs no stack.
+- Each trigger is a program of its own, and so is what a foreign key does to the rows
+  that refer to one. The program of the statement holds them all, and they call each
+  other. The machine keeps those that wait in a list, with their registers and cursors,
+  so a chain costs memory that is counted, and no stack. Those of triggers are counted
+  too, against a limit.
+- `OR` in the statement goes before `OR` in its triggers. So a trigger is resolved and
+  compiled once for each way it is called.
+- A trigger sees copies of the old and the new row. After a `BEFORE` trigger the row is
+  looked for again, and the columns that do not change are read again.
+- A row that refers to a key is found by comparing the two columns as SQL does, and then
+  asked if it is equal as the parent has it. An index on the child's column is of use
+  for the first.
 - A key that finds no parent is noted. When the statement ends, or for a deferred one
   the transaction, it is broken if the parent is still missing and a row still refers to
-  it. So nothing is counted, and nothing can be miscounted. A deferred key keeps the
+  it. A key whose rows an action should see to is noted too, if a trigger can get in its
+  way. So nothing is counted, and nothing can be miscounted. A deferred key keeps the
   definition of its parent, which says how values compare after it is dropped.
 - What `RETURNING` shows is calculated after each row and what its foreign keys did,
   and kept until the statement ends. A query in it that reads the table being changed
