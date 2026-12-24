@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use otf_sqldb_engine::{
-    Checker, Checking, ErrorCode, ErrorKind, ForeignKeys, Later, Lister, Making, Program,
+    Checker, Checking, ErrorCode, ErrorKind, ForeignKeys, KeptRows, Later, Lister, Making, Program,
     QueryLimits, Schema, Session, Table, Undoes, change_schema, check_foreign_keys, check_later,
     compile, constant_rows, permit, resolve, trees,
 };
@@ -110,6 +110,16 @@ fn gives_rows(statement: &Statement) -> bool {
         Statement::Pragma(name, _) => {
             Lister::named(&name.name.text).is_some() || Check::named(&name.name.text).is_some()
         }
+        statement => returns(statement),
+    }
+}
+
+/// Whether a statement writes and gives rows.
+fn returns(statement: &Statement) -> bool {
+    match statement {
+        Statement::Insert(insert) => !insert.returning.is_empty(),
+        Statement::Update(update) => !update.returning.is_empty(),
+        Statement::Delete(delete) => !delete.returning.is_empty(),
         _ => false,
     }
 }
@@ -212,6 +222,9 @@ struct Done {
     inserted: Option<i64>,
     /// The schema now, if it changed.
     schema: Option<Schema>,
+    /// What `RETURNING` gave.
+    rows: KeptRows,
+    names: Vec<Box<str>>,
 }
 
 impl<'d, S: Storage> Connection<'d, S> {
@@ -289,6 +302,14 @@ impl<'d, S: Storage> Connection<'d, S> {
             self.program = compile(&own, &QueryLimits::default())?;
             self.names = vec![name.name.text.clone()];
             return self.rows();
+        }
+        if returns(&parsed.statement) {
+            let done = self.change(&parsed, sql, parameters)?;
+            self.names = done.names;
+            return Ok(Rows {
+                running: Running::Kept(done.rows),
+                names: &self.names,
+            });
         }
         self.parameters = parameters.to_vec();
         self.prepare(&parsed, sql)?;
@@ -682,7 +703,7 @@ impl<'d, S: Storage> Connection<'d, S> {
                 };
                 return Err(ErrorKind::Unsupported(what.into()).into());
             }
-            _ => return self.change(parsed, sql, parameters),
+            _ => return Ok(self.change(parsed, sql, parameters)?.changes),
         }
         Ok(0)
     }
@@ -749,7 +770,7 @@ impl<'d, S: Storage> Connection<'d, S> {
     }
 
     /// Runs a statement that writes.
-    fn change(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<u64> {
+    fn change(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<Done> {
         let done = self.change_open(parsed, sql, parameters);
         if self.begun.is_some() {
             return done;
@@ -767,7 +788,7 @@ impl<'d, S: Storage> Connection<'d, S> {
     }
 
     /// The same, in what is open. If it fails, it leaves only what it should.
-    fn change_open(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<u64> {
+    fn change_open(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<Done> {
         let before = self.write()?.savepoint()?;
         let later = self.later.len();
         let done = self.change_with(parsed, sql, parameters);
@@ -785,20 +806,20 @@ impl<'d, S: Storage> Connection<'d, S> {
             }
             changes.release(before)?;
         }
-        let done = done?;
-        if let Some(schema) = done.schema {
+        let mut done = done?;
+        if let Some(schema) = done.schema.take() {
             if let State::Writing(changes) = &self.state {
                 let (cookie, _) = version(&***changes)?;
                 self.schema = Some((cookie, Arc::new(schema)));
             }
-            return Ok(0);
+            return Ok(done);
         }
         self.changes = done.changes;
         self.total_changes = self.total_changes.saturating_add(done.changes);
         if let Some(rowid) = done.inserted {
             self.last_insert_rowid = rowid;
         }
-        Ok(done.changes)
+        Ok(done)
     }
 
     fn change_with(&mut self, parsed: &Parsed, sql: &str, parameters: &[Value]) -> Result<Done> {
@@ -839,15 +860,11 @@ impl<'d, S: Storage> Connection<'d, S> {
         let mut rows = program
             .write(changes, parameters, self.options.running, stop)
             .within(session);
-        let end = loop {
-            match rows.next() {
-                Ok(Some(_)) => {}
-                Ok(None) => break Ok(()),
-                Err(error) => break Err(error),
-            }
-        };
+        let kept = rows.keep();
         self.later.extend(rows.take_later());
-        end.map(|()| Done {
+        Ok(Done {
+            rows: kept?,
+            names: resolved.names().to_vec(),
             changes: rows.changed(),
             inserted: rows.inserted(),
             schema: None,
@@ -882,7 +899,10 @@ impl<'d, S: Storage> Connection<'d, S> {
         let stop = Some(&*self.stop as &dyn Fn() -> bool);
         let mut known: Option<(&Later, Option<Program>)> = None;
         for later in &self.later {
-            let same = |of: &Later| of.child == later.child && of.key == later.key;
+            let same = |of: &Later| {
+                let parent = Arc::ptr_eq(&of.parent, &later.parent);
+                of.child == later.child && of.key == later.key && parent
+            };
             let program = match &mut known {
                 Some((of, program)) if same(of) => program,
                 other => {

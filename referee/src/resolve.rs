@@ -177,7 +177,7 @@ impl Judge {
                 for fired in ours.triggers() {
                     text += &fired.trigger.definition.sql;
                 }
-                return if only_ours(&text, &ours, &theirs) {
+                return if only_ours(&text, &ours, &theirs) || self.is_named_join(sql, &theirs) {
                     self.passed.fetch_add(1, Ordering::Relaxed);
                     Ok(false)
                 } else {
@@ -295,6 +295,21 @@ impl Judge {
         let trigger = trigger.and_then(|name| self.schema.trigger(name));
         let own = trigger.map_or("", |trigger| &trigger.definition.sql);
         format!("{sql}{own}")
+    }
+
+    /// Whether SQLite finds a column ambiguous only because a join in brackets has a
+    /// name: it accepts the same query without that.
+    fn is_named_join(&self, sql: &str, theirs: &str) -> bool {
+        let mut parts = sql.split(") AS x ");
+        let (first, rest) = (parts.next().unwrap_or(""), parts.collect::<Vec<_>>());
+        theirs.starts_with("ambiguous column name: ")
+            && first.contains("(")
+            && first.contains(" JOIN ")
+            && !rest.is_empty()
+            && self
+                .connection
+                .prepare(&format!("{first}) {}", rest.join(") ")))
+                .is_ok()
     }
 
     /// Compares the affinity of the columns, which SQLite tells of a view.

@@ -76,15 +76,19 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] Core and date functions; schema pragmas
 - [x] The rest of `integrity_check`, which needs the schema's SQL
   (ARCHITECTURE §3.4)
+- [x] `RETURNING`
+- [ ] Triggers
+- [ ] `ALTER TABLE`
+- [ ] An adapter for the ES-Runtime database tests, which call Turso directly today
 
-*Done when:* the ES-Runtime database tests pass, and every case in RESEARCH §1.1
-is an ordinary error.
+*Done when:* the ES-Runtime database tests pass, but for the one on encryption (M6),
+and every case in RESEARCH §1.1 is an ordinary error.
 
 ## M4: Complete SQL
 
 - [ ] Window functions
-- [ ] Writing to views, triggers, generated columns, upsert, `RETURNING`
-- [ ] `ALTER TABLE`, `VACUUM`, `ANALYZE`
+- [ ] Writing to views, generated columns, upsert
+- [ ] `VACUUM`, `ANALYZE`
 - [ ] JSON
 - [ ] The full planner, each rewrite with a switch for tests
 
@@ -105,7 +109,7 @@ ships without sharing.
 ## M6: First release
 
 - [ ] Limits set from measurements
-- [ ] `backup()`; encryption, as experimental
+- [ ] `backup()`; encryption, as experimental, with the ES-Runtime test of it
 - [ ] User documentation
 - [ ] Benchmarks against SQLite
 - [ ] An outside security review

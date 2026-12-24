@@ -352,10 +352,21 @@ pub struct Write {
     pub conflict: Option<Conflict>,
     /// What it does.
     pub kind: WriteKind,
-    /// What `RETURNING` shows of each row, and the source that stands for the row.
-    pub returning: Option<(SourceId, Vec<ExprId>)>,
+    /// What `RETURNING` shows of each row.
+    pub returning: Option<Returning>,
     /// The triggers it can set off.
     pub triggers: Vec<FiredId>,
+}
+
+/// The results of a statement that writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Returning {
+    /// The source that stands for the row.
+    pub row: SourceId,
+    /// What is shown.
+    pub columns: Vec<ExprId>,
+    /// The sources from `row` up to this one are read only for the results.
+    pub end: SourceId,
 }
 
 /// What a [`Write`] does.

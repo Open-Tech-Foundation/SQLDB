@@ -115,4 +115,5 @@ versioning: [SemVer](https://semver.org/).
 - The core, maths and date functions, with `format()` and `strftime()`, and
   `CURRENT_TIMESTAMP` and its like. `Options::host` gives the clock, the time zone and
   the randomness.
+- `RETURNING` on `INSERT`, `UPDATE` and `DELETE`, through `query`.
 

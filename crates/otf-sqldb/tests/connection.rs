@@ -719,6 +719,39 @@ fn dropping_a_table_that_others_refer_to() {
     sound(&storage);
 }
 
+/// Rows that no longer have a parent are found as it compared them.
+#[test]
+fn a_dropped_table_still_says_how_its_keys_compare() {
+    let (_, db) = new();
+    let mut conn = db.connect();
+    conn.execute_script(
+        "CREATE TABLE p(b TEXT COLLATE NOCASE UNIQUE, n TEXT UNIQUE);
+         CREATE TABLE c(b REFERENCES p(b) DEFERRABLE INITIALLY DEFERRED,
+                        n INT REFERENCES p(n) DEFERRABLE INITIALLY DEFERRED);
+         INSERT INTO p VALUES ('a', '1'), ('b', '2');",
+    )
+    .unwrap();
+    for row in ["('A', NULL)", "(NULL, 1)"] {
+        conn.execute_script(&format!("INSERT INTO c VALUES {row}"))
+            .unwrap();
+        assert_eq!(
+            code(&mut conn, "DROP TABLE p"),
+            ErrorCode::ForeignKeyViolation
+        );
+        conn.execute_script("BEGIN; DROP TABLE p").unwrap();
+        assert_eq!(code(&mut conn, "COMMIT"), ErrorCode::ForeignKeyViolation);
+        // As it may have a parent again.
+        conn.execute_script(
+            "CREATE TABLE p(b TEXT COLLATE NOCASE UNIQUE, n TEXT UNIQUE);
+             INSERT INTO p VALUES ('a', '1'), ('b', '2');
+             COMMIT;
+             DELETE FROM c;",
+        )
+        .unwrap();
+    }
+    conn.execute_script("DROP TABLE p").unwrap();
+}
+
 #[test]
 fn a_replaced_row_does_not_damage_an_index() {
     // SQLite 3.55 leaves a row without its index entry here (RESEARCH §1.8).

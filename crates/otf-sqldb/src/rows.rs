@@ -13,9 +13,12 @@ pub(crate) enum Running<'c, S: Storage> {
     Reading(engine::Rows<'c, &'c Reader<S>>),
     /// In a transaction that writes.
     Writing(engine::Rows<'c, &'c Changes<S>>),
+    /// Of a statement that wrote, and has ended.
+    Kept(engine::KeptRows),
 }
 
-/// The rows of a query. They are read as they are asked for.
+/// The rows of a query. They are read as they are asked for, but those of `RETURNING`
+/// are there already: all is written by then.
 pub struct Rows<'c, S: Storage> {
     pub(crate) running: Running<'c, S>,
     pub(crate) names: &'c [Box<str>],
@@ -42,6 +45,7 @@ impl<S: Storage> Rows<'_, S> {
             Running::Alone(rows) => rows.next(),
             Running::Reading(rows) => rows.next(),
             Running::Writing(rows) => rows.next(),
+            Running::Kept(rows) => Ok(rows.next()),
         }?;
         let names = self.names;
         Ok(row.map(|row| Row { row, names }))

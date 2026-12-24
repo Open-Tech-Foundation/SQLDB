@@ -19,7 +19,7 @@
 
 > [!WARNING]
 > **In development, and not for real data yet.** Tables, queries, transactions and
-> foreign keys work; most functions, triggers and `ALTER TABLE` do not. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
+> foreign keys work; triggers, `ALTER TABLE` and window functions do not. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
 
 ## Why SQLDB
 

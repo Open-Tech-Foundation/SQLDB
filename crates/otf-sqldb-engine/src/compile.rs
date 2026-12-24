@@ -208,6 +208,9 @@ struct Compiler<'a> {
     children: BTreeMap<usize, Children>,
     /// The sets of keys whose rows are gone, or else changed.
     queues: BTreeMap<(usize, bool), u32>,
+    /// What `RETURNING` shows of each row, the source that stands for the row, and
+    /// where the results wait for the end.
+    returning: Option<(SourceId, &'a [ExprId], u32)>,
     /// The sets of keys that may have no parent.
     pending: BTreeMap<usize, u32>,
     drain: Option<Label>,
@@ -396,6 +399,7 @@ impl<'a> Compiler<'a> {
             removers: BTreeMap::new(),
             children: BTreeMap::new(),
             queues: BTreeMap::new(),
+            returning: None,
             pending: BTreeMap::new(),
             drain: None,
             checks: None,

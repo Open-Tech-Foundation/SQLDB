@@ -110,6 +110,7 @@ impl<'a> Resolver<'a> {
         id: syntax::SelectId,
         common: Option<(WithId, usize)>,
     ) -> Result<(QueryId, ResultNames)> {
+        let met = self.met();
         let select = context.tree.select(id);
         if let Some(with) = &select.with {
             self.check_with(context, with)?;
@@ -168,7 +169,7 @@ impl<'a> Resolver<'a> {
             }
             let part = match part {
                 Part::Values(rows) if compound.is_some() && rows.len() > 1 => {
-                    self.wrapped(rows, result.scope)?
+                    self.wrapped(rows, result.scope, met)?
                 }
                 part => part,
             };
@@ -181,6 +182,7 @@ impl<'a> Resolver<'a> {
         let correlated = results
             .iter()
             .any(|result| self.in_scope(result.scope, |scope| scope.correlated));
+        let correlated = correlated || self.met() != met;
         let columns = columns(&self.state.borrow().out, &parts)?;
         let [limit, offset] = limits;
         self.with_query(query, |query| {
@@ -205,11 +207,11 @@ impl<'a> Resolver<'a> {
 
     /// `SELECT * FROM (VALUES …)`. After `UNION` and the like, several rows are a
     /// query of their own, whose columns have a type together.
-    fn wrapped(&self, rows: Vec<Vec<ExprId>>, scope: ScopeId) -> Result<Part> {
+    fn wrapped(&self, rows: Vec<Vec<ExprId>>, scope: ScopeId, met: usize) -> Result<Part> {
         let parts = vec![(None, Part::Values(rows))];
         let columns = columns(&self.state.borrow().out, &parts)?;
         let width = columns.len();
-        let correlated = self.in_scope(scope, |scope| scope.correlated);
+        let correlated = self.in_scope(scope, |scope| scope.correlated) || self.met() != met;
         let query = self.push_query()?;
         self.with_query(query, |query| {
             query.parts = parts;
@@ -650,6 +652,7 @@ impl<'a> Resolver<'a> {
             return Err(self.invalid(context, None, why));
         }
         let query = self.push_query()?;
+        let met = self.met();
         let source = self.table(context, name, None).await?;
         let own = self.state.borrow().names.get(source.0 as usize).cloned();
         let Some(own) = own else {
@@ -659,7 +662,7 @@ impl<'a> Resolver<'a> {
             let state = self.state.borrow();
             match &state.out.source(source).kind {
                 crate::resolved::SourceKind::Query(query) => state.out.query(*query).correlated,
-                _ => false,
+                _ => self.met() != met,
             }
         };
         let scope = self.push_scope(Scope {

@@ -40,7 +40,7 @@ Each is used on a new database, and the measure is what SQLite gives. ✅ is the
 rows and errors, and — is an error. `tsr compare` runs them and writes these tables.
 
 <!-- features: written by `tsr compare` -->
-Of 53 features, SQLDB has 38 and Turso 43.
+Of 53 features, SQLDB has 39 and Turso 43.
 
 | Tables | SQLDB | Turso |
 |---|---|---|
@@ -64,7 +64,7 @@ Of 53 features, SQLDB has 38 and Turso 43.
 | `INSERT`, `UPDATE`, `DELETE` | ✅ | ✅ |
 | `OR REPLACE`, `OR IGNORE`, `OR FAIL` | ✅ | ✅ |
 | Upsert (`ON CONFLICT … DO UPDATE`) | — | ✅ |
-| `RETURNING` | — | ✅ |
+| `RETURNING` | ✅ | ✅ |
 | `UPDATE … FROM` | ✅ | ✅ |
 | Savepoints | ✅ | ✅ |
 

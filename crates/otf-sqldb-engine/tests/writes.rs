@@ -264,7 +264,13 @@ fn excluded_is_the_row_that_was_refused() {
 fn returning_shows_the_row() {
     let names = |sql: &str| {
         let resolved = resolve(&[], sql);
-        let columns = &resolved.root_write().unwrap().returning.as_ref().unwrap().1;
+        let columns = &resolved
+            .root_write()
+            .unwrap()
+            .returning
+            .as_ref()
+            .unwrap()
+            .columns;
         assert_eq!(columns.len(), resolved.names().len());
         resolved.names().join(",")
     };

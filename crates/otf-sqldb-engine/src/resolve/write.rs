@@ -19,8 +19,8 @@ use super::{Context, Resolver, Rows, Rule, Writing, number};
 use crate::error::{ErrorKind, Result};
 use crate::policy::{Action, Inside};
 use crate::resolved::{
-    Expr, ExprId, Field, Fired, FiredId, Item, Join, Part, Set, Source, SourceId, SourceKind, Step,
-    Unique, Upsert, Write, WriteId, WriteKind, collation,
+    Expr, ExprId, Field, Fired, FiredId, Item, Join, Part, Returning, Set, Source, SourceId,
+    SourceKind, Step, Unique, Upsert, Write, WriteId, WriteKind, collation,
 };
 use crate::schema::Trigger;
 use crate::table::{Indexed, Table, folded, same_name};
@@ -139,8 +139,12 @@ impl<'a> Resolver<'a> {
                 scope: Some(scope),
                 ..context
             };
-            let (columns, shown) = self.returning(context, scope, returning).await?;
-            write.returning = Some((row, columns));
+            self.state.borrow_mut().changing = self.table_of(write.target);
+            let shown = self.returning(context, scope, returning).await;
+            self.state.borrow_mut().changing = None;
+            let (columns, shown) = shown?;
+            let end = SourceId(number(self.state.borrow().out.sources.len())?);
+            write.returning = Some(Returning { row, columns, end });
             names = shown;
         }
         self.spend(1)?;
@@ -148,6 +152,14 @@ impl<'a> Resolver<'a> {
         let id = WriteId(number(state.out.writes.len())?);
         state.out.writes.push(write);
         Ok((id, names))
+    }
+
+    /// The name of the table that a source is.
+    fn table_of(&self, source: SourceId) -> Option<Box<str>> {
+        match &self.state.borrow().out.source(source).kind {
+            SourceKind::Table(table) => Some(table.name.clone()),
+            _ => None,
+        }
     }
 
     fn names_of(&self, source: SourceId) -> SourceNames {

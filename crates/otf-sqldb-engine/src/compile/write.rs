@@ -10,6 +10,7 @@
 //! statement or the transaction ends, as it may have one by then.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use otf_sqldb_format::PageNumber;
 use otf_sqldb_syntax::{Action, Binary, Conflict};
@@ -25,8 +26,8 @@ use crate::program::{
 };
 use crate::resolve::replaces;
 use crate::resolved::{
-    ExprId, Field, Item, Join, Link, Resolved, Select, SourceId, SourceKind, TableExprs, Unique,
-    WriteId, WriteKind, collation, unknown_collation,
+    ExprId, Field, Item, Join, Link, Resolved, Returning, Select, SourceId, SourceKind, TableExprs,
+    Unique, WriteId, WriteKind, collation, unknown_collation,
 };
 use crate::sort::SortOrder;
 use crate::table::{Table, folded, same_name};
@@ -222,11 +223,15 @@ impl<'a> Compiler<'a> {
         if !write.triggers.is_empty() {
             return Err(unsupported("triggers, for now"));
         }
-        if write.returning.is_some() {
-            return Err(unsupported("RETURNING, for now"));
-        }
         self.program.writes = true;
         let target = self.target(table)?;
+        if let Some(Returning { row, columns, .. }) = &write.returning {
+            let store = count(self.program.stores.len())?;
+            self.program.stores.push(count(columns.len())?);
+            self.program.columns = resolved.names().to_vec();
+            self.program.first = self.take(columns.len())?;
+            self.returning = Some((*row, columns, store));
+        }
         for (place, link) in resolved.links.iter().enumerate() {
             if can_break(link) {
                 let set = self.plain_set(link.columns.len())?;
@@ -236,6 +241,7 @@ impl<'a> Compiler<'a> {
                         set,
                         child: link.child.name.clone(),
                         key: link.key,
+                        parent: Arc::clone(&link.parent),
                     });
                 }
             }
@@ -291,7 +297,8 @@ impl<'a> Compiler<'a> {
                 self.over(top)?;
             }
             WriteKind::Delete { filter } => {
-                if filter.is_none() && !resolved.links.iter().any(|link| link.deletes) {
+                let all = filter.is_none() && write.returning.is_none();
+                if all && !resolved.links.iter().any(|link| link.deletes) {
                     for index in target.indexes() {
                         let root = target.table.indexes.get(index).and_then(|index| index.root);
                         let root = root.ok_or_else(|| internal("an index that is not stored"))?;
@@ -306,6 +313,10 @@ impl<'a> Compiler<'a> {
                     });
                 }
                 let (row, top) = self.find_rows(&target, write.target, 0, |_, _| Ok(()))?;
+                let old = match self.returning {
+                    Some(_) => Some(self.old_row(&target, row, top)?),
+                    None => None,
+                };
                 let found = self.remove(&target, row)?;
                 self.emit(I::JumpUnless {
                     value: found,
@@ -313,10 +324,54 @@ impl<'a> Compiler<'a> {
                 })?;
                 self.emit(I::Changed { inserted: None })?;
                 self.drain()?;
+                if let Some(old) = old {
+                    self.show(old)?;
+                }
                 self.over(top)?;
             }
         }
-        self.check_keys()
+        self.check_keys()?;
+        let Some((_, _, store)) = self.returning else {
+            return Ok(());
+        };
+        let top = self.loop_over(store, self.program.first)?;
+        self.emit(I::Row)?;
+        self.over(top)
+    }
+
+    /// Keeps what `RETURNING` shows of a row, which was just written or removed. What
+    /// it reads of the tables is as it is then.
+    fn show(&mut self, row: New) -> Result<()> {
+        let Some((source, columns, store)) = self.returning else {
+            return Ok(());
+        };
+        let list = count(self.program.lists.len())?;
+        self.program.lists.push(Vec::new());
+        let mut env = Env::default();
+        let first = row.first;
+        env.stored.insert(source, RowsOf::Registers { first, list });
+        let rowid = row.rowid.map(|rowid| ((source, None), rowid));
+        env.columns.extend(rowid);
+        let env = self.new_env(env);
+        let first = self.take(columns.len())?;
+        for (column, to) in columns.iter().zip(first..) {
+            self.in_env(env, |own| own.value(*column, to))?;
+        }
+        self.emit(I::Put { store, first })
+    }
+
+    /// Copies a row that will be removed. Jumps if it is not there any more.
+    fn old_row(&mut self, target: &Target<'a>, row: Register, at: Label) -> Result<New> {
+        let (_, env) = self.opened(target, &[], row, at)?;
+        let old = New {
+            rowid: target.key.is_none().then_some(row),
+            first: self.take(target.table.columns.len())?,
+            env,
+        };
+        for (column, to) in (0..target.table.columns.len()).zip(old.first..) {
+            self.in_env(env, |own| own.column((target.own.row, column), None, to))?;
+        }
+        Ok(old)
     }
 
     /// Checks one foreign key, whose values are parameters.
@@ -597,6 +652,14 @@ impl<'a> Compiler<'a> {
             };
             same_name(name, &table.name) || links().any(through)
         };
+        // What `RETURNING` reads comes after the row is written.
+        let shown = |id: SourceId| {
+            let mut all = resolved
+                .writes()
+                .iter()
+                .filter_map(|own| own.returning.as_ref());
+            all.any(|own| (own.row..own.end).contains(&id))
+        };
         let mut own: BTreeSet<_> = resolved.tables.iter().map(|table| table.row).collect();
         own.insert(target);
         own.extend(links().flat_map(|link| [link.children, link.of]));
@@ -606,6 +669,7 @@ impl<'a> Compiler<'a> {
             .any(|(id, source)| {
                 matches!(&source.kind, SourceKind::Table(table) if changed(&table.name))
                     && !own.contains(&id)
+                    && !shown(id)
             })
     }
 
@@ -1377,6 +1441,7 @@ impl<'a> Compiler<'a> {
         self.emit(I::Changed {
             inserted: new.rowid,
         })?;
+        self.show(new)?;
         self.here(next)?;
         if rows.is_some() {
             self.emit(I::Jump { at: top })?;
@@ -1495,6 +1560,7 @@ impl<'a> Compiler<'a> {
             self.emit(I::Changed { inserted: None })?;
             // In the queue itself the next one comes anyway.
             self.drain()?;
+            self.show(new)?;
         }
         Ok(())
     }

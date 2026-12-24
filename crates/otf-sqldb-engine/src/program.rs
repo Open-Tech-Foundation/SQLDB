@@ -12,6 +12,7 @@ use crate::error::{Constraint, ErrorKind, Result};
 use crate::listing::Listing;
 use crate::resolved::{Comparison, Fixed};
 use crate::sort::{SortOrder, Sorting};
+use crate::table::Table;
 use crate::value::OwnedValue;
 
 /// The number of a register, which holds a value.
@@ -564,6 +565,7 @@ pub(crate) struct Later {
     /// The table with the foreign key, and which of its keys.
     pub child: Box<str>,
     pub key: usize,
+    pub parent: Arc<Table>,
 }
 
 /// How a part of a key is ordered.

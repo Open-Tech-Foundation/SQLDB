@@ -17,6 +17,7 @@ use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
 use crate::resolved::{Comparison, Fixed};
 use crate::scalar;
 use crate::sort::{Row as Kept, RowKey, Seen, Sorter, search, size};
+use crate::table::Table;
 use crate::time::{self, Clock};
 use crate::value::{OwnedValue, arithmetic, joined};
 
@@ -67,6 +68,9 @@ pub struct Later {
     pub child: Box<str>,
     /// Its place in [`Table::foreign_keys`](crate::Table::foreign_keys).
     pub key: usize,
+    /// The table that it refers to, as it was then. It says how the values compare, also
+    /// if it is dropped since.
+    pub parent: Arc<Table>,
     /// The values of the key.
     pub values: Box<[OwnedValue]>,
 }
@@ -393,6 +397,24 @@ fn internal(what: &str) -> Error {
     ErrorKind::Internal(what.to_owned()).into()
 }
 
+/// The rows that a statement gave, when it has ended.
+#[derive(Debug, Default)]
+pub struct KeptRows {
+    rows: Vec<Vec<Slot>>,
+    /// How many were given.
+    at: usize,
+}
+
+impl KeptRows {
+    /// The next row, or `None` after the last.
+    #[allow(clippy::should_implement_trait)]
+    pub fn next(&mut self) -> Option<Row<'_>> {
+        let row = self.rows.get(self.at)?;
+        self.at = self.at.saturating_add(1);
+        Some(Row(row))
+    }
+}
+
 impl<'a, B> Rows<'a, B> {
     /// Tells the statement what its functions can ask for. Without this there is no
     /// clock and no randomness, and nothing has changed.
@@ -436,6 +458,20 @@ impl<B: Base> Rows<'_, B> {
         Ok(Some(self.current()))
     }
 
+    /// Runs to the end, and keeps the rows. They count towards the limit on memory as
+    /// long as it runs.
+    ///
+    /// # Errors
+    ///
+    /// As [`next`](Self::next).
+    pub fn keep(&mut self) -> Result<KeptRows> {
+        let mut kept = KeptRows::default();
+        while let Some(Row(row)) = self.next()? {
+            kept.rows.push(row.to_vec());
+        }
+        Ok(kept)
+    }
+
     /// Moves to the next row. `false` after the last.
     pub(crate) fn advance_row(&mut self) -> Result<bool> {
         Ok(self.next()?.is_some())
@@ -465,6 +501,7 @@ impl<B: Base> Rows<'_, B> {
             let keys = set.into_iter().flatten().map(|key| Later {
                 child: of.child.clone(),
                 key: of.key,
+                parent: Arc::clone(&of.parent),
                 values: key.row,
             });
             self.later.extend(keys);

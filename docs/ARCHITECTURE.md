@@ -341,7 +341,11 @@ then the changes to the table and its indexes.
   and costs no stack.
 - A key that finds no parent is noted. When the statement ends, or for a deferred one
   the transaction, it is broken if the parent is still missing and a row still refers to
-  it. So nothing is counted, and nothing can be miscounted.
+  it. So nothing is counted, and nothing can be miscounted. A deferred key keeps the
+  definition of its parent, which says how values compare after it is dropped.
+- What `RETURNING` shows is calculated after each row and what its foreign keys did,
+  and kept until the statement ends. A query in it that reads the table being changed
+  counts as one that depends on the row, so it runs each time.
 
 **Changes of the schema** (`define.rs`) are no programs. They work on the schema's table
 and on whole trees, and leave to a program what goes through rows: filling an index,

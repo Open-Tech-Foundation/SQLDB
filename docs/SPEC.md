@@ -112,6 +112,7 @@ exactly.
 | `COLLATE nosuch` is accepted where nothing is compared | An error |
 | Aggregates beside window functions are refused in some sound queries, such as `HAVING` on one inside `OVER` | Accepted |
 | Two tables of one name in brackets are sometimes refused | An error only where a name could mean either |
+| Around a join in brackets that has a name, a column that `NATURAL` or `USING` joined further inside is ambiguous | It is one column, as without the name |
 | Names of a result can change to `a:1`, `column1` or `_ROWID_`, for joins in brackets and an `ORDER BY` with `COLLATE` after `UNION` | Those that the first `SELECT` gives |
 | Before an outer join, `ON` can use a table to its right through the name of a result | An error, as it is by the column's own name |
 | An aggregate in `VALUES` with several rows is accepted before `UNION` | An error, as it is alone |
@@ -129,6 +130,7 @@ exactly.
 | Whether a column of a compound query is compared as text or as a number, where its parts differ in affinity, depends on the plan | It has no affinity, whatever the plan |
 | Beside an aggregate over no rows, a column of a view that is a constant can keep that value | `NULL` |
 | What an expression reads of a table that the same `UPDATE` changes, or an action of a foreign key does, depends on how far it has come | What was there before the statement |
+| Whether a query in `RETURNING` sees what an action of a foreign key changes in another table depends on the plan | One that does not depend on the row runs once, for the first row |
 | Where several keys lead from one column to one row, and one says `RESTRICT`, another can still act first | `RESTRICT` fails |
 | Foreign keys can act through at most 1000 rows, one after another | No such limit |
 | A foreign key that makes no sense, as without a unique key to refer to, is also an error for some statements that need not look at it | An error where it has to be looked at |
@@ -437,6 +439,11 @@ tx.commit()?;
 
 - `execute` and `query` take one statement. `execute_script` takes several, without
   parameters, and stops at the first that fails.
+- A statement with `RETURNING` goes to `query`, and `execute` refuses it. All is
+  written, and outside a transaction committed, before the first row is given. Each row
+  is as it was just written, or before it was deleted. A query in `RETURNING` that reads
+  the table being changed sees it as it is after that row. Rows that were ignored or
+  replaced are not given.
 - `row.get` converts nothing that could lose something: a text is no number, and
   `NULL` needs an `Option`.
 - The rows of a query outside a transaction are of the moment it was asked. Others can

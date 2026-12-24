@@ -242,6 +242,24 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
+    /// Notes a foreign key whose parent is gone, of rows that referred to it. Their keys
+    /// are compared as it did.
+    pub(super) fn link_lost(
+        &self,
+        child: &'a Arc<Table>,
+        place: usize,
+        parent: &'a Arc<Table>,
+    ) -> Result<()> {
+        let key = child.foreign_keys.get(place);
+        let Some((to, columns)) = key.and_then(|key| key_of(parent, key)) else {
+            return self.link_orphan(child, place);
+        };
+        let mut link = self.link_between(child, place, parent, to, columns)?;
+        link.orphan = true;
+        self.state.borrow_mut().out.links.push(link);
+        Ok(())
+    }
+
     fn new_link(&self, child: &'a Arc<Table>, place: usize) -> Result<Link> {
         let Some(key) = child.foreign_keys.get(place) else {
             return Err(ErrorKind::Internal("a foreign key".to_owned()).into());

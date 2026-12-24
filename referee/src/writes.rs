@@ -23,6 +23,8 @@ pub struct Summary {
     pub ran: u64,
     /// The rows that these changed.
     pub changed: u64,
+    /// The rows that `RETURNING` gave.
+    pub returned: u64,
     /// That both refused for a constraint.
     pub refused: u64,
     /// That we do not run yet.
@@ -33,8 +35,23 @@ pub struct Summary {
     pub findings: Vec<(String, String)>,
 }
 
-/// What a statement did: the rows changed and the last row number, or the error.
-type Done = Result<(u64, Option<i64>), Failed>;
+/// What a statement did, or the error.
+type Done = Result<Did, Failed>;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Did {
+    /// How many rows it changed.
+    changed: u64,
+    /// The last row number.
+    rowid: Option<i64>,
+    /// What `RETURNING` gave, in any order, and the names.
+    rows: Vec<String>,
+}
+
+/// Whether a statement gives rows.
+fn returns(sql: &str) -> bool {
+    is_counted(sql) && sql.contains(" RETURNING ")
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Failed {
@@ -64,15 +81,33 @@ fn is_numbered(connection: &Connection, sql: &str) -> Result<bool, String> {
 
 /// Whether a statement changes rows, and not the schema or a transaction.
 fn is_counted(sql: &str) -> bool {
-    ["INSERT", "UPDATE", "DELETE"]
+    ["INSERT", "UPDATE", "DELETE", "WITH"]
         .iter()
         .any(|verb| sql.starts_with(verb))
 }
 
 fn theirs(connection: &Connection, sql: &str) -> Done {
-    let run = || -> rusqlite::Result<(u64, Option<i64>)> {
-        connection.execute(sql, [])?;
-        Ok((connection.changes(), Some(connection.last_insert_rowid())))
+    let run = || -> rusqlite::Result<Did> {
+        let rows = if returns(sql) {
+            let mut rows = their_lines(connection, sql)?;
+            rows.sort();
+            rows.push(
+                connection
+                    .prepare(sql)?
+                    .column_names()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+            rows
+        } else {
+            connection.execute(sql, [])?;
+            Vec::new()
+        };
+        Ok(Did {
+            changed: connection.changes(),
+            rowid: Some(connection.last_insert_rowid()),
+            rows,
+        })
     };
     run().map_err(|error| Failed {
         constraint: error.sqlite_error_code() == Some(ErrorCode::ConstraintViolation),
@@ -108,23 +143,60 @@ fn plain(line: String) -> String {
     line
 }
 
+/// The rows that a statement gives, as text.
+fn their_lines(connection: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
+    let mut rows = connection.prepare(sql)?;
+    let width = rows.column_count();
+    let mut rows = rows.raw_query();
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut line = String::new();
+        for column in 0..width {
+            line = line + " " + &their_text(row.get_ref(column)?);
+        }
+        found.push(line);
+    }
+    Ok(found)
+}
+
+/// The same for us, and the names.
+fn our_lines(
+    own: &mut Own<'_, MemoryStorage>,
+    sql: &str,
+) -> Result<(Vec<String>, String), otf_sqldb::Error> {
+    let mut rows = own.query(sql, &[])?;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut line = String::new();
+        for value in row.values() {
+            line = line + " " + &our_text(value);
+        }
+        found.push(line);
+    }
+    Ok((found, rows.names().join(" ")))
+}
+
+/// Runs a statement of ours.
+fn ours(own: &mut Own<'_, MemoryStorage>, sql: &str) -> Result<Did, otf_sqldb::Error> {
+    let (changed, rows) = if returns(sql) {
+        let (mut rows, names) = our_lines(own, sql)?;
+        rows.sort();
+        rows.push(names);
+        (own.changes(), rows)
+    } else {
+        (own.execute(sql, &[])?, Vec::new())
+    };
+    Ok(Did {
+        changed,
+        rowid: Some(own.last_insert_rowid()),
+        rows,
+    })
+}
+
 /// The rows of each table, as text.
 fn their_rows(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut found = Vec::new();
-    let read = |sql: &str| -> rusqlite::Result<Vec<String>> {
-        let mut rows = connection.prepare(sql)?;
-        let width = rows.column_count();
-        let mut rows = rows.raw_query();
-        let mut found = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut line = String::new();
-            for column in 0..width {
-                line = line + " " + &their_text(row.get_ref(column)?);
-            }
-            found.push(line);
-        }
-        Ok(found)
-    };
+    let read = |sql: &str| their_lines(connection, sql);
     found.extend(read(OBJECTS)?.into_iter().map(plain));
     for table in tables(connection)? {
         let rows = read(&all_of(&table))?;
@@ -137,18 +209,7 @@ fn our_rows(
     own: &mut Own<'_, MemoryStorage>,
     tables: &[(String, bool)],
 ) -> Result<Vec<String>, otf_sqldb::Error> {
-    let mut read = |sql: &str| -> Result<Vec<String>, otf_sqldb::Error> {
-        let mut rows = own.query(sql, &[])?;
-        let mut found = Vec::new();
-        while let Some(row) = rows.next()? {
-            let mut line = String::new();
-            for value in row.values() {
-                line = line + " " + &our_text(value);
-            }
-            found.push(line);
-        }
-        Ok(found)
-    };
+    let mut read = |sql: &str| our_lines(own, sql).map(|found| found.0);
     let mut found: Vec<_> = read(OBJECTS)?.into_iter().map(plain).collect();
     for table in tables {
         let rows = read(&all_of(table))?;
@@ -203,12 +264,14 @@ fn is_broken(connection: &Connection) -> Result<bool, String> {
     if one("PRAGMA integrity_check(1)").map_err(text)? != "ok" {
         return Ok(true);
     }
-    // One that makes no sense cannot be checked.
-    let broken = connection
-        .prepare("PRAGMA foreign_key_check")
-        .and_then(|mut keys| keys.exists([]))
-        .unwrap_or(false);
-    Ok(broken && connection.is_autocommit())
+    Ok(connection.is_autocommit() && has_orphans(connection))
+}
+
+/// Whether rows refer to nothing.
+fn has_orphans(connection: &Connection) -> bool {
+    // A key that makes no sense cannot be checked.
+    let keys = connection.prepare("PRAGMA foreign_key_check");
+    keys.and_then(|mut keys| keys.exists([])).unwrap_or(false)
 }
 
 /// Whether there are very high row numbers. After the last of all, both have to guess
@@ -301,24 +364,28 @@ fn compare(
     for (place, sql) in all {
         summary.statements += 1;
         let differs = |what: String| Ok(Some((place, what)));
-        let our = own.execute(sql, &[]);
+        let our = ours(&mut own, sql);
         if let Err(error) = &our
             && matches!(error.kind, ErrorKind::Unsupported(_))
         {
             summary.unsupported += 1;
             return Ok(None);
         }
-        let rowid = own.last_insert_rowid();
         let our = our.map_err(|error| failed(&error));
-        let our = our.map(|changed| (changed, Some(rowid)));
         let their = follow(&connection, &mut own, sql, our.is_ok());
         // `RESEARCH.md` §1.8: SQLite can damage its own database.
         let same = match (&our, &their) {
-            (Ok(our), Ok(their)) => !is_counted(sql) || our.0 == their.0,
+            (Ok(our), Ok(their)) => {
+                !is_counted(sql) || (our.changed == their.changed && our.rows == their.rows)
+            }
             (Err(our), Err(their)) => our.constraint == their.constraint,
             _ => false,
         };
-        if is_set_aside(&our, &their) || (!same && is_broken(&connection)?) {
+        // A broken key that SQLite did not see. Only a deferred one may wait.
+        let unseen = matches!((&our, &their), (Err(our), Ok(_)) if our.message.starts_with("FOREIGN KEY"))
+            && has_orphans(&connection)
+            && !made.iter().any(|sql| sql.contains("DEFERRABLE"));
+        if is_set_aside(&our, &their) || unseen || (!same && is_broken(&connection)?) {
             summary.set_aside += 1;
             return Ok(None);
         }
@@ -326,18 +393,30 @@ fn compare(
             (Ok(our), Ok(their)) => {
                 summary.ran += 1;
                 if is_counted(sql) {
-                    summary.changed += our.0;
-                    if our.0 != their.0 {
-                        return differs(format!("we changed {} rows, SQLite {}", our.0, their.0));
+                    summary.changed += our.changed;
+                    if our.changed != their.changed {
+                        let what = (our.changed, their.changed);
+                        return differs(format!("we changed {} rows, SQLite {}", what.0, what.1));
                     }
                 }
-                if our.0 > 0 && our.1 != their.1 && is_numbered(&connection, sql)? {
+                if our.changed > 0 && our.rowid != their.rowid && is_numbered(&connection, sql)? {
                     let far = |row: Option<i64>| row.is_some_and(|row| row > 1 << 40);
-                    if guesses(&connection)? || (far(our.1) && far(their.1)) {
+                    if guesses(&connection)? || (far(our.rowid) && far(their.rowid)) {
                         summary.set_aside += 1;
                         return Ok(None);
                     }
-                    return differs(format!("we inserted row {:?}, SQLite {:?}", our.1, their.1));
+                    return differs(format!(
+                        "we inserted row {:?}, SQLite {:?}",
+                        our.rowid, their.rowid
+                    ));
+                }
+                summary.returned += our.rows.len().saturating_sub(1) as u64;
+                if let Some(what) = first_difference(&our.rows, &their.rows) {
+                    if guesses(&connection)? {
+                        summary.set_aside += 1;
+                        return Ok(None);
+                    }
+                    return differs(format!("of RETURNING, {what}"));
                 }
             }
             (Err(our), Err(their)) => {
@@ -744,6 +823,55 @@ impl Writer {
         )
     }
 
+    /// The same with `RETURNING`.
+    fn returning(&mut self, sql: String) -> String {
+        let is = |name: &str| {
+            let word = |word: &str| word.split('(').next() == Some(name);
+            sql.split(' ').take(5).any(word)
+        };
+        let Some((table, columns)) = self.tables.iter().find(|(name, _)| is(name)).cloned() else {
+            return sql;
+        };
+        let shown: Vec<_> = (0..1 + self.rng.index(3))
+            .map(|_| {
+                let one = columns[self.rng.index(columns.len())].clone();
+                // SQLite may look at another table once, or each time that a foreign key
+                // has changed it, as its indexes have it.
+                let (other, others) = if self.related {
+                    (table.clone(), columns.clone())
+                } else {
+                    self.tables[self.rng.index(self.tables.len())].clone()
+                };
+                let two = others[self.rng.index(others.len())].clone();
+                match self.rng.below(14) {
+                    0..=2 => "*".to_owned(),
+                    3 => "rowid".to_owned(),
+                    4 => format!("{table}.{one} AS x"),
+                    5 | 6 => self.expression(&columns),
+                    7 => format!("(SELECT count(*) FROM {table})"),
+                    8 => format!("(SELECT count({two}) FROM {other} NOT INDEXED)"),
+                    9 => {
+                        format!("EXISTS (SELECT 1 FROM {other} AS o WHERE o.{two} = {table}.{one})")
+                    }
+                    10 => format!("(SELECT count(y) FROM (SELECT {one} AS y FROM {table}))"),
+                    11 => format!("{one} IN (SELECT {two} FROM {other})"),
+                    _ => one,
+                }
+            })
+            .collect();
+        // Which row comes first is seen by what the others are then.
+        let sql = if sql.starts_with("DELETE") && !sql.contains("NOT INDEXED") {
+            sql.replacen(
+                &format!("FROM {table}"),
+                &format!("FROM {table} NOT INDEXED"),
+                1,
+            )
+        } else {
+            sql
+        };
+        format!("{sql} RETURNING {}", shown.join(", "))
+    }
+
     /// One that changes the schema.
     fn change(&mut self) -> String {
         let (table, columns) = self.tables[self.rng.index(self.tables.len())].clone();
@@ -800,7 +928,12 @@ impl Writer {
             let next = if self.rng.percent(8) {
                 self.change()
             } else {
-                self.statement()
+                let next = self.statement();
+                if self.rng.percent(30) {
+                    self.returning(next)
+                } else {
+                    next
+                }
             };
             all.push(next);
         }
@@ -945,6 +1078,7 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
             all.ran += found.ran;
             all.changed += found.changed;
             all.refused += found.refused;
+            all.returned += found.returned;
             all.unsupported += found.unsupported;
             all.set_aside += found.set_aside;
             all.findings.extend(found.findings);
@@ -966,11 +1100,13 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
 #[must_use]
 pub fn summarize(summary: &Summary) -> String {
     let mut text = format!(
-        "{} statements compared with SQLite, {} ran in both and changed {} rows, {} broke a \
+        "{} statements compared with SQLite, {} ran in both, changed {} rows and \
+         returned {}, {} broke a \
          constraint in both, {} not supported yet, {} set aside, {} differences.",
         summary.statements,
         summary.ran,
         summary.changed,
+        summary.returned,
         summary.refused,
         summary.unsupported,
         summary.set_aside,

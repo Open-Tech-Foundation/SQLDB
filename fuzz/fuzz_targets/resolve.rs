@@ -146,7 +146,7 @@ fuzz_target!(|bytes: &[u8]| {
     let returning = resolved
         .root_write()
         .and_then(|write| write.returning.as_ref());
-    let returned = returning.map_or(0, |(_, columns)| columns.len());
+    let returned = returning.map_or(0, |returning| returning.columns.len());
     let width = resolved
         .root()
         .map_or(returned, |query| query.columns.len());

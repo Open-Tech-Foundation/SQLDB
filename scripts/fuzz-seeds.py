@@ -191,6 +191,9 @@ for number, script in enumerate([
     "PRAGMA foreign_keys = OFF; DROP TABLE p; PRAGMA foreign_keys = ON; INSERT INTO c VALUES (1, 1)",
     "SAVEPOINT a; INSERT INTO w VALUES (1, 2); RELEASE a; REPLACE INTO w VALUES (1, 3)",
     "INSERT INTO sqlite_sequence VALUES ('p', 'x'); INSERT INTO p(a) VALUES (1); DELETE FROM sqlite_sequence",
+    "INSERT INTO p(a) VALUES (7), (8) RETURNING *, rowid, (SELECT count(*) FROM p);"
+    "UPDATE p SET id = id + 9 RETURNING b, id IN (SELECT p FROM c);"
+    "DELETE FROM p RETURNING a, (SELECT max(a) FROM p); DELETE FROM w RETURNING *",
 ]):
     seed("script", f"new-{number}", b"\0\0\0" + script.encode())
     seed("script", f"made-{number}", b"\1\0\0" + script.encode())

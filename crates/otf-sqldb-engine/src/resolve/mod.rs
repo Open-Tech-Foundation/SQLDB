@@ -171,7 +171,7 @@ pub(crate) fn later(
         Err(Error {
             kind: ErrorKind::NoSuch { .. } | ErrorKind::Invalid(_),
             ..
-        }) => resolver.link_orphan(table, later.key)?,
+        }) => resolver.link_lost(table, later.key, &later.parent)?,
         Err(error) => return Err(error),
     }
     resolver.finish().map(Some)
@@ -425,6 +425,10 @@ struct State<'a> {
     tables: BTreeMap<Box<str>, Known>,
     /// The scopes that names were found in, one after another.
     found: Vec<ScopeId>,
+    /// While `RETURNING` is resolved, the table that the statement changes, and how
+    /// often it was met there. A query that reads it depends on the row.
+    changing: Option<Box<str>>,
+    met: usize,
     spent: usize,
 }
 
@@ -601,6 +605,19 @@ impl<'a> Resolver<'a> {
         let id = QueryId(number(state.out.queries.len())?);
         state.out.queries.push(Query::default());
         Ok(id)
+    }
+
+    /// Notes that a table is read.
+    fn meet(&self, table: &Table) {
+        let mut state = self.state.borrow_mut();
+        if state.changing.as_ref() == Some(&table.name) {
+            state.met = state.met.saturating_add(1);
+        }
+    }
+
+    /// How often `RETURNING` has read the table that changes.
+    fn met(&self) -> usize {
+        self.state.borrow().met
     }
 
     /// Changes a query that was pushed before.

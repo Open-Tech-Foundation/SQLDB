@@ -41,7 +41,7 @@ pub use error::{Constraint, ConstraintKind, Error, ErrorCode, ErrorKind, Result,
 pub use functions::{Function, FunctionKind};
 pub use host::{Host, Session, System};
 pub use listing::{Lister, Listing};
-pub use machine::{Base, Later, Row, Rows, RunLimits, Stop};
+pub use machine::{Base, KeptRows, Later, Row, Rows, RunLimits, Stop};
 pub use policy::{Access, Action, AllowAll, Inside, NoSchemaChanges, Policy, ReadOnly};
 pub use program::Program;
 pub use resolve::{ForeignKeys, QueryLimits, permit, resolve};

@@ -354,6 +354,9 @@ fn sqldb_run(
         parsed.is_some_and(|parsed| match &parsed.statement {
             Statement::Select(_) | Statement::Pragma(_, None) => true,
             Statement::Pragma(name, _) => Lister::named(&name.name.text).is_some(),
+            Statement::Insert(insert) => !insert.returning.is_empty(),
+            Statement::Update(update) => !update.returning.is_empty(),
+            Statement::Delete(delete) => !delete.returning.is_empty(),
             _ => false,
         })
     });

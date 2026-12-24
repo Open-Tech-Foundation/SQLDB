@@ -643,6 +643,7 @@ impl<'a> Resolver<'a> {
                 kind: SourceKind::Table(Arc::clone(table)),
                 indexed,
             };
+            self.meet(table);
             return self.push_source(source, SourceNames::Table(Arc::clone(table)));
         }
         let Some(view) = self.schema.view(text) else {
