@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use otf_sqldb_engine::{
-    ErrorKind, ForeignKeys, Later, Making, Program, QueryLimits, Schema, Session, Undoes,
+    ErrorKind, ForeignKeys, Later, Lister, Making, Program, QueryLimits, Schema, Session, Undoes,
     change_schema, check_later, compile, permit, resolve,
 };
 use otf_sqldb_format::{Header, PageNumber};
 use otf_sqldb_storage::{Changes, Database, Reader, Savepoint, Source, Storage};
-use otf_sqldb_syntax::{Begin, Name, Parsed, PragmaValue, Statement, parse};
+use otf_sqldb_syntax::{Begin, Name, ObjectName, Parsed, PragmaValue, Statement, parse};
 
 use crate::rows::Running;
 use crate::{Error, Options, Result, Rows, Value};
@@ -103,7 +103,39 @@ fn invalid(why: &str) -> Error {
 }
 
 fn gives_rows(statement: &Statement) -> bool {
-    matches!(statement, Statement::Select(_) | Statement::Pragma(_, None))
+    match statement {
+        Statement::Select(_) | Statement::Pragma(_, None) => true,
+        Statement::Pragma(name, _) => Lister::named(&name.name.text).is_some(),
+        _ => false,
+    }
+}
+
+/// A pragma that describes the schema, as the query it stands for.
+fn listing(name: &ObjectName, value: Option<&PragmaValue>) -> Result<Option<String>> {
+    let Some(lister) = Lister::named(&name.name.text) else {
+        return Ok(None);
+    };
+    if let Some(schema) = &name.schema
+        && !schema.text.eq_ignore_ascii_case("main")
+    {
+        let kind = ErrorKind::NoSuch {
+            what: "database",
+            name: schema.text.to_string(),
+        };
+        return Err(kind.into());
+    }
+    let pragma = lister.name();
+    let given = value.map(|value| match value {
+        PragmaValue::Name(name) => &*name.text,
+        PragmaValue::Number(number) => number,
+    });
+    Ok(Some(match given {
+        None => format!("SELECT * FROM pragma_{pragma}"),
+        Some(text) => {
+            let text = text.replace('\'', "''");
+            format!("SELECT * FROM pragma_{pragma}('{text}')")
+        }
+    }))
 }
 
 /// The one statement in a text. `None` if there is only space and comments.
@@ -190,6 +222,9 @@ impl<'d, S: Storage> Connection<'d, S> {
         let parsed = parsed.filter(|parsed| gives_rows(&parsed.statement));
         let parsed = parsed.ok_or_else(|| invalid("no query: use execute()"))?;
         self.start(&parsed, parameters)?;
+        if self.prepare_listing(&parsed.statement)? {
+            return self.rows();
+        }
         if let Statement::Pragma(name, _) = &parsed.statement {
             permit(&parsed, sql, &*self.options.policy)?;
             let value = self.pragma_value(&name.name)?;
@@ -231,6 +266,9 @@ impl<'d, S: Storage> Connection<'d, S> {
             if matches!(parsed.statement, Statement::Select(_)) {
                 self.parameters.clear();
                 self.prepare(&parsed, sql)?;
+                let mut rows = self.rows()?;
+                while rows.next()?.is_some() {}
+            } else if self.prepare_listing(&parsed.statement)? {
                 let mut rows = self.rows()?;
                 while rows.next()?.is_some() {}
             } else if let Statement::Pragma(name, None) = &parsed.statement {
@@ -347,6 +385,23 @@ impl<'d, S: Storage> Connection<'d, S> {
             self.state = State::Nothing;
         }
         done
+    }
+
+    /// The same for a pragma that describes the schema. `false` if it is none.
+    fn prepare_listing(&mut self, statement: &Statement) -> Result<bool> {
+        let Statement::Pragma(name, value) = statement else {
+            return Ok(false);
+        };
+        let Some(sql) = listing(name, value.as_ref())? else {
+            return Ok(false);
+        };
+        let parsed = parse(&sql, 0, &Options::default().statements)?;
+        let parsed = parsed.ok_or_else(|| invalid("no query"))?;
+        self.parameters.clear();
+        // Nobody has seen the text that a place would be in.
+        self.prepare(&parsed, &sql)
+            .map_err(|error| Error { at: None, ..error })?;
+        Ok(true)
     }
 
     fn compile_query(&mut self, parsed: &Parsed, sql: &str) -> Result<()> {

@@ -66,3 +66,9 @@ SELECT strftime('%x', 0), strftime('%', 0), strftime('', 0), strftime(NULL, 0), 
 NULL NULL  NULL NULL 1704067200.000 -0001-05
 SELECT timediff('2024-02-29', '2023-02-28 12:00'), timediff('2023-02-28 12:00', '2024-02-29'), timediff('2024-01-01', '2024-01-01'), timediff('x', 0)
 +0001-00-00 12:00:00.000 -0001-00-00 12:00:00.000 +0000-00-00 00:00:00.000 NULL
+SELECT format('%.1g %.1g %.2g %.0e', 0.2496, 0.24996, 0.12499, 2.4996), format('%.1g %.2g', 0.2500001, 0.125)
+0.2 0.2 0.12 2e+00 0.3 0.13
+SELECT date('2000-01-31', '+1 month', 'floor'), date('1900-01-31', '+1 month', 'floor'), date('2024-01-31', '+1 month', 'floor')
+2000-02-29 1900-02-28 2024-02-29
+SELECT hex(char(1114111)), hex(char(1114110)), hex(char(1114112))
+F48FBFBF F48FBFBE EFBFBD

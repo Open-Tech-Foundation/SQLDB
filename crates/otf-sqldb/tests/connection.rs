@@ -5,12 +5,12 @@
     clippy::arithmetic_side_effects
 )]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use otf_sqldb::{
-    Connection, Database, ErrorCode, Host, MemoryStorage, Mode, NoSchemaChanges, Options, ReadOnly,
-    Value, params,
+    Access, Action, Connection, Database, ErrorCode, Host, MemoryStorage, Mode, NoSchemaChanges,
+    Options, Policy, ReadOnly, Value, params,
 };
 use otf_sqldb_storage::{Reader, Source};
 
@@ -792,8 +792,236 @@ fn policies() {
         assert_eq!(code(&mut conn, sql), ErrorCode::Denied, "{sql}");
     }
     assert_eq!(rows(&mut conn, "PRAGMA foreign_keys"), "1");
+    assert_eq!(rows(&mut conn, "PRAGMA table_info(t)"), "0 a  0 NULL 0");
+    assert_eq!(rows(&mut conn, "PRAGMA table_info = t"), "0 a  0 NULL 0");
     conn.execute_script("BEGIN; SELECT * FROM t; COMMIT")
         .unwrap();
+}
+
+/// Refuses one pragma, and remembers for what it was asked.
+#[derive(Default)]
+struct NoColumns(Mutex<Vec<String>>);
+
+impl Policy for NoColumns {
+    fn allows(&self, access: &Access<'_>) -> bool {
+        self.0.lock().unwrap().push(format!("{:?}", access.action));
+        !matches!(
+            access.action,
+            Action::Pragma {
+                name: "table_info",
+                ..
+            }
+        )
+    }
+}
+
+#[test]
+fn a_policy_decides_about_listings() {
+    let policy = Arc::new(NoColumns::default());
+    let mut options = Options::default();
+    options.policy = policy.clone();
+    let (_, db) = database(options);
+    let mut conn = db.connect();
+    conn.execute_script("CREATE TABLE t (a)").unwrap();
+    for sql in [
+        "PRAGMA table_info(t)",
+        "PRAGMA Table_Info = t",
+        "SELECT 1 FROM pragma_table_info('t')",
+        "SELECT (SELECT name FROM PRAGMA_TABLE_INFO('t'))",
+    ] {
+        let found = conn.query(sql, &[]).map(|_| ()).unwrap_err();
+        assert_eq!(found.code(), ErrorCode::Denied, "{sql}");
+        assert_eq!(code(&mut conn, sql), ErrorCode::Denied, "{sql}");
+    }
+    policy.0.lock().unwrap().clear();
+    assert_eq!(rows(&mut conn, "PRAGMA index_list(t)"), "");
+    assert_eq!(
+        *policy.0.lock().unwrap(),
+        [r#"Pragma { name: "index_list", value: false }"#]
+    );
+}
+
+#[test]
+fn listings_describe_the_schema() {
+    let (_, db) = new();
+    let mut conn = db.connect();
+    conn.execute_script(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR(9) NOT NULL DEFAULT 'x' UNIQUE);
+         CREATE TABLE u (t REFERENCES t, \"it's\");
+         CREATE VIEW v AS SELECT name FROM t",
+    )
+    .unwrap();
+    let columns = "0 id INTEGER 0 NULL 1 | 1 name VARCHAR(9) 1 'x' 0";
+    for sql in [
+        "PRAGMA table_info(t)",
+        "PRAGMA table_info('T')",
+        "PRAGMA main.table_info(t)",
+        "PRAGMA table_info = \"t\"",
+        "SELECT * FROM pragma_table_info('t')",
+    ] {
+        assert_eq!(rows(&mut conn, sql), columns, "{sql}");
+    }
+    let given = conn.query("PRAGMA table_info(t)", &[]).unwrap();
+    let names: Vec<_> = given.names().iter().map(|name| &**name).collect();
+    assert_eq!(
+        names,
+        ["cid", "name", "type", "notnull", "dflt_value", "pk"]
+    );
+    drop(given);
+    // The name can be a parameter, though it is only known when the query runs.
+    let mut given = conn
+        .query("SELECT name FROM pragma_table_info(?)", &params!["u"])
+        .unwrap();
+    assert_eq!(
+        given.next().unwrap().unwrap().get::<String>(0).unwrap(),
+        "t"
+    );
+    drop(given);
+    let list = "main sqlite_schema table 5 0 0 | main t table 2 0 0 | main u table 2 0 0 \
+                | main v view 1 0 0";
+    assert_eq!(rows(&mut conn, "PRAGMA table_list"), list);
+    assert_eq!(rows(&mut conn, "PRAGMA table_list(v)"), "main v view 1 0 0");
+    assert_eq!(
+        rows(&mut conn, "PRAGMA table_info(v)"),
+        "0 name VARCHAR(9) 0 NULL 0"
+    );
+    assert_eq!(
+        rows(&mut conn, "PRAGMA foreign_key_list(u)"),
+        "0 0 t t NULL NO ACTION NO ACTION NONE"
+    );
+    assert_eq!(rows(&mut conn, "PRAGMA database_list"), "0 main ");
+    assert_eq!(
+        rows(&mut conn, "PRAGMA collation_list"),
+        "0 RTRIM | 1 NOCASE | 2 BINARY"
+    );
+    // A transaction sees what it made, and no one else does.
+    conn.execute_script("BEGIN; CREATE INDEX i ON u (t); PRAGMA index_list(u)")
+        .unwrap();
+    assert_eq!(rows(&mut conn, "PRAGMA index_list(u)"), "0 i 0 c 0");
+    assert_eq!(rows(&mut db.connect(), "PRAGMA index_list(u)"), "");
+    conn.execute_script("ROLLBACK").unwrap();
+    assert_eq!(rows(&mut conn, "PRAGMA index_list(u)"), "");
+}
+
+#[test]
+fn listings_name_what_there_is() {
+    let (_, db) = new();
+    let mut conn = db.connect();
+    let names = rows(&mut conn, "PRAGMA pragma_list");
+    for name in names.split(" | ") {
+        // Those that need a name say so, and none is unknown.
+        let mut ask = |sql: String| conn.query(&sql, &[]).map(|_| ());
+        if let Err(error) = ask(format!("PRAGMA {name}")) {
+            assert!(error.to_string().contains("needs the name"), "{error}");
+            ask(format!("PRAGMA {name}(x)")).unwrap();
+        }
+    }
+    let functions = "SELECT count(*), sum(name = 'abs'), sum(name = 'max' AND type = 'a'),
+        sum(name = 'coalesce'), sum(name = 'row_number') FROM pragma_function_list";
+    let found = rows(&mut conn, functions);
+    assert!(found.ends_with(" 1 1 1 0"), "{found}");
+}
+
+#[test]
+fn listings_that_make_no_sense() {
+    let (_, db) = new();
+    let mut conn = db.connect();
+    conn.execute_script("CREATE TABLE t (a); CREATE VIEW v AS SELECT nosuch FROM t")
+        .unwrap();
+    for (sql, why) in [
+        ("PRAGMA table_info", "needs the name"),
+        ("SELECT * FROM pragma_table_info", "needs the name"),
+        ("SELECT * FROM pragma_table_info()", "needs the name"),
+        ("PRAGMA collation_list(x)", "takes no argument"),
+        ("PRAGMA temp.table_info(t)", "no such database: temp"),
+        ("SELECT * FROM pragma_table_info('t', 'temp')", "'main'"),
+        ("SELECT * FROM pragma_table_info('t', 'main', 1)", "'main'"),
+        ("PRAGMA table_info(v)", "nosuch"),
+        ("SELECT * FROM pragma_nosuch('t')", "pragma_nosuch"),
+        ("SELECT * FROM pragma_table_info(nosuch)", "nosuch"),
+        (
+            "SELECT * FROM pragma_table_info(p.name) p",
+            "its own columns",
+        ),
+        (
+            "SELECT * FROM pragma_table_info(s.name) p, sqlite_schema s",
+            "to its right",
+        ),
+        (
+            "SELECT * FROM sqlite_schema s RIGHT JOIN pragma_table_info(s.name) p",
+            "RIGHT or FULL JOIN",
+        ),
+        ("INSERT INTO pragma_table_info VALUES (1)", "needs the name"),
+        (
+            "INSERT INTO pragma_table_list VALUES (1)",
+            "pragma_table_list",
+        ),
+    ] {
+        let found = error(&mut conn, sql);
+        assert!(found.contains(why), "{sql}: {found}");
+    }
+    let found = conn.execute("PRAGMA table_info(t)", &[]).unwrap_err();
+    assert!(found.to_string().contains("use query()"), "{found}");
+    // A view that makes no sense is listed all the same.
+    assert_eq!(rows(&mut conn, "PRAGMA table_list(v)"), "main v view 0 0 0");
+}
+
+/// Each view is small enough, and each table, but not all of them together.
+#[test]
+fn listings_count_as_a_whole() {
+    let columns: Vec<_> = (0..90).map(|column| format!("c{column}")).collect();
+    let columns = columns.join(", ");
+    let of = |many: usize, what: &str| {
+        (0..many)
+            .map(|place| what.replace('?', &place.to_string()) + ";")
+            .collect::<String>()
+    };
+    let tables = of(290, &format!("CREATE TABLE t?({columns})"));
+    let wide = vec![&*columns; 20].join(", ");
+    let views = of(
+        20,
+        &format!("CREATE VIEW v? AS SELECT count(*) FROM (SELECT {wide} FROM t)"),
+    );
+    for (script, one) in [
+        (tables, "SELECT count(*) FROM pragma_table_info('t7')"),
+        (
+            format!("CREATE TABLE t({columns}); {views}"),
+            "SELECT count(*) FROM pragma_table_list('v7')",
+        ),
+    ] {
+        let (storage, db) = new();
+        db.connect().execute_script(&script).unwrap();
+        drop(db);
+        let mut options = Options::default();
+        options.queries.expanded = 25_000;
+        let db = Database::open(storage.another(), options).unwrap();
+        let mut conn = db.connect();
+        rows(&mut conn, one);
+        let all = "SELECT count(*) FROM sqlite_schema s, pragma_table_info(s.name) p";
+        assert_eq!(code(&mut conn, all), ErrorCode::LimitExceeded);
+    }
+}
+
+/// Views that multiply cannot make a listing large.
+#[test]
+fn listings_have_limits() {
+    let mut views = "CREATE TABLE t (a); CREATE VIEW v0 AS SELECT * FROM t;".to_owned();
+    for view in 1..30 {
+        let last = view - 1;
+        views += &format!("CREATE VIEW v{view} AS SELECT x.a FROM v{last} x, v{last} y;");
+    }
+    let (storage, db) = new();
+    db.connect().execute_script(&views).unwrap();
+    drop(db);
+    let db = Database::open(storage.another(), Options::untrusted()).unwrap();
+    let mut conn = db.connect();
+    for sql in ["PRAGMA table_list", "PRAGMA table_info(v29)"] {
+        assert_eq!(code(&mut conn, sql), ErrorCode::LimitExceeded, "{sql}");
+    }
+    assert_eq!(
+        rows(&mut conn, "PRAGMA table_info(v2)"),
+        "0 a BLOB 0 NULL 0"
+    );
 }
 
 #[test]

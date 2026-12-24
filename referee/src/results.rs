@@ -1153,6 +1153,76 @@ pub fn these(directory: &Path, script: &str) -> Result<Summary, String> {
     Ok(summary)
 }
 
+/// Compares what the pragmas say about random tables, indexes and views that make sense.
+///
+/// # Errors
+///
+/// When the tables cannot be made.
+pub fn listed(directory: &Path, seed: u64) -> Result<Summary, String> {
+    let mut writer = Joined::new(seed);
+    let mut made = writer.made();
+    for view in 0..20 {
+        made.push(format!("CREATE VIEW v{view} AS {}", writer.statement().0));
+    }
+    let mut rng = Rng::new(seed);
+    made.extend(schema::definitions(&mut rng));
+    // Keys are listed even if the tables do not exist.
+    let does = ["", " ON DELETE CASCADE", " ON UPDATE SET NULL MATCH FULL"];
+    let does = does[rng.index(does.len())];
+    made.push(format!(
+        "CREATE TABLE child(a REFERENCES n{does}, b, c DEFAULT (1 + 2), d AS (a) STORED, e AS (b),
+         FOREIGN KEY (b, c) REFERENCES \"No One\"(x, y) ON UPDATE RESTRICT ON DELETE SET DEFAULT,
+         UNIQUE (b) ON CONFLICT REPLACE, UNIQUE (c, a))"
+    ));
+    made.push("CREATE INDEX later ON child(b + c, a DESC)".to_owned());
+    let told = |error| format!("seed {seed}: {error}");
+    let mut table = Table::new(directory, &made).map_err(told)?;
+    // SQLite can say that a view has no columns only because another makes no sense
+    // (docs/RESEARCH.md, 1.9).
+    let before = made.len();
+    made.retain(|sql| {
+        let view = sql
+            .strip_prefix("CREATE VIEW ")
+            .and_then(|sql| sql.split(' ').next());
+        let view = view.map(|name| name.split('(').next().unwrap_or(name));
+        view.is_none_or(|name| {
+            let sql = format!("SELECT * FROM {name}");
+            table.connection.prepare(&sql).is_ok()
+        })
+    });
+    if made.len() < before {
+        table = Table::new(directory, &made).map_err(told)?;
+    }
+    let mut summary = Summary::default();
+    let mut differ = Vec::new();
+    let objects = "(SELECT name AS n FROM sqlite_schema WHERE type <> 'trigger') s";
+    for query in [
+        "SELECT * FROM pragma_table_list WHERE schema = 'main'".to_owned(),
+        format!("SELECT n, p.* FROM {objects}, pragma_table_list(n) p WHERE schema = 'main'"),
+        format!("SELECT n, p.* FROM {objects}, pragma_table_info(n) p ORDER BY n, cid"),
+        format!("SELECT n, p.* FROM {objects}, pragma_table_xinfo(n) p ORDER BY n, cid"),
+        format!("SELECT n, p.* FROM {objects}, pragma_index_list(n) p ORDER BY n, seq"),
+        format!("SELECT n, p.* FROM {objects}, pragma_index_info(n) p ORDER BY n, seqno"),
+        format!("SELECT n, p.* FROM {objects}, pragma_index_xinfo(n) p ORDER BY n, seqno"),
+        format!("SELECT n, p.* FROM {objects}, pragma_foreign_key_list(n) p ORDER BY n, id, seq"),
+        "SELECT * FROM pragma_foreign_key_list('CHILD')".to_owned(),
+        "SELECT * FROM pragma_index_list('child')".to_owned(),
+        "SELECT * FROM pragma_table_xinfo('n')".to_owned(),
+    ] {
+        let defined = if query.contains("list WHERE") || query.contains("schema = ") {
+            Defined::Rows
+        } else {
+            Defined::Order
+        };
+        if let Err(what) = table.compare((&query, defined), &mut summary) {
+            differ.push(((query, defined), what));
+        }
+    }
+    drop(table);
+    shrink(directory, &made, differ, &mut summary);
+    Ok(summary)
+}
+
 /// Compares random calls of functions, without a table.
 ///
 /// # Errors
@@ -1186,10 +1256,11 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
         std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
         while Instant::now() < until && all.lock().unwrap().findings.len() < 50 {
             let seed = next.fetch_add(1, Ordering::Relaxed);
-            // Functions alone, one table and several take turns.
-            let found = match seed % 5 {
-                0 => called(&directory, seed)?,
-                1 | 2 => round(&directory, seed)?,
+            // Listings, functions alone, one table and several take turns.
+            let found = match seed % 10 {
+                0 => listed(&directory, seed)?,
+                5 => called(&directory, seed)?,
+                1 | 2 | 6 | 7 => round(&directory, seed)?,
                 _ => joined(&directory, seed)?,
             };
             let mut all = all.lock().unwrap();

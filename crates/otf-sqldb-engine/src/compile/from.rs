@@ -10,6 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use otf_sqldb_syntax::Binary;
 
@@ -20,6 +21,9 @@ use crate::program::{Instruction, Register};
 use crate::resolved::{Expr, ExprId, Item, Join, QueryId, Select, SourceId, SourceKind};
 use crate::sort::SortOrder;
 use crate::table::TableKind;
+
+/// How many rows a listing seems to have.
+const LISTED: u64 = 8;
 
 type GroupId = usize;
 type OuterId = usize;
@@ -436,6 +440,9 @@ impl<'a> Compiler<'a> {
         let mut exprs: Vec<_> = own.copied().collect();
         exprs.extend(tree.groups.iter().flat_map(|group| &group.filters));
         exprs.extend(tree.outers.iter().flat_map(|outer| &outer.on));
+        let root = tree.groups.len().saturating_sub(1);
+        let sources = tree.sources(root);
+        exprs.extend(sources.iter().filter_map(|source| self.listed_for(*source)));
         exprs.extend(out.order_by.iter().filter_map(|(key, _)| match key {
             SortKey::Expr(expr) => Some(*expr),
             SortKey::Column(_) => None,
@@ -510,6 +517,32 @@ impl<'a> Compiler<'a> {
             last: place.saturating_add(1),
             again: self.label()?,
             body: self.label()?,
+        })
+    }
+
+    /// What a listing is asked for.
+    fn listed_for(&self, source: SourceId) -> Option<ExprId> {
+        match self.resolved.source(source).kind {
+            SourceKind::Listed(_, name) => name,
+            _ => None,
+        }
+    }
+
+    /// Whether nothing in an item waits for a table that has no row yet.
+    fn ready(&self, tree: &Tree, node: Node, unbound: &BTreeSet<SourceId>) -> bool {
+        let inside = match node {
+            Node::Source(source) => BTreeSet::from([source]),
+            Node::Outer(outer) => {
+                let outer = tree.outers.get(outer).into_iter();
+                let sides = outer.flat_map(|outer| [outer.left, outer.right]);
+                sides.flat_map(|side| tree.sources(side)).collect()
+            }
+        };
+        let mut names = inside.iter().filter_map(|source| self.listed_for(*source));
+        names.all(|name| {
+            let uses = self.uses(name);
+            uses.iter()
+                .all(|source| inside.contains(source) || !unbound.contains(source))
         })
     }
 
@@ -705,7 +738,7 @@ impl<'a> Compiler<'a> {
             while !left.is_empty() {
                 let mut next = None;
                 for (place, (item, node)) in left.iter().enumerate() {
-                    if order.is_empty() && *item != start {
+                    if order.is_empty() && *item != start || !self.ready(tree, *node, &unbound) {
                         continue;
                     }
                     let (cost, found) = self.cost(tree, *node, terms, &unbound)?;
@@ -714,7 +747,7 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 let Some((place, cost, found)) = next else {
-                    return Err(internal("an order of tables"));
+                    break;
                 };
                 total = total.saturating_add(rows.saturating_mul(cost));
                 rows = rows.saturating_mul(found);
@@ -734,12 +767,14 @@ impl<'a> Compiler<'a> {
                 }
                 order.push(node);
             }
-            if best.as_ref().is_none_or(|(least, _)| total < *least) {
+            // Not all can be the first.
+            let whole = left.is_empty();
+            if whole && best.as_ref().is_none_or(|(least, _)| total < *least) {
                 best = Some((total, order));
             }
         }
-        best.map(|(_, order)| order)
-            .ok_or_else(|| internal("an order of tables"))
+        // As written, a table comes after those it can use.
+        Ok(best.map_or_else(|| items.clone(), |(_, order)| order))
     }
 
     /// What it costs to find the rows of an item, and how many they may be.
@@ -784,6 +819,7 @@ impl<'a> Compiler<'a> {
                 Ok((access.cost, access.rows))
             }
             SourceKind::Query(_) => Ok((ROWS / 256, ROWS / 256)),
+            SourceKind::Listed(..) => Ok((LISTED, LISTED)),
             _ => Ok((1, 1)),
         }
     }
@@ -852,6 +888,39 @@ impl<'a> Compiler<'a> {
                     self.emit(Instruction::Copy { from, to })?;
                 }
                 return Ok(());
+            }
+            SourceKind::Listed(listing, name) => {
+                if unsorted {
+                    self.sorter(out)?;
+                }
+                if name.is_some_and(|name| !self.bound(name, state)) {
+                    let what = "a table function that is asked about a table which RIGHT or \
+                        FULL JOIN reads later";
+                    return Err(unsupported(what));
+                }
+                let columns = listing.lister().columns().len();
+                let store = count(self.program.stores.len())?;
+                self.program.stores.push(count(columns)?);
+                let own = count(self.program.listings.len())?;
+                self.program.listings.push(Arc::clone(listing));
+                let pragma = listing.lister().name();
+                self.program.plan.push(format!("SCAN pragma_{pragma}"));
+                let name = match name {
+                    None => None,
+                    Some(name) => {
+                        let to = self.take(1)?;
+                        self.value(*name, to)?;
+                        Some(to)
+                    }
+                };
+                self.emit(Instruction::List {
+                    listing: own,
+                    name,
+                    store,
+                })?;
+                let to = self.registers_for(id, columns)?;
+                let place = self.take(1)?;
+                return self.fetch(store, place, to, state);
             }
             SourceKind::Row(_) => return Err(internal("a source of rows")),
         };

@@ -9,6 +9,7 @@ use otf_sqldb_syntax::Binary;
 use crate::affinity::Affinity;
 use crate::aggregate::Grouping;
 use crate::error::{Constraint, ErrorKind, Result};
+use crate::listing::Listing;
 use crate::resolved::{Comparison, Fixed};
 use crate::sort::{SortOrder, Sorting};
 use crate::value::OwnedValue;
@@ -375,6 +376,12 @@ pub(crate) enum Instruction {
         store: u32,
         first: Register,
     },
+    /// Fills a store with what a listing has, or only what it has for a name.
+    List {
+        listing: u32,
+        name: Option<Register>,
+        store: u32,
+    },
     /// Copies the row with the number in `place`, and adds one to that. Jumps if there
     /// is none.
     Fetch {
@@ -710,6 +717,8 @@ pub struct Program {
     pub(crate) sets: Vec<SetOf>,
     /// For [`Instruction::Put`]: how many values a row has.
     pub(crate) stores: Vec<u32>,
+    /// For [`Instruction::List`].
+    pub(crate) listings: Vec<Arc<Listing>>,
     /// For [`Instruction::CompareRows`].
     pub(crate) comparisons: Vec<Vec<Comparison>>,
     /// For [`Instruction::Group`].
@@ -1004,6 +1013,17 @@ impl Program {
                         && register(to)
                 }
                 I::Drop { store } | I::Unmark { store } => stored(store).is_some(),
+                I::List {
+                    listing,
+                    name,
+                    store,
+                } => {
+                    let listing = self.listings.get(*listing as usize);
+                    let width = listing.map(|own| own.lister().columns().len());
+                    width.is_some()
+                        && width == stored(store).map(|width| *width as usize)
+                        && name.as_ref().is_none_or(register)
+                }
                 I::Put { store, first } => {
                     stored(store).is_some_and(|width| range(first, *width as usize))
                 }
@@ -1190,6 +1210,7 @@ impl Instruction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listing::Lister;
 
     const ORDER: KeyOrder = KeyOrder {
         collation: Collation::Binary,
@@ -1211,6 +1232,9 @@ mod tests {
                 width: 2,
             }],
             stores: vec![2],
+            listings: vec![Arc::new(Listing::empty(
+                Lister::named("collation_list").unwrap(),
+            ))],
             comparisons: vec![vec![crate::value::PLAIN; 2]],
             groupings: vec![Grouping {
                 keys: [SortOrder::plain(Collation::Binary)].into(),
@@ -1397,6 +1421,21 @@ mod tests {
                 left: 0,
                 right: 1,
                 to: 0,
+            },
+            I::List {
+                listing: 1,
+                name: None,
+                store: 0,
+            },
+            I::List {
+                listing: 0,
+                name: None,
+                store: 1,
+            },
+            I::List {
+                listing: 0,
+                name: Some(2),
+                store: 0,
             },
             I::Drop { store: 1 },
             I::Unmark { store: 1 },

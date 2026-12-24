@@ -11,7 +11,7 @@ was run or read on 2026-12-24; both others move on.
 - **Turso** is ahead of SQLDB in features and in use: it runs in production, although
   its makers do not call it 1.0 yet. It also has things that neither SQLite nor SQLDB
   has, such as concurrent writers and vectors.
-- **SQLDB** is not finished, and not for real data. It has about half of the features
+- **SQLDB** is not finished, and not for real data. It has about two thirds of the features
   below. What it has gives SQLite's answers: no wrong one is known on the tests below.
   It is stricter than both about what it takes, and about what SQL can reach.
 
@@ -19,16 +19,14 @@ was run or read on 2026-12-24; both others move on.
 
 | | SQLite | SQLDB | Turso |
 |---|---|---|---|
-| **SQL Logic Test**, 5,939,879 records | 100 % | 99.970 % | 99.931 % |
+| **SQL Logic Test**, 5,939,879 records | 100 % | 99.999 % | 99.931 % |
 | … of which wrong answers | 0 | 0 | 34 |
-| … of which refused | 0 | 1,780 | 4,062 |
+| … of which refused | 0 | 33 | 4,062 |
 | **Power cuts**, one at each write | nothing lost | nothing lost in 73,539 | nothing lost in about 19,900 |
 | **Files** that SQLite reads the same | — | all 6,823 | not measured |
 
-- SQLDB refuses 1,747 of those records for `abs()`, which it did not have
-  when this was measured, and 5 because
-  they run for longer than the test allows. The rest is triggers, temporary tables and
-  `REINDEX`.
+- Of the 33 records that SQLDB refuses, 5 run for longer than the test allows. The rest
+  is triggers, temporary tables and `REINDEX`.
 - To repeat them: `tsr sqldb:slt:all`, `referee:crash:sqldb` and `referee:read:all`, and
   for Turso `tsr turso:slt:all` and `turso:crash`. How they work is in
   [TESTING](TESTING.md), and what was found in Turso in [RESEARCH](RESEARCH.md) §4.
@@ -42,7 +40,7 @@ Each is used on a new database, and the measure is what SQLite gives. ✅ is the
 rows and errors, and — is an error. `tsr compare` runs them and writes these tables.
 
 <!-- features: written by `tsr compare` -->
-Of 53 features, SQLDB has 33 and Turso 43.
+Of 53 features, SQLDB has 36 and Turso 43.
 
 | Tables | SQLDB | Turso |
 |---|---|---|
@@ -101,9 +99,9 @@ Of 53 features, SQLDB has 33 and Turso 43.
 
 | Upkeep and introspection | SQLDB | Turso |
 |---|---|---|
-| `PRAGMA table_info`, `index_list`, `index_info` | — | ✅ |
-| `PRAGMA foreign_key_list` | — | ✅ |
-| Pragmas as tables (`pragma_table_info`) | — | ✅ |
+| `PRAGMA table_info`, `index_list`, `index_info` | ✅ | ✅ |
+| `PRAGMA foreign_key_list` | ✅ | ✅ |
+| Pragmas as tables (`pragma_table_info`) | ✅ | ✅ |
 | `PRAGMA user_version` | — | ✅ |
 | `PRAGMA integrity_check` | — | ✅ |
 | `PRAGMA foreign_key_check` | — | ⚠️ another answer |

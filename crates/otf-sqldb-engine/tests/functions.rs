@@ -82,6 +82,32 @@ fn a_statement_asks_for_the_time_once() {
     assert_eq!(back.unwrap(), "2020-01-01 11:00:00");
 }
 
+/// A zone that is only known from 1970 to 2037, as in many systems.
+struct Known;
+
+impl Host for Known {
+    fn now(&self) -> Option<i64> {
+        None
+    }
+
+    fn local_offset(&self, at: i64) -> Option<i64> {
+        (0..2_145_916_800).contains(&at).then_some(3600)
+    }
+
+    fn random(&self, _: &mut [u8]) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_zone_is_asked_only_for_years_it_knows() {
+    let sql = "SELECT datetime('1960-02-29 23:30', 'localtime'), \
+        datetime('2050-12-31 23:30', 'localtime'), datetime('0000-01-01', 'localtime'), \
+        datetime('1970-01-01', 'localtime')";
+    let local = "1960-03-01 00:30:00 2051-01-01 00:30:00 0000-01-01 01:00:00 1970-01-01 01:00:00";
+    assert_eq!(asked(sql, &Known).unwrap(), local);
+}
+
 #[test]
 fn what_the_session_says() {
     let sql = "SELECT changes(), total_changes(), last_insert_rowid()";
@@ -210,4 +236,24 @@ fn known_answers() {
         count += 1;
     }
     assert!(count > 30, "{count}");
+}
+
+/// Making a long value is work, though it takes one step.
+#[test]
+fn long_random_values_are_work() {
+    let host = System::default();
+    let steps = |sql: &str| {
+        let session = Session {
+            host: Some(&host),
+            ..Session::default()
+        };
+        let most = RunLimits {
+            steps: Some(1000),
+            ..RunLimits::default()
+        };
+        run(sql, session, most)
+    };
+    assert!(steps("SELECT randomblob(10)").is_ok());
+    let error = steps("SELECT length(randomblob(10000000))").unwrap_err();
+    assert!(matches!(error.kind, ErrorKind::Limit(_)), "{error}");
 }

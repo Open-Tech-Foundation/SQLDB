@@ -73,7 +73,7 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] Sorting, `DISTINCT`, aggregates, with the order of an index where it serves
 - [x] Joins, subqueries, and what comes with them: views, CTEs, compound queries,
   row values
-- [ ] Core and date functions; schema pragmas
+- [x] Core and date functions; schema pragmas
 - [ ] The rest of `integrity_check`, which needs the schema's SQL
   (ARCHITECTURE §3.4)
 

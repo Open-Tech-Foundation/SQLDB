@@ -16,6 +16,7 @@ use std::task::{Context as Wake, Poll, Waker};
 use otf_sqldb_syntax::{self as syntax, Name, Parsed, Statement, Tree};
 
 use crate::error::{Error, ErrorKind, Result};
+use crate::listing::Lister;
 use crate::policy::{Access, Action, AllowAll, Inside, Policy};
 use crate::resolved::{
     Expr, ExprId, FiredId, Fixed, Join, Query, QueryId, Resolved, Source, SourceId, Write, WriteId,
@@ -126,6 +127,31 @@ pub fn resolve(
     Ok(out)
 }
 
+/// A query of a view, only to know its columns, and their names. Takes the work it needs
+/// from what is `left`.
+pub(crate) fn resolve_view(
+    parsed: &Parsed,
+    sql: &str,
+    schema: &Schema,
+    limits: &QueryLimits,
+    left: &mut usize,
+) -> Result<(Resolved, Vec<Box<str>>)> {
+    let Statement::Select(select) = parsed.statement else {
+        return Err(ErrorKind::Internal("no query".into()).into());
+    };
+    let resolver = Resolver::new(schema, &AllowAll, limits, *left, Purpose::Describe);
+    let first = Request::Query(Context::first(&parsed.tree, sql), select, None);
+    let answer = resolver.run(first);
+    let spent = resolver.state.borrow().spent;
+    *left = left.saturating_sub(spent);
+    let Answer::Query(query, names) = answer? else {
+        return Err(ErrorKind::Limit("nesting").into());
+    };
+    let mut out = resolver.state.into_inner().out;
+    out.root = Some(query);
+    Ok((out, names.settled))
+}
+
 /// What it takes to check a foreign key again. `None` if there is no such key.
 pub(crate) fn later(
     later: &crate::machine::Later,
@@ -210,6 +236,8 @@ enum Purpose {
     Define(Option<usize>),
     /// To empty a table that goes.
     Drop,
+    /// To know the columns of a view.
+    Describe,
 }
 
 /// Where a part of a statement stands.
@@ -593,7 +621,7 @@ impl<'a> Resolver<'a> {
                 folded = crate::table::folded(&name.name.text);
                 Action::Pragma {
                     name: &folded,
-                    value: value.is_some(),
+                    value: value.is_some() && Lister::named(&folded).is_none(),
                 }
             }
             Statement::Reindex(_) => Action::Maintain("REINDEX"),

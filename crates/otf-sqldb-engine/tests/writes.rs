@@ -552,6 +552,8 @@ fn ready_made_policies() {
         ("SAVEPOINT x", "yes", "yes"),
         ("PRAGMA user_version", "yes", "yes"),
         ("PRAGMA user_version = 1", "no", "yes"),
+        ("PRAGMA Table_Info(t)", "yes", "yes"),
+        ("PRAGMA index_list = t", "yes", "yes"),
         ("PRAGMA Optimize", "no", "yes"),
         ("INSERT INTO log VALUES (1, 2)", "no", "yes"),
         ("UPDATE log SET n = 1", "no", "yes"),

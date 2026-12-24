@@ -100,6 +100,9 @@ exactly.
 
 | SQLite | Here |
 |---|---|
+| `PRAGMA table_info` without a name, or `collation_list` with one, gives something or nothing | An error |
+| `pragma_table_info` can use a table that `RIGHT` or `FULL JOIN` reads after it | An error |
+| A view that makes no sense can hide the columns of others in `table_list` (RESEARCH §1.9) | Only it has none |
 | Foreign keys off unless enabled | On. `PRAGMA foreign_keys = OFF` still works, for migrations |
 | `"text"` becomes a string when no column has that name | An error naming the column. Accepted only when read from an existing schema |
 | An unknown `PRAGMA` is ignored | An error |
@@ -213,7 +216,9 @@ folding would change indexes on disk, so it comes as an extension.
 - **Schema:** `table_info`, `table_xinfo`, `table_list`, `index_list`,
   `index_info`, `index_xinfo`, `foreign_key_list`, `function_list`,
   `collation_list`, `pragma_list`, `database_list`; also as `pragma_*` table
-  functions, which Kysely uses.
+  functions, which Kysely uses. There the name can be a value of a table before it.
+  `file` in `database_list` is always empty, as the engine knows no path (§2.4 has
+  what else differs).
 - **Checks:** `integrity_check`, `quick_check`, `foreign_key_check`.
 - **Settings:** `foreign_keys`, `defer_foreign_keys`, `recursive_triggers`,
   `busy_timeout`, `cache_size`, `synchronous` (`FULL`, `NORMAL`), `query_only`,

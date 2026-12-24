@@ -13,7 +13,9 @@ use super::scope::{
 };
 use super::{Answer, Context, Request, Resolver};
 use crate::error::{ErrorKind, Result};
+use crate::listing::{Lister, Listing};
 use crate::policy::{Action, Inside};
+use crate::resolve::Purpose;
 use crate::resolved::{Expr, Item, Join, Source, SourceId, SourceKind};
 use crate::table::{TableKind, folded, same_name};
 
@@ -90,13 +92,15 @@ pub(super) fn named_tables(
     found
 }
 
+/// The name of the pragma that a table function stands for.
+fn pragma(name: &str) -> Option<&str> {
+    let (start, name) = name.split_at_checked(7)?;
+    same_name(start, "pragma_").then_some(name)
+}
+
 /// Table functions that SQLite has, and SQLDB is to get.
 fn is_table_function(name: &str) -> bool {
-    same_name(name, "json_each")
-        || same_name(name, "json_tree")
-        || name
-            .get(..7)
-            .is_some_and(|start| same_name(start, "pragma_"))
+    same_name(name, "json_each") || same_name(name, "json_tree") || pragma(name).is_some()
 }
 
 impl<'a> Resolver<'a> {
@@ -117,6 +121,7 @@ impl<'a> Resolver<'a> {
         let mut joins = Vec::with_capacity(flat.len());
         let mut recursive = false;
         let mut correlated = false;
+        let mut named = Vec::new();
         for flat in &mut flat {
             // Brackets around one table only take its name away.
             let mut inner = None;
@@ -140,6 +145,16 @@ impl<'a> Resolver<'a> {
                     correlated |= self.in_scope(scope, |scope| scope.correlated);
                     let entries = self.entries(context, scope)?;
                     (Content::Nested(Rc::new(entries)), Item::Nested(joins))
+                }
+                Kind::Function(name, given)
+                    if let Some(lister) = pragma(&name.name.text).and_then(Lister::named) =>
+                {
+                    let source = self.listed(context, name, lister, !given.is_empty())?;
+                    if let Some(first) = given.first() {
+                        self.only_main(context, name, given.get(1..).unwrap_or_default())?;
+                        named.push((items.len(), source, lister, *first));
+                    }
+                    self.content(source)
                 }
                 Kind::Function(name, _) => {
                     let known = is_table_function(&name.name.text);
@@ -200,7 +215,110 @@ impl<'a> Resolver<'a> {
             correlated,
             ..Scope::default()
         });
+        for (place, source, lister, name) in named {
+            self.list_of(context, scope, (place, source), lister, name)
+                .await?;
+        }
         Ok((scope, joins, flat))
+    }
+
+    /// What a pragma lists, as a table.
+    fn listed(
+        &self,
+        context: Context<'a>,
+        name: &ObjectName,
+        lister: &'static Lister,
+        given: bool,
+    ) -> Result<SourceId> {
+        let refused = |kind| self.fail_name(context, &name.name, kind);
+        lister.takes(given).map_err(refused)?;
+        let action = Action::Pragma {
+            name: lister.name(),
+            value: false,
+        };
+        self.check(context, action)?;
+        // With a name, it is made when that is known.
+        let listing = if given {
+            Listing::empty(lister)
+        } else {
+            self.listing(lister, None)?
+        };
+        let names: Vec<Box<str>> = lister.columns().iter().map(|name| (*name).into()).collect();
+        let source = Source {
+            kind: SourceKind::Listed(Arc::new(listing), None),
+            indexed: None,
+        };
+        let own = Some(name.name.text.clone());
+        self.push_source(source, SourceNames::of_query(names.into(), own, false))
+    }
+
+    fn listing(&self, lister: &'static Lister, only: Option<&str>) -> Result<Listing> {
+        if self.purpose == Purpose::Describe {
+            return Ok(Listing::empty(lister));
+        }
+        let spent = self.state.borrow().spent;
+        let before = self.most.saturating_sub(spent);
+        let mut left = before;
+        let listing = Listing::new(lister, only, self.schema, &self.limits, &mut left)?;
+        self.spend(before.saturating_sub(left))?;
+        Ok(listing)
+    }
+
+    /// The second argument says in which database to look, and there is one.
+    fn only_main(
+        &self,
+        context: Context<'a>,
+        name: &ObjectName,
+        rest: &[syntax::ExprId],
+    ) -> Result<()> {
+        let is_main = |expr: &syntax::ExprId| match context.tree.expr(*expr) {
+            syntax::Expr::Literal(syntax::Literal::Text(text)) => same_name(text, "main"),
+            _ => false,
+        };
+        match rest {
+            [] => Ok(()),
+            [one] if is_main(one) => Ok(()),
+            _ => {
+                let why = format!("{} for a schema that is not 'main'", name.name.text);
+                Err(self.fail_name(context, &name.name, ErrorKind::Unsupported(why)))
+            }
+        }
+    }
+
+    /// Settles what a pragma lists something about. That can use the tables before it.
+    async fn list_of(
+        &self,
+        context: Context<'a>,
+        scope: ScopeId,
+        (place, source): (usize, SourceId),
+        lister: &'static Lister,
+        name: syntax::ExprId,
+    ) -> Result<()> {
+        let inside = Context {
+            scope: Some(scope),
+            ..context
+        };
+        self.in_scope(scope, |scope| scope.most = Some(place));
+        let expr = self.scalar(inside, name).await?;
+        self.in_scope(scope, |scope| scope.most = None);
+        let (only, own) = {
+            let state = self.state.borrow();
+            let only = match state.out.expr(expr) {
+                Expr::Literal(syntax::Literal::Text(text)) => Some(text.to_string()),
+                _ => None,
+            };
+            (only, state.out.uses(vec![expr], Vec::new()))
+        };
+        if own.contains(&source) {
+            let why = "a table function cannot be asked about its own columns";
+            return Err(self.invalid(context, Some(name), why));
+        }
+        let listing = self.listing(lister, only.as_deref())?;
+        let mut state = self.state.borrow_mut();
+        if let Some(source) = state.out.sources.get_mut(source.0 as usize) {
+            source.kind = SourceKind::Listed(Arc::new(listing), Some(expr));
+        }
+        Ok(())
     }
 
     fn is_correlated(&self, source: SourceId) -> bool {
@@ -528,6 +646,9 @@ impl<'a> Resolver<'a> {
             return self.push_source(source, SourceNames::Table(Arc::clone(table)));
         }
         let Some(view) = self.schema.view(text) else {
+            if let Some(lister) = pragma(text).and_then(Lister::named) {
+                return self.listed(context, name, lister, false);
+            }
             if is_table_function(text) {
                 let kind = ErrorKind::Unsupported(format!("the table function {text}"));
                 return Err(self.fail_name(context, &name.name, kind));

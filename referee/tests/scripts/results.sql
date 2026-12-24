@@ -218,3 +218,8 @@ SELECT strftime('%x', 0), strftime('%', 0), strftime('', 0), strftime(NULL, 0), 
 SELECT timediff('2024-02-29', '2023-02-28 12:00'), timediff('2023-02-28 12:00', '2024-02-29'), timediff('2024-01-01', '2024-01-01'), timediff('x', 0)
 SELECT datetime('2024-07-01 12:00', 'localtime'), datetime('2024-01-01 12:00', 'localtime'), datetime('2024-07-01 12:00', 'utc'), datetime('1800-07-01', 'localtime'), datetime('2500-07-01', 'utc')
 SELECT datetime('2024-07-01 12:00Z', 'utc'), datetime('2024-07-01 12:00', 'localtime', 'localtime'), datetime('2024-03-10 02:15', 'utc'), datetime('2024-07-01', 'localtime', 'utc', 'subsec')
+-- What a fraction of a second rounds to, months that end early, and the last character.
+SELECT strftime('%f', '2024-01-01 12:00:59.9999'), strftime('%f', '2024-01-01 12:00:10.9996'), time('12:00:59.9999', 'subsec'), time('12:00:59.9999'), strftime('%f', 0.9999999999)
+SELECT unixepoch('2024-01-01 12:00:00.9999', 'subsec'), strftime('%s', '12:00:59.9999'), strftime('%f', 2460311.0006944, 'subsec'), strftime('%f %f', 2460310.999999999)
+SELECT date('2000-01-31', '+1 month', 'floor'), date('1900-01-31', '+1 month', 'floor'), hex(char(1114111)), hex(char(1114112))
+SELECT datetime('1960-02-29 12:00', 'localtime'), datetime('2050-07-01 12:00', 'localtime')

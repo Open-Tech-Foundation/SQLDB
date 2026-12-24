@@ -47,6 +47,9 @@ versioning: [SemVer](https://semver.org/).
 - `Database` and `Connection` in `otf-sqldb`: statements with parameters, queries,
   scripts, transactions, savepoints, foreign keys checked at the end, stopping from
   another thread, and errors with codes. `Options::untrusted()` for SQL from others.
+- `PRAGMA table_info`, `table_xinfo`, `table_list`, `index_list`, `index_info`,
+  `index_xinfo`, `foreign_key_list`, `function_list`, `collation_list`, `pragma_list` and
+  `database_list`, also as tables such as `pragma_table_info('t')`.
 - `CREATE` and `DROP` for tables, indexes and views, and `CREATE TABLE … AS`. The primary
   key of a new table is `NOT NULL`, which its stored definition says too.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find

@@ -355,11 +355,17 @@ and read again if that is another, or after what was not committed.
 **Rows** are written straight into the host's buffer, encoded once, in whatever format
 the host's writer uses.
 
+**What describes the schema** (`PRAGMA table_info` and its like, `listing.rs`) is a
+source of its own kind. Its rows are made while the names are settled, for one name if
+that is written there and for all if it comes from another table, and count towards the
+limit on the size of a query. The program holds them, and copies those for a name into
+memory when it needs them. The pragma is a query of the table `pragma_table_info`.
+
 Statements are compiled each time they run. Keeping them is still to come, with their
 schema's version.
 
 ## 6. Extensions
 
-- Extension traits live in `otf-sqldb-engine`. `json_each`, `generate_series` and
-  the `pragma_*` functions are built on them, which proves the interface.
+- Extension traits live in `otf-sqldb-engine`. `json_each` and `generate_series` are
+  built on them, which proves the interface.
 - An extension reaches storage only through the engine's tables.

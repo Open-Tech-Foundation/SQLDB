@@ -347,14 +347,15 @@ fn sqldb_run(
     sql: &str,
 ) -> Outcome {
     use otf_sqldb::Value as Ours;
+    use otf_sqldb_engine::Lister;
     use otf_sqldb_syntax::{Options, Statement, parse};
     let failure = |error: otf_sqldb::Error| sqldb_failure(&error);
     let gives_rows = parse(sql, 0, &Options::default()).is_ok_and(|parsed| {
-        let statement = parsed.map(|parsed| parsed.statement);
-        matches!(
-            statement,
-            Some(Statement::Select(_) | Statement::Pragma(_, None))
-        )
+        parsed.is_some_and(|parsed| match &parsed.statement {
+            Statement::Select(_) | Statement::Pragma(_, None) => true,
+            Statement::Pragma(name, _) => Lister::named(&name.name.text).is_some(),
+            _ => false,
+        })
     });
     if !gives_rows {
         return connection

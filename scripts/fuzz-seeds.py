@@ -122,12 +122,15 @@ SCHEMAS = [
 for number, text in enumerate(SCHEMAS):
     seed("schema", str(number), text.encode())
 
-for name in ("resolve", "resolve_writes"):
+for name in ("resolve", "resolve_writes", "listings"):
     queries = pathlib.Path(__file__).parent.parent / f"referee/tests/scripts/{name}.sql"
     for number, line in enumerate(queries.read_text().splitlines()):
         if not line.startswith("--"):
             seed("resolve", f"{name}-{number}", line.encode())
 
+for name in ("table_info", "table_xinfo", "index_list", "table_list"):
+    seed("run", name, f"SELECT p.* FROM sqlite_schema s, pragma_{name}(s.name) p".encode())
+    seed("script", name, f"CREATE VIEW v AS SELECT * FROM t; PRAGMA {name}(v)".encode())
 queries = pathlib.Path(__file__).parent.parent / "referee/tests/scripts/results.sql"
 for number, line in enumerate(queries.read_text().splitlines()):
     if line.startswith(("SELECT", "VALUES")):

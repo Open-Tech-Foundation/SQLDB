@@ -804,6 +804,7 @@ impl<B: Base> Rows<'_, B> {
             }
             I::Drop { .. }
             | I::Put { .. }
+            | I::List { .. }
             | I::Fetch { .. }
             | I::Mark { .. }
             | I::Unmark { .. }
@@ -1192,6 +1193,7 @@ impl<B: Base> Rows<'_, B> {
         use Instruction as I;
         let (I::Drop { store }
         | I::Put { store, .. }
+        | I::List { store, .. }
         | I::Fetch { store, .. }
         | I::Mark { store, .. }
         | I::Unmark { store }
@@ -1212,6 +1214,7 @@ impl<B: Base> Rows<'_, B> {
         };
         let row = match instruction {
             I::Put { first, .. } => self.row(first, width)?,
+            I::List { listing, name, .. } => return self.list(listing, name, store),
             _ => Kept::default(),
         };
         let own = self.stores.get_mut(store as usize);
@@ -1265,6 +1268,37 @@ impl<B: Base> Rows<'_, B> {
             }
             _ => Err(internal("a step with kept rows")),
         }
+    }
+
+    fn list(&mut self, listing: u32, name: Option<Register>, store: u32) -> Result<()> {
+        self.store(Instruction::Drop { store })?;
+        let program = self.program;
+        let listing = program.listings.get(listing as usize);
+        let listing = listing.ok_or_else(|| internal("a listing"))?;
+        let name = match name {
+            None => None,
+            Some(name) => match self.get(name)? {
+                // As if it were not given.
+                OwnedValue::Null if listing.lister().needs_name() => return Ok(()),
+                OwnedValue::Null => None,
+                value => Some(value.clone().into_bytes()),
+            },
+        };
+        // No name in a schema is anything else.
+        let Ok(name) = name.as_deref().map(std::str::from_utf8).transpose() else {
+            return Ok(());
+        };
+        for row in listing.rows(name)? {
+            let row = Kept::from(row.clone());
+            let taken = size(&row);
+            self.spend(taken)?;
+            let own = self.stores.get_mut(store as usize);
+            let own = own.ok_or_else(|| internal("a store"))?;
+            own.held = own.held.saturating_add(taken);
+            own.rows.push(row);
+            self.holds(0, taken)?;
+        }
+        Ok(())
     }
 
     /// The instructions about groups of rows.

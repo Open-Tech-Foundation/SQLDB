@@ -13,6 +13,7 @@ use otf_sqldb_syntax::{Binary, Compound, Conflict, Exclude, FrameUnit, Literal, 
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result, invalid};
 use crate::functions::Function;
+use crate::listing::Listing;
 use crate::schema::Trigger;
 use crate::table::{Table, same_name};
 
@@ -335,6 +336,8 @@ pub enum SourceKind {
     Query(QueryId),
     /// Those the query around it has found last.
     Recursive(QueryId),
+    /// What a pragma lists about the schema, for a name if it takes one.
+    Listed(Arc<Listing>, Option<ExprId>),
     /// The one row of another source that is being written: `OLD`, `NEW`,
     /// `excluded`, or the row that `RETURNING` shows.
     Row(SourceId),
@@ -617,6 +620,7 @@ impl Resolved {
                         let column = self.query(*query).columns.get(*column);
                         break column.and_then(|column| column.affinity);
                     }
+                    SourceKind::Listed(..) => break Some(Affinity::Blob),
                     SourceKind::Row(_) => break None,
                 },
                 Expr::Rowid(_) => break Some(Affinity::Integer),
@@ -679,6 +683,7 @@ impl Resolved {
                             let own = column.and_then(|column| column.collation);
                             Ok(Some(own.unwrap_or_default()))
                         }
+                        SourceKind::Listed(..) => Ok(Some(Collation::Binary)),
                         SourceKind::Row(_) => Ok(None),
                     };
                 }
@@ -815,11 +820,11 @@ impl Resolved {
                     left.exprs.extend(&join.on);
                     match &join.item {
                         Item::Nested(joins) => left.joins.push(joins),
-                        Item::Source(source) => {
-                            if let SourceKind::Query(query) = self.source(*source).kind {
-                                left.queries.push(query);
-                            }
-                        }
+                        Item::Source(source) => match &self.source(*source).kind {
+                            SourceKind::Query(query) => left.queries.push(*query),
+                            SourceKind::Listed(_, name) => left.exprs.extend(name),
+                            _ => {}
+                        },
                     }
                 }
             } else if let Some(id) = left.queries.pop() {

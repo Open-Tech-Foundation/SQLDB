@@ -38,7 +38,8 @@ pub enum Action<'a> {
     #[allow(missing_docs)]
     Pragma {
         name: &'a str,
-        /// Whether it is given a value.
+        /// Whether it is given a value. What `table_info` and its like list something
+        /// about is none.
         value: bool,
     },
 }

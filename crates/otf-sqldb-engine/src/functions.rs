@@ -1,6 +1,8 @@
 //! The built-in functions: their names, how many arguments they take, and what
 //! kind they are.
 
+use crate::aggregate;
+use crate::program::Builtin;
 use crate::table::same_name;
 
 /// What a function works on.
@@ -241,6 +243,24 @@ impl Function {
     pub fn all() -> &'static [Self] {
         FUNCTIONS
     }
+}
+
+/// Those that run, as others are known but still to come.
+pub(crate) fn supported() -> impl Iterator<Item = &'static Function> {
+    // The compiler writes these out.
+    let written = |name| {
+        matches!(
+            name,
+            "coalesce" | "ifnull" | "if" | "iif" | "nullif" | "likely" | "unlikely" | "likelihood"
+        )
+    };
+    FUNCTIONS
+        .iter()
+        .filter(move |function| match function.kind {
+            FunctionKind::Scalar => Builtin::of(function.name).is_some() || written(function.name),
+            FunctionKind::Aggregate => aggregate::Function::named(function.name).is_some(),
+            FunctionKind::Window => false,
+        })
 }
 
 #[cfg(test)]

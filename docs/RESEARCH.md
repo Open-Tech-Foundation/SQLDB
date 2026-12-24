@@ -109,6 +109,21 @@ This leaves the row (2, 3, 1), which refers to a row that is gone, and
 `integrity_check` says that a row is missing from the index `pb`. SQLDB says `FOREIGN
 KEY constraint failed` and changes nothing.
 
+### 1.9 One broken view hides the columns of the others
+
+Found by `tsr referee:results`, on 3.46.1 and 3.55.0. `PRAGMA table_list` first works
+out the columns of each view, but tries the first one it cannot read again and again
+until it has no tries left:
+
+```sql
+CREATE TABLE t(a, b);
+CREATE VIEW good AS SELECT a, b FROM t;
+CREATE VIEW bad AS SELECT * FROM nosuch;
+SELECT name, ncol FROM pragma_table_list WHERE type = 'view';
+```
+
+This says that `good` has 0 columns. SQLDB says 2.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using

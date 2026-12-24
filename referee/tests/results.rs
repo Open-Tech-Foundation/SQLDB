@@ -6,7 +6,7 @@ use otf_sqldb::{Database, MemoryStorage, Options, Value, params};
 use otf_sqldb_sim::Rng;
 use rusqlite::Connection;
 use sqldb_referee::functions;
-use sqldb_referee::results::{called, joined, round, summarize, these};
+use sqldb_referee::results::{called, joined, listed, round, summarize, these};
 
 mod common;
 use common::directory;
@@ -15,6 +15,8 @@ use common::directory;
 const QUERIES: &str = include_str!("scripts/results.sql");
 /// The same for several tables, and queries in queries.
 const JOINS: &str = include_str!("scripts/joins.sql");
+/// The same for what describes the schema.
+const LISTINGS: &str = include_str!("scripts/listings.sql");
 
 #[test]
 fn chosen_queries_give_the_same() {
@@ -60,6 +62,30 @@ fn random_joins_give_the_same() {
     }
     assert!(rows > 3000, "{rows}");
     assert!(searched > 500, "{searched}");
+}
+
+#[test]
+fn chosen_listings_are_the_same() {
+    let summary = these(&directory("results-listings"), LISTINGS).unwrap();
+    assert!(summary.findings.is_empty(), "{}", summarize(&summary));
+    // The other two ask for the columns of a view that makes no sense.
+    assert_eq!(summary.answered, summary.queries - 2);
+    assert!(summary.answered > 39, "{}", summarize(&summary));
+}
+
+#[test]
+fn random_listings_are_the_same() {
+    let directory = directory("results-listed");
+    let (mut rows, mut answered) = (0, 0);
+    for seed in 1_000_000..1_000_040 {
+        let summary = listed(&directory, seed).unwrap();
+        assert_eq!(summary.findings, [], "seed {seed}");
+        assert_eq!(summary.unsupported, 0, "seed {seed}");
+        rows += summary.rows;
+        answered += summary.answered;
+    }
+    assert!(rows > 8000, "{rows}");
+    assert_eq!(answered, 440);
 }
 
 #[test]
