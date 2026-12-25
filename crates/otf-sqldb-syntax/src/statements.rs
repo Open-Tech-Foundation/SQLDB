@@ -1,9 +1,9 @@
 //! Statements. See `parser.rs`.
 
-use crate::Result;
 use crate::parser::{Explain, Parser, is_id, is_name, word};
 use crate::token::{Keyword, Token};
 use crate::tree::*;
+use crate::{ErrorKind, Result};
 
 impl Parser<'_> {
     pub(crate) async fn statement(&self) -> Result<Statement> {
@@ -35,8 +35,8 @@ impl Parser<'_> {
             }
             Keyword::Update => return self.update(None).await.map(Statement::Update),
             Keyword::Delete => return self.delete(None).await.map(Statement::Delete),
-            Keyword::Attach => return Err(self.unsupported("ATTACH")),
-            Keyword::Detach => return Err(self.unsupported("DETACH")),
+            Keyword::Attach => return Err(self.error(ErrorKind::Attach("ATTACH"))),
+            Keyword::Detach => return Err(self.error(ErrorKind::Attach("DETACH"))),
             _ => self.advance(),
         }
         match first {

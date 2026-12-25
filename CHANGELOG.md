@@ -127,6 +127,8 @@ versioning: [SemVer](https://semver.org/).
 - Triggers on tables: `CREATE TRIGGER`, before or after a row, with `UPDATE OF`, `WHEN`
   and `RAISE`. `PRAGMA recursive_triggers`, or `Options::recursive_triggers`, lets one
   set off itself. `RunLimits::triggers` says how deep they may go.
+- `ErrorCode::Attach`: a refused `ATTACH` or `DETACH` has a code of its own, apart from
+  what is only not supported yet.
 - `ErrorCode::Stopped` and `Database::is_stopped`: after a failed sync a database stops
   writing until it is opened again, and says so.
 - `tsr fuzz` fails a target when under a fifth of its inputs reach what it tests.

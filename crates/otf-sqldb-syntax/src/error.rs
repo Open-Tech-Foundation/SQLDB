@@ -22,6 +22,8 @@ pub enum ErrorKind {
     Unrecognized,
     /// SQL that SQLite may know, and SQLDB does not. Names it.
     Unsupported(&'static str),
+    /// `ATTACH` or `DETACH`, which it names. SQLDB never opens another file by name.
+    Attach(&'static str),
     /// Well formed, and still not allowed. Says why.
     Invalid(&'static str),
     /// More of something than the [`Options`](crate::Options) allow. Names it.
@@ -38,7 +40,9 @@ impl fmt::Display for Error {
             ErrorKind::Syntax(near) => write!(f, "syntax error near {near}, at byte {at}"),
             ErrorKind::Incomplete => write!(f, "the statement is not complete"),
             ErrorKind::Unrecognized => write!(f, "unrecognised characters at byte {at}"),
-            ErrorKind::Unsupported(what) => write!(f, "not supported: {what}"),
+            ErrorKind::Unsupported(what) | ErrorKind::Attach(what) => {
+                write!(f, "not supported: {what}")
+            }
             ErrorKind::Invalid(why) => write!(f, "{why}, at byte {at}"),
             ErrorKind::Limit(what) => write!(f, "over the limit: {what}"),
         }

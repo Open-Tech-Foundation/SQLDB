@@ -94,7 +94,7 @@ pub fn compare(connection: &Connection, sql: &str) -> Option<String> {
         }
         Err(error) => {
             let ours = match error.kind {
-                ErrorKind::Unsupported(_) => return None,
+                ErrorKind::Unsupported(_) | ErrorKind::Attach(_) => return None,
                 ErrorKind::Syntax(_) => Verdict::Syntax,
                 ErrorKind::Incomplete => Verdict::Incomplete,
                 ErrorKind::Unrecognized => Verdict::Unrecognized,

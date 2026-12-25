@@ -138,6 +138,9 @@ pub enum ErrorCode {
     Ambiguous,
     Denied,
     Unsupported,
+    /// `ATTACH` or `DETACH`. SQLDB never opens another file by name, so unlike what is
+    /// `Unsupported` this does not wait for a later version.
+    Attach,
     Invalid,
     NotNullViolation,
     CheckViolation,
@@ -180,6 +183,7 @@ impl Error {
             }
             ErrorKind::Syntax(otf_sqldb_syntax::ErrorKind::Unsupported(_))
             | ErrorKind::Unsupported(_) => ErrorCode::Unsupported,
+            ErrorKind::Syntax(otf_sqldb_syntax::ErrorKind::Attach(_)) => ErrorCode::Attach,
             ErrorKind::Syntax(_) => ErrorCode::Syntax,
             ErrorKind::Storage(error) => match error {
                 Storage::Io(_) => ErrorCode::Io,

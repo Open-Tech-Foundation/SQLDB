@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use otf_sqldb::{
-    Access, Action, Connection, Database, ErrorCode, Host, MemoryStorage, Mode, NoSchemaChanges,
-    Options, Policy, ReadOnly, Value, params,
+    Access, Action, Connection, Database, ErrorCode, ErrorKind, Host, MemoryStorage, Mode,
+    NoSchemaChanges, Options, Policy, ReadOnly, SyntaxErrorKind, Value, params,
 };
 use otf_sqldb_storage::{Reader, Source};
 
@@ -162,6 +162,35 @@ fn what_is_asked_wrongly() {
     ] {
         assert_eq!(code(&mut conn, sql), ErrorCode::Unsupported, "{sql}");
     }
+}
+
+#[test]
+fn another_file_cannot_be_attached() {
+    let (_storage, db) = new();
+    let mut conn = db.connect();
+    for (sql, what) in [
+        ("ATTACH 'other.db' AS o", "ATTACH"),
+        ("attach database ? AS o", "ATTACH"),
+        ("DETACH o", "DETACH"),
+        ("DETACH DATABASE o", "DETACH"),
+    ] {
+        let error = conn.execute(sql, &[]).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::Attach, "{sql}");
+        let kind = SyntaxErrorKind::Attach(what);
+        assert!(matches!(&error.kind, ErrorKind::Syntax(named) if *named == kind));
+        assert!(error.to_string().contains(what), "{error}");
+        // The same in a script, whose transaction goes on.
+        let script = format!("BEGIN; {sql}; COMMIT");
+        assert_eq!(
+            conn.execute_script(&script).unwrap_err().code(),
+            ErrorCode::Attach
+        );
+        conn.execute("ROLLBACK", &[]).unwrap();
+    }
+    // What a later version may bring keeps the other code.
+    assert_eq!(code(&mut conn, "VACUUM INTO 'x'"), ErrorCode::Unsupported);
+    // Neither word is reserved for it.
+    conn.execute("CREATE TABLE attach (detach)", &[]).unwrap();
 }
 
 #[test]

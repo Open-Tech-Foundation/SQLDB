@@ -176,7 +176,7 @@ Each of these is an error that names it.
 | Left out | Instead |
 |---|---|
 | Journal modes `DELETE`, `TRUNCATE`, `PERSIST`, `MEMORY`, `OFF` | WAL |
-| `ATTACH`, `DETACH` | Another connection |
+| `ATTACH`, `DETACH` | Another connection. The error has a code of its own, `Attach` |
 | `VACUUM INTO` | `backup()`, to a writer the host opened (§9) |
 | `load_extension()` | Extensions built in (§8) |
 | `writable_schema` | — |
@@ -389,27 +389,56 @@ format, to detect failing disks.
 
 ## 7. Limits
 
-All are per connection. SQL cannot raise them.
+All are per connection. SQL cannot raise them. SQLite's are the defaults of 3.55.
 
 | Limit | Default | `untrusted` preset | SQLite's default |
 |---|---:|---:|---:|
-| Statement text | 8 MiB | 100 kB | 1 GB |
-| String, blob or row | 256 MiB | 1 MB | 1 GB |
-| Nesting, all kinds together | 1,000 | 100 | 1,000 (expressions) |
+| Statement text | 8 MiB ¹ | 100 kB | 1 GB |
+| String, blob or row | 256 MiB ² | 1 MB | 1 GB |
+| Nesting, all kinds together | 1,000 ³ | 100 | 1,000 for expressions, 2,500 for the parser |
 | Terms in a compound `SELECT` | 500 | 10 | 500 |
-| CTEs in a statement | 500 | 10 | since 3.55.0 |
+| CTEs in a statement | 500 ⁴ | 10 | 50,000 |
 | Tables in a join | 64 | 8 | 64 |
 | Columns | 2,000 | 100 | 2,000 |
-| Tables, queries and expressions in a statement, with those of its views | 1,000,000 | 25,000 | none |
+| Tables, queries and expressions in a statement, with those of its views | 1,000,000 ⁸ | 25,000 | none |
 | Function arguments | 1,000 | 8 | 1,000 |
 | Parameters | 32,766 | 100 | 32,766 |
 | `LIKE`/`GLOB` pattern | 50 kB | 50 B | 50 kB |
-| Trigger depth | 100 | 10 | 1,000 |
-| Objects in the schema | 100,000 | 100 | 10,000,000 |
-| Program instructions | 10,000,000 | 25,000 | 250,000,000 |
-| Working memory per connection | 256 MiB | 16 MiB | none |
+| Trigger depth | 100 ⁵ | 10 | 1,000 |
+| Statements in a trigger | none, but for its text | the same | 65,000 |
+| Objects in the schema | 100,000 ⁶ | 100 | 10,000,000 |
+| Program instructions | 10,000,000 ⁷ | 25,000 | 250,000,000 |
+| Working memory per connection | 256 MiB ⁸ | 16 MiB | none |
 | Instructions run per statement | none | host's choice | none |
 | Time per statement | none | host's choice | none |
+| Attached databases | 0 ⁹ | 0 | 10 |
+| Nesting of JSON, fixed | 1,000 | 1,000 | 1,000 |
+| Depth of a B-tree, fixed | 20 | 20 | 20 |
+
+Where ours is lower, this is why:
+
+1. **Statement text:** the tree made from it takes memory that working memory does not
+   count, so its size is what limits that.
+2. **String, blob or row:** a statement has to hold it, and may hold no more than its
+   working memory.
+3. **Nesting:** SQLite counts expressions and its parser's stack apart. Ours is one
+   count for expressions, brackets, subqueries, CTEs and views, so that nothing nested
+   goes uncounted (§6). A mix of them reaches it sooner.
+4. **CTEs:** each can use the one before it, so a long chain is a deep query. SQLite
+   counts them after copying them to where they are used; ours counts those written, and
+   the copies count towards the limit for tables, queries and expressions.
+5. **Trigger depth:** each level can multiply the work of the one above, and a chain
+   this deep is nearly always one without an end. Rows that foreign keys change in turn
+   are not counted: there, only memory is the limit, where SQLite stops at 1,000.
+6. **Objects in the schema:** the whole schema is read and kept in memory, which working
+   memory does not count.
+7. **Program instructions:** the program is built whole before it runs, in memory that
+   working memory does not count.
+8. **Where SQLite has none:** a short and legal statement can otherwise use all the
+   memory there is.
+9. **Attached databases:** SQL never opens another file (§6).
+
+More about them:
 
 - The `untrusted` preset starts from SQLite's own high-security suggestions,
   loosened where those would refuse ordinary queries.
@@ -483,5 +512,5 @@ tx.commit()?;
 - `Options`: limits, policy, host, codec, extensions, `strict_tables`, `read_only`,
   cache size, `busy_timeout`.
 - **Errors** carry a stable code (`UniqueViolation`, `Busy`, `BusySnapshot`,
-  `Corrupt`, `Stopped`, `LimitExceeded`, `Unsupported`, …), the table, columns and
-  constraint as fields, and the position in the SQL.
+  `Corrupt`, `Stopped`, `LimitExceeded`, `Unsupported`, `Attach`, …), the table,
+  columns and constraint as fields, and the position in the SQL.

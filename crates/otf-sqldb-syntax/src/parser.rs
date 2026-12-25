@@ -435,7 +435,7 @@ impl<'a> Parser<'a> {
         self.text(now.start..now.end)
     }
 
-    fn error(&self, kind: ErrorKind) -> Error {
+    pub(crate) fn error(&self, kind: ErrorKind) -> Error {
         let now = self.now.get();
         Error {
             kind,

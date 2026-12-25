@@ -41,6 +41,8 @@ pub use otf_sqldb_engine::{
 pub use otf_sqldb_storage::{
     Durability, Lock, LockMode, MemoryStorage, Options as StorageOptions, Role, Storage,
 };
+/// What is wrong with the text of a statement, in [`ErrorKind::Syntax`].
+pub use otf_sqldb_syntax::ErrorKind as SyntaxErrorKind;
 pub use rows::{FromValue, Row, Rows};
 
 /// A database that is open, by this program alone. Threads share it by reference, and
