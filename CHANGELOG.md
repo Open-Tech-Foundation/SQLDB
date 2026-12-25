@@ -59,6 +59,10 @@ versioning: [SemVer](https://semver.org/).
   foreign keys that name them; adding and dropping columns, `CHECK` constraints and
   `NOT NULL`. A change that would break a view or trigger, or give a name in it another
   meaning, is an error.
+- `INSERT … ON CONFLICT … DO UPDATE` and `DO NOTHING`, with several clauses, `excluded`,
+  `WHERE`, and in triggers.
+- `json_each` and `json_tree`, for JSON, JSON5 and JSONB. `tsr fuzz` has a target for them.
+- `PRAGMA busy_timeout`: how long one connection waits for others that write.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
   followed. `Program::plan` says what was chosen.

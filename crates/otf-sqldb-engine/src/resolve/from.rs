@@ -99,9 +99,16 @@ fn pragma(name: &str) -> Option<&str> {
     same_name(start, "pragma_").then_some(name)
 }
 
-/// Table functions that SQLite has, and SQLDB is to get.
-fn is_table_function(name: &str) -> bool {
-    same_name(name, "json_each") || same_name(name, "json_tree") || pragma(name).is_some()
+/// Whether a name is `json_tree`, if it is that or `json_each`.
+fn json(name: &str) -> Option<bool> {
+    let is = |own| same_name(name, own);
+    (is("json_each") || is("json_tree")).then(|| is("json_tree"))
+}
+
+/// What a table function is given, once all tables are known.
+enum Given {
+    Listed(&'static Lister, syntax::ExprId),
+    Json(bool, Vec<syntax::ExprId>),
 }
 
 impl<'a> Resolver<'a> {
@@ -153,12 +160,17 @@ impl<'a> Resolver<'a> {
                     let source = self.listed(context, name, lister, !given.is_empty())?;
                     if let Some(first) = given.first() {
                         self.only_main(context, name, given.get(1..).unwrap_or_default())?;
-                        named.push((items.len(), source, lister, *first));
+                        named.push((items.len(), source, Given::Listed(lister, *first)));
                     }
                     self.content(source)
                 }
+                Kind::Function(name, given) if let Some(deep) = json(&name.name.text) => {
+                    let source = self.json(context, name, deep, given.len())?;
+                    named.push((items.len(), source, Given::Json(deep, given.to_vec())));
+                    self.content(source)
+                }
                 Kind::Function(name, _) => {
-                    let known = is_table_function(&name.name.text);
+                    let known = pragma(&name.name.text).is_some();
                     let kind = if known {
                         ErrorKind::Unsupported(format!("the table function {}", name.name.text))
                     } else {
@@ -216,11 +228,60 @@ impl<'a> Resolver<'a> {
             correlated,
             ..Scope::default()
         });
-        for (place, source, lister, name) in named {
-            self.list_of(context, scope, (place, source), lister, name)
-                .await?;
+        for (place, source, given) in named {
+            let place = (place, source);
+            match given {
+                Given::Listed(lister, name) => {
+                    self.list_of(context, scope, place, lister, name).await?;
+                }
+                Given::Json(deep, given) => {
+                    let mut own = Vec::with_capacity(given.len());
+                    for one in given {
+                        own.push(self.given(context, scope, place, one).await?);
+                    }
+                    let kind = SourceKind::Json { deep, given: own };
+                    if let Some(own) = self
+                        .state
+                        .borrow_mut()
+                        .out
+                        .sources
+                        .get_mut(source.0 as usize)
+                    {
+                        own.kind = kind;
+                    }
+                }
+            }
         }
         Ok((scope, joins, flat))
+    }
+
+    /// `json_each` or `json_tree`, before it is known what it is given.
+    fn json(
+        &self,
+        context: Context<'a>,
+        name: &ObjectName,
+        deep: bool,
+        given: usize,
+    ) -> Result<SourceId> {
+        let own = if deep { "json_tree" } else { "json_each" };
+        if !(1..=2).contains(&given) {
+            let why = format!("{own}() takes JSON and at most a path");
+            return Err(self.fail_name(context, &name.name, ErrorKind::Invalid(why)));
+        }
+        self.check(context, Action::Call(own))?;
+        let names = [
+            "key", "value", "type", "atom", "id", "parent", "fullkey", "path",
+        ];
+        let names: Vec<Box<str>> = names.map(Into::into).into();
+        let source = Source {
+            kind: SourceKind::Json {
+                deep,
+                given: Vec::new(),
+            },
+            indexed: None,
+        };
+        let own = Some(name.name.text.clone());
+        self.push_source(source, SourceNames::of_query(names.into(), own, false))
     }
 
     /// What a pragma lists, as a table.
@@ -295,31 +356,40 @@ impl<'a> Resolver<'a> {
         lister: &'static Lister,
         name: syntax::ExprId,
     ) -> Result<()> {
-        let inside = Context {
-            scope: Some(scope),
-            ..context
+        let expr = self.given(context, scope, (place, source), name).await?;
+        let only = match self.state.borrow().out.expr(expr) {
+            Expr::Literal(syntax::Literal::Text(text)) => Some(text.to_string()),
+            _ => None,
         };
-        self.in_scope(scope, |scope| scope.most = Some(place));
-        let expr = self.scalar(inside, name).await?;
-        self.in_scope(scope, |scope| scope.most = None);
-        let (only, own) = {
-            let state = self.state.borrow();
-            let only = match state.out.expr(expr) {
-                Expr::Literal(syntax::Literal::Text(text)) => Some(text.to_string()),
-                _ => None,
-            };
-            (only, state.out.uses(vec![expr], Vec::new()))
-        };
-        if own.contains(&source) {
-            let why = "a table function cannot be asked about its own columns";
-            return Err(self.invalid(context, Some(name), why));
-        }
         let listing = self.listing(lister, only.as_deref())?;
         let mut state = self.state.borrow_mut();
         if let Some(source) = state.out.sources.get_mut(source.0 as usize) {
             source.kind = SourceKind::Listed(Arc::new(listing), Some(expr));
         }
         Ok(())
+    }
+
+    /// What a table function is given. That can use the tables before it.
+    async fn given(
+        &self,
+        context: Context<'a>,
+        scope: ScopeId,
+        (place, source): (usize, SourceId),
+        given: syntax::ExprId,
+    ) -> Result<crate::resolved::ExprId> {
+        let inside = Context {
+            scope: Some(scope),
+            ..context
+        };
+        self.in_scope(scope, |scope| scope.most = Some(place));
+        let expr = self.scalar(inside, given).await?;
+        self.in_scope(scope, |scope| scope.most = None);
+        let own = self.state.borrow().out.uses(vec![expr], Vec::new());
+        if own.contains(&source) {
+            let why = "a table function cannot be asked about its own columns";
+            return Err(self.invalid(context, Some(given), why));
+        }
+        Ok(expr)
     }
 
     fn is_correlated(&self, source: SourceId) -> bool {
@@ -657,7 +727,10 @@ impl<'a> Resolver<'a> {
             if let Some(lister) = pragma(text).and_then(Lister::named) {
                 return self.listed(context, name, lister, false);
             }
-            if is_table_function(text) {
+            if let Some(deep) = json(text) {
+                return self.json(context, name, deep, 0);
+            }
+            if pragma(text).is_some() {
                 let kind = ErrorKind::Unsupported(format!("the table function {text}"));
                 return Err(self.fail_name(context, &name.name, kind));
             }

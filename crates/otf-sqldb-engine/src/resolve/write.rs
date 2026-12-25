@@ -59,6 +59,16 @@ impl Event<'_> {
     }
 }
 
+/// The columns that an update sets.
+fn columns_set(table: &Table, set: &[Set]) -> BTreeSet<usize> {
+    let fields = set.iter().flat_map(|set| set.fields.iter().flatten());
+    let columns = fields.filter_map(|field| match field {
+        Field::Column(column) => Some(*column),
+        Field::Rowid => table.rowid_column,
+    });
+    columns.collect()
+}
+
 /// An item that no join has changed.
 fn visible(alias: Option<&Name>, source: SourceId, names: SourceNames) -> Visible {
     Visible {
@@ -358,9 +368,7 @@ impl<'a> Resolver<'a> {
         let mut triggers = Vec::new();
         self.fire(&goal, &Event::Insert, conflict, &mut triggers)?;
         let row = self.row(goal.source, false)?;
-        let upserts = self
-            .upserts(context, insert, &goal, row, &mut triggers)
-            .await?;
+        let upserts = self.upserts(context, insert, &goal, row).await?;
         Ok(Write {
             target: goal.source,
             conflict,
@@ -382,7 +390,6 @@ impl<'a> Resolver<'a> {
         insert: &'a syntax::Insert,
         goal: &Goal<'a>,
         row: SourceId,
-        triggers: &mut Vec<FiredId>,
     ) -> Result<Vec<Upsert>> {
         let mut upserts = Vec::with_capacity(insert.upserts.len().min(1000));
         if insert.upserts.is_empty() {
@@ -414,22 +421,44 @@ impl<'a> Resolver<'a> {
             } else {
                 Some(self.unique(on_row, goal.source, table, upsert).await?)
             };
+            let mut triggers = Vec::new();
             let update = match &upsert.update {
                 None => None,
                 Some((set, filter)) => {
-                    let (set, names) = self.set(setting, goal, set).await?;
-                    let conflict = context.or;
-                    self.fire(goal, &Event::Update(&names), conflict, triggers)?;
-                    let filter = match filter {
-                        Some(filter) => Some(self.scalar(setting, *filter).await?),
-                        None => None,
-                    };
+                    // What reads the table sees what the rows before have changed.
+                    self.state.borrow_mut().changing = Some(table.name.clone());
+                    let update = self.upsert(setting, goal, set, *filter).await;
+                    self.state.borrow_mut().changing = None;
+                    let (set, names, filter) = update?;
+                    self.keys(table, Change::Update(columns_set(table, &set)))?;
+                    // As in SQLite, no other `OR` holds for it, nor for its triggers.
+                    let conflict = Some(Conflict::Abort);
+                    self.fire(goal, &Event::Update(&names), conflict, &mut triggers)?;
                     Some((set, filter))
                 }
             };
-            upserts.push(Upsert { on, update });
+            upserts.push(Upsert {
+                on,
+                update,
+                triggers,
+            });
         }
         Ok(upserts)
+    }
+
+    async fn upsert(
+        &self,
+        context: Context<'a>,
+        goal: &Goal<'a>,
+        set: &'a [Assignment],
+        filter: Option<syntax::ExprId>,
+    ) -> Result<(Vec<Set>, Vec<&'a str>, Option<ExprId>)> {
+        let (set, names) = self.set(context, goal, set).await?;
+        let filter = match filter {
+            Some(filter) => Some(self.scalar(context, filter).await?),
+            None => None,
+        };
+        Ok((set, names, filter))
     }
 
     /// The constraint that `ON CONFLICT (…)` means.
@@ -630,12 +659,7 @@ impl<'a> Resolver<'a> {
             None => None,
         };
         if let Some(table) = goal.table {
-            let fields = set.iter().flat_map(|set| set.fields.iter().flatten());
-            let columns = fields.filter_map(|field| match field {
-                Field::Column(column) => Some(*column),
-                Field::Rowid => table.rowid_column,
-            });
-            self.keys(table, Change::Update(columns.collect()))?;
+            self.keys(table, Change::Update(columns_set(table, &set)))?;
             if replaces(table, conflict) {
                 self.keys(table, Change::Delete)?;
             }

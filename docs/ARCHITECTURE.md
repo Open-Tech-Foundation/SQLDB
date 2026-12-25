@@ -391,6 +391,6 @@ schema's version.
 
 ## 6. Extensions
 
-- Extension traits live in `otf-sqldb-engine`. `json_each` and `generate_series` are
-  built on them, which proves the interface.
+- Extension traits live in `otf-sqldb-engine`. `generate_series` is built on them, which
+  proves the interface.
 - An extension reaches storage only through the engine's tables.

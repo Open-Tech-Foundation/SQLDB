@@ -17,6 +17,7 @@ mod error;
 mod format;
 mod functions;
 mod host;
+mod json;
 mod listing;
 mod machine;
 mod pattern;

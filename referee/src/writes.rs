@@ -441,6 +441,7 @@ fn compare(
     for (place, sql) in all {
         summary.statements += 1;
         let differs = |what: String| Ok(Some((place, what)));
+        let before = [own.last_insert_rowid(), connection.last_insert_rowid()];
         let our = ours(&mut own, sql);
         if let Err(error) = &our
             && matches!(error.kind, ErrorKind::Unsupported(_))
@@ -492,7 +493,16 @@ fn compare(
         let unseen = matches!((&our, &their), (Err(our), Ok(_)) if our.message.starts_with("FOREIGN KEY"))
             && has_orphans(&connection)
             && !made.iter().any(|sql| sql.contains("DEFERRABLE"));
+        // SQLite checks no names after `DO UPDATE` where nothing can conflict: without a
+        // target, for a row number that is not given, or for the second of two.
+        let unread = matches!(&our, Err(our) if our.message.starts_with("no such column"))
+            && !matches!(&their, Err(their) if their.message.starts_with("no such"))
+            && (["ON CONFLICT DO UPDATE", "id) DO UPDATE"]
+                .iter()
+                .any(|text| sql.contains(text))
+                || sql.matches("ON CONFLICT(").count() > 1);
         if miscounted
+            || unread
             || read_late
             || of_nothing
             || is_set_aside(sql, &our, &their)
@@ -515,7 +525,14 @@ fn compare(
                         return differs(format!("we changed {} rows, SQLite {}", what[0], what[1]));
                     }
                 }
-                if our.changed > 0 && our.rowid != their.rowid && is_numbered(&connection, sql)? {
+                // An upsert can change rows and insert none. Then both keep what was
+                // inserted before, which for SQLite can be by a statement that failed.
+                let inserted = [our.rowid, their.rowid] != before.map(Some);
+                if our.changed > 0
+                    && our.rowid != their.rowid
+                    && inserted
+                    && is_numbered(&connection, sql)?
+                {
                     let far = |row: Option<i64>| row.is_some_and(|row| row > 1 << 40);
                     if guesses(&connection)? || (far(our.rowid) && far(their.rowid)) {
                         summary.set_aside += 1;
@@ -960,6 +977,48 @@ impl Writer {
         }
     }
 
+    /// `ON CONFLICT …` for an insert, which can also name no constraint of the table.
+    fn upsert(&mut self, table: &str, columns: &[String]) -> String {
+        let mut text = String::new();
+        let clauses = 1 + self.rng.index(2);
+        for clause in 1..=clauses {
+            let bare = clause == clauses && self.rng.percent(40);
+            if !bare {
+                let mut on = columns.to_vec();
+                let first = self.rng.index(on.len());
+                on.rotate_left(first);
+                on.truncate(1 + self.rng.index(2));
+                text += &format!(" ON CONFLICT({})", on.join(", "));
+            } else {
+                text += " ON CONFLICT";
+            }
+            if self.rng.percent(25) {
+                text += " DO NOTHING";
+                continue;
+            }
+            let set: Vec<_> = (0..1 + self.rng.index(2))
+                .map(|_| {
+                    let column = &columns[self.rng.index(columns.len())];
+                    let other = &columns[self.rng.index(columns.len())];
+                    let value = match self.rng.below(6) {
+                        0..=2 => format!("excluded.{other}"),
+                        3 => format!("{table}.{other}"),
+                        4 => self.value().to_owned(),
+                        _ => format!("{table}.{column} || excluded.{other}"),
+                    };
+                    format!("{column} = {value}")
+                })
+                .collect();
+            text += &format!(" DO UPDATE SET {}", set.join(", "));
+            if self.rng.percent(25) {
+                let one = &columns[self.rng.index(columns.len())];
+                let sign = self.one(&["<>", "<", "IS NOT"]);
+                text += &format!(" WHERE {table}.{one} {sign} excluded.{one}");
+            }
+        }
+        text
+    }
+
     fn insert(&mut self) -> String {
         let (table, columns) = self.tables[self.rng.index(self.tables.len())].clone();
         let or = self.or();
@@ -986,7 +1045,15 @@ impl Writer {
                 format!("({})", values.join(", "))
             })
             .collect();
-        format!("INSERT{or} INTO {table}({list}) VALUES {}", rows.join(", "))
+        let upsert = if self.rng.percent(35) {
+            self.upsert(&table, &columns)
+        } else {
+            String::new()
+        };
+        format!(
+            "INSERT{or} INTO {table}({list}) VALUES {}{upsert}",
+            rows.join(", ")
+        )
     }
 
     fn or(&mut self) -> &'static str {

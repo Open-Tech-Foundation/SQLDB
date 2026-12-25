@@ -338,6 +338,14 @@ pub enum SourceKind {
     Recursive(QueryId),
     /// What a pragma lists about the schema, for a name if it takes one.
     Listed(Arc<Listing>, Option<ExprId>),
+    /// The elements of JSON, or of what the path leads to in it: those of `json_each`,
+    /// or all of `json_tree`.
+    Json {
+        /// Whether also those further inside.
+        deep: bool,
+        /// The JSON, and the path if there is one.
+        given: Vec<ExprId>,
+    },
     /// The one row of another source that is being written: `OLD`, `NEW`,
     /// `excluded`, or the row that `RETURNING` shows.
     Row(SourceId),
@@ -425,6 +433,8 @@ pub struct Upsert {
     pub on: Option<Unique>,
     /// The changes and their condition. `None` for `DO NOTHING`.
     pub update: Option<(Vec<Set>, Option<ExprId>)>,
+    /// The triggers that the update can set off.
+    pub triggers: Vec<FiredId>,
 }
 
 /// What no two rows of a table can share.
@@ -647,7 +657,7 @@ impl Resolved {
                         let column = self.query(*query).columns.get(*column);
                         break column.and_then(|column| column.affinity);
                     }
-                    SourceKind::Listed(..) => break Some(Affinity::Blob),
+                    SourceKind::Listed(..) | SourceKind::Json { .. } => break Some(Affinity::Blob),
                     SourceKind::Row(_) | SourceKind::Fired(_) => break None,
                 },
                 Expr::Rowid(_) => break Some(Affinity::Integer),
@@ -710,7 +720,9 @@ impl Resolved {
                             let own = column.and_then(|column| column.collation);
                             Ok(Some(own.unwrap_or_default()))
                         }
-                        SourceKind::Listed(..) => Ok(Some(Collation::Binary)),
+                        SourceKind::Listed(..) | SourceKind::Json { .. } => {
+                            Ok(Some(Collation::Binary))
+                        }
                         SourceKind::Row(_) | SourceKind::Fired(_) => Ok(None),
                     };
                 }
@@ -907,6 +919,7 @@ impl Resolved {
                             match &self.source(*source).kind {
                                 SourceKind::Query(query) => left.queries.push(*query),
                                 SourceKind::Listed(_, name) => left.exprs.extend(name),
+                                SourceKind::Json { given, .. } => left.exprs.extend(given),
                                 _ => {}
                             }
                         }

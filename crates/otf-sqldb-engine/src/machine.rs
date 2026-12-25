@@ -12,6 +12,7 @@ use otf_sqldb_syntax::Binary;
 use crate::aggregate::Groups;
 use crate::error::{Error, ErrorKind, Result, Undoes, invalid};
 use crate::host::Session;
+use crate::json::{Json, Wrong};
 use crate::pattern::{Wildcards, matches, single};
 use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
 use crate::resolved::{Comparison, Fixed};
@@ -437,6 +438,18 @@ fn compare_rows(
         }
     }
     Some(matches!(operator, Binary::LessEqual | Binary::GreaterEqual))
+}
+
+/// What is wrong with JSON, as SQLite says it.
+fn json_error(wrong: Wrong, path: &[u8]) -> Error {
+    match wrong {
+        Wrong::Malformed => invalid("malformed JSON"),
+        Wrong::Path => {
+            let path = String::from_utf8_lossy(path).replace('\'', "''");
+            invalid(format!("bad JSON path: '{path}'"))
+        }
+        Wrong::Large => ErrorKind::Limit("memory").into(),
+    }
 }
 
 fn internal(what: &str) -> Error {
@@ -1040,6 +1053,7 @@ impl<B: Base> Rows<'_, B> {
             I::Drop { .. }
             | I::Put { .. }
             | I::List { .. }
+            | I::Json { .. }
             | I::Fetch { .. }
             | I::Mark { .. }
             | I::Unmark { .. }
@@ -1431,6 +1445,7 @@ impl<B: Base> Rows<'_, B> {
         let (I::Drop { store }
         | I::Put { store, .. }
         | I::List { store, .. }
+        | I::Json { store, .. }
         | I::Fetch { store, .. }
         | I::Mark { store, .. }
         | I::Unmark { store }
@@ -1452,6 +1467,9 @@ impl<B: Base> Rows<'_, B> {
         let row = match instruction {
             I::Put { first, .. } => self.row(first, width)?,
             I::List { listing, name, .. } => return self.list(listing, name, store),
+            I::Json {
+                json, path, deep, ..
+            } => return self.json((json, path), deep, store),
             _ => Kept::default(),
         };
         let own = self.stores.get_mut(store as usize);
@@ -1526,16 +1544,57 @@ impl<B: Base> Rows<'_, B> {
             return Ok(());
         };
         for row in listing.rows(name)? {
-            let row = Kept::from(row.clone());
-            let taken = size(&row);
-            self.spend(taken)?;
-            let own = self.stores.get_mut(store as usize);
-            let own = own.ok_or_else(|| internal("a store"))?;
-            own.held = own.held.saturating_add(taken);
-            own.rows.push(row);
-            self.holds(0, taken)?;
+            self.add_row(store, row.clone().into())?;
         }
         Ok(())
+    }
+
+    /// Adds a row to a store.
+    fn add_row(&mut self, store: u32, row: Kept) -> Result<()> {
+        let taken = size(&row);
+        self.spend(taken)?;
+        let own = self.stores.get_mut(store as usize);
+        let own = own.ok_or_else(|| internal("a store"))?;
+        own.held = own.held.saturating_add(taken);
+        own.rows.push(row);
+        self.holds(0, taken)
+    }
+
+    fn json(
+        &mut self,
+        (json, path): (Register, Option<Register>),
+        deep: bool,
+        store: u32,
+    ) -> Result<()> {
+        self.store(Instruction::Drop { store })?;
+        let path = match path {
+            None => None,
+            Some(path) => match self.get(path)?.clone() {
+                OwnedValue::Null => return Ok(()),
+                path => Some(path.into_bytes()),
+            },
+        };
+        let path = path.as_deref().unwrap_or(b"$");
+        let given = self.get(json)?.clone();
+        if given == OwnedValue::Null {
+            return Ok(());
+        }
+        // A blob can also be the text of JSON, as in SQLite.
+        let blob = matches!(given, OwnedValue::Blob(_));
+        let given = given.into_bytes();
+        self.spend(given.len())?;
+        let held = self.memory.saturating_add(self.noted);
+        let left = self.limits.memory.saturating_sub(held);
+        let wrong = |wrong| json_error(wrong, path);
+        let known = if blob { Json::from_blob(&given) } else { None };
+        let json = match known {
+            Some(json) => json,
+            None => Json::parse(&given, left).map_err(wrong)?,
+        };
+        let holds = json.size();
+        self.holds(0, holds)?;
+        json.each(path, deep, wrong, |row| self.add_row(store, row.into()))?;
+        self.holds(holds, 0)
     }
 
     /// The instructions about groups of rows.

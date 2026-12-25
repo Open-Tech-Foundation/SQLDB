@@ -79,6 +79,8 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] `RETURNING`
 - [x] Triggers
 - [x] `ALTER TABLE`
+- [x] Upsert
+- [x] `json_each`, `json_tree` and `PRAGMA busy_timeout`, which the queue of ES-Runtime needs
 - [ ] An adapter for the ES-Runtime database tests, which call Turso directly today
 
 *Done when:* the ES-Runtime database tests pass, but for the one on encryption (M6),
@@ -87,9 +89,9 @@ and every case in RESEARCH §1.1 is an ordinary error.
 ## M4: Complete SQL
 
 - [ ] Window functions
-- [ ] Writing to views, generated columns, upsert
+- [ ] Writing to views, generated columns
 - [ ] `VACUUM`, `ANALYZE`
-- [ ] JSON
+- [ ] The rest of JSON
 - [ ] The full planner, each rewrite with a switch for tests
 
 *Done when:* the Drizzle, Prisma and Kysely suites pass, and at least 99% of the

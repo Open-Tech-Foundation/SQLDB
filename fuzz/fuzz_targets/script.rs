@@ -68,7 +68,14 @@ fuzz_target!(|bytes: &[u8]| {
     let mut connection = database.connect();
     let check = "PRAGMA integrity_check(20); PRAGMA quick_check(sqlite_schema)";
     let keys = "PRAGMA foreign_key_check";
-    for part in [script, check, "COMMIT", "SELECT * FROM sqlite_schema", check, keys] {
+    for part in [
+        script,
+        check,
+        "COMMIT",
+        "SELECT * FROM sqlite_schema",
+        check,
+        keys,
+    ] {
         if let Err(error) = connection.execute_script(part) {
             let internal = matches!(error.kind, ErrorKind::Internal(_));
             assert!(!internal, "{error}");

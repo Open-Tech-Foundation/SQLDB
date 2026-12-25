@@ -892,7 +892,7 @@ impl Table {
         Ok((rows, searched))
     }
 
-    fn their_rows(&self, sql: &str) -> rusqlite::Result<Vec<Row>> {
+    pub(crate) fn their_rows(&self, sql: &str) -> rusqlite::Result<Vec<Row>> {
         self.ran.store(0, Ordering::Relaxed);
         let mut statement = self.connection.prepare(sql)?;
         for (place, (_, value)) in parameters().iter().enumerate() {
@@ -1259,6 +1259,7 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
             // Listings, functions alone, one table and several take turns.
             let found = match seed % 10 {
                 0 => listed(&directory, seed)?,
+                5 if seed % 20 == 5 => crate::json::walked(&directory, seed)?,
                 5 => called(&directory, seed)?,
                 1 | 2 | 6 | 7 => round(&directory, seed)?,
                 _ => joined(&directory, seed)?,

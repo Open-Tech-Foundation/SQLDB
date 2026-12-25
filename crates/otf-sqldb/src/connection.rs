@@ -3,6 +3,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use otf_sqldb_engine::{
     Checker, Checking, ErrorCode, ErrorKind, ForeignKeys, KeptRows, Later, Lister, Making, Program,
@@ -67,6 +68,8 @@ pub struct Connection<'d, S: Storage> {
     schema: Option<(u32, Arc<Schema>)>,
     foreign_keys: bool,
     recursive_triggers: bool,
+    /// How long to wait for others that write.
+    patience: Duration,
     /// Until the transaction ends.
     defer_foreign_keys: bool,
     changes: u64,
@@ -252,6 +255,7 @@ impl<'d, S: Storage> Connection<'d, S> {
             schema: None,
             foreign_keys: options.foreign_keys,
             recursive_triggers: options.recursive_triggers,
+            patience: options.busy_timeout,
             defer_foreign_keys: false,
             changes: 0,
             total_changes: 0,
@@ -301,7 +305,7 @@ impl<'d, S: Storage> Connection<'d, S> {
         if let Statement::Pragma(name, _) = &parsed.statement {
             permit(&parsed, sql, &*self.options.policy)?;
             let value = self.pragma_value(&name.name)?;
-            let sql = format!("SELECT {}", i64::from(value));
+            let sql = format!("SELECT {value}");
             let parsed = parse(&sql, 0, &self.options.statements)?;
             let parsed = parsed.ok_or_else(|| invalid("no query"))?;
             let schema = Schema::empty()?;
@@ -728,13 +732,18 @@ impl<'d, S: Storage> Connection<'d, S> {
         Ok(0)
     }
 
-    fn pragma_value(&self, name: &Name) -> Result<bool> {
-        match &*name.text.to_ascii_lowercase() {
-            "foreign_keys" => Ok(self.foreign_keys),
-            "defer_foreign_keys" => Ok(self.defer_foreign_keys),
-            "recursive_triggers" => Ok(self.recursive_triggers),
-            _ => Err(unknown_pragma(name)),
-        }
+    fn pragma_value(&self, name: &Name) -> Result<i64> {
+        let truth = match &*name.text.to_ascii_lowercase() {
+            "foreign_keys" => self.foreign_keys,
+            "defer_foreign_keys" => self.defer_foreign_keys,
+            "recursive_triggers" => self.recursive_triggers,
+            "busy_timeout" => {
+                let millis = i64::try_from(self.patience.as_millis());
+                return Ok(millis.unwrap_or(i64::MAX));
+            }
+            _ => return Err(unknown_pragma(name)),
+        };
+        Ok(i64::from(truth))
     }
 
     fn pragma(&mut self, name: &Name, value: &PragmaValue) -> Result<()> {
@@ -763,6 +772,15 @@ impl<'d, S: Storage> Connection<'d, S> {
                 self.defer_foreign_keys = truth()?;
             }
             "recursive_triggers" => self.recursive_triggers = truth()?,
+            "busy_timeout" => {
+                // As many as SQLite can wait.
+                let millis = text
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|own| i32::try_from(*own).is_ok());
+                let millis = millis.ok_or_else(|| invalid("expected a number of milliseconds"))?;
+                self.patience = Duration::from_millis(millis.into());
+            }
             _ => return Err(unknown_pragma(name)),
         }
         Ok(())
@@ -770,7 +788,7 @@ impl<'d, S: Storage> Connection<'d, S> {
 
     /// Makes sure that what is open can be written to.
     fn write(&mut self) -> Result<&mut Changes<S>> {
-        let patience = self.options.busy_timeout;
+        let patience = self.patience;
         let mut begun = match &self.state {
             State::Writing(_) => None,
             State::Nothing => Some(self.database.write(patience)?),

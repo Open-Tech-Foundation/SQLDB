@@ -9,6 +9,7 @@ use otf_sqldb_syntax::Binary;
 use crate::affinity::Affinity;
 use crate::aggregate::Grouping;
 use crate::error::{Constraint, ErrorKind, Result, Undoes};
+use crate::json::Json;
 use crate::listing::Listing;
 use crate::resolved::{Comparison, Fixed};
 use crate::sort::{SortOrder, Sorting};
@@ -385,6 +386,14 @@ pub(crate) enum Instruction {
     List {
         listing: u32,
         name: Option<Register>,
+        store: u32,
+    },
+    /// Fills a store with the elements of JSON.
+    Json {
+        json: Register,
+        path: Option<Register>,
+        /// Whether also with those further inside.
+        deep: bool,
         store: u32,
     },
     /// Copies the row with the number in `place`, and adds one to that. Jumps if there
@@ -1079,6 +1088,13 @@ impl Program {
                         && width == stored(store).map(|width| *width as usize)
                         && name.as_ref().is_none_or(register)
                 }
+                I::Json {
+                    json, path, store, ..
+                } => {
+                    stored(store).is_some_and(|width| *width as usize == Json::COLUMNS)
+                        && register(json)
+                        && path.as_ref().is_none_or(register)
+                }
                 I::Put { store, first } => {
                     stored(store).is_some_and(|width| range(first, *width as usize))
                 }
@@ -1530,6 +1546,13 @@ mod tests {
             I::List {
                 listing: 0,
                 name: Some(2),
+                store: 0,
+            },
+            // The store has not the width of its rows.
+            I::Json {
+                json: 0,
+                path: None,
+                deep: false,
                 store: 0,
             },
             I::Drop { store: 1 },

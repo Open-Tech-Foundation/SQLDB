@@ -6,7 +6,7 @@
 )]
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use otf_sqldb::{
     Access, Action, Connection, Database, ErrorCode, Host, MemoryStorage, Mode, NoSchemaChanges,
@@ -1348,4 +1348,31 @@ fn the_host_of_the_options_is_asked() {
     );
     let why = error(&mut conn, "SELECT random()");
     assert!(why.contains("no randomness"), "{why}");
+}
+
+#[test]
+fn a_connection_says_how_long_it_waits() {
+    let (_storage, db) = new();
+    let mut one = db.connect();
+    let mut two = db.connect();
+    assert_eq!(rows(&mut two, "PRAGMA busy_timeout"), "5000");
+    two.execute("PRAGMA busy_timeout = 30", &[]).unwrap();
+    assert_eq!(rows(&mut two, "PRAGMA busy_timeout"), "30");
+    // Only for itself.
+    assert_eq!(rows(&mut one, "PRAGMA busy_timeout"), "5000");
+
+    let writing = one.begin(Mode::Write).unwrap();
+    let start = Instant::now();
+    assert_eq!(code(&mut two, "CREATE TABLE x(a)"), ErrorCode::Busy);
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_millis(30), "{waited:?}");
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    drop(writing);
+    two.execute("CREATE TABLE x(a)", &[]).unwrap();
+
+    for wrong in ["-1", "'soon'", "1.5", "2147483648", "ON"] {
+        let sql = format!("PRAGMA busy_timeout = {wrong}");
+        assert_eq!(code(&mut two, &sql), ErrorCode::Invalid, "{wrong}");
+    }
+    assert_eq!(rows(&mut two, "PRAGMA busy_timeout"), "30");
 }

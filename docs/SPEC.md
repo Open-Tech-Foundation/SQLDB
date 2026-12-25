@@ -121,6 +121,7 @@ exactly.
 | A refused column can read as `NULL` | The statement is an error |
 | The permission check is not asked about what a generated column reads | It is, when the column is read |
 | Names and shapes after `ON CONFLICT … DO UPDATE` are not checked where nothing can conflict, nor for a second clause on one constraint | Always checked |
+| A query in `DO UPDATE` that does not depend on the row runs once, also if it reads the table being changed. So three rows that each set `n = (SELECT max(n) FROM t) + 1` add 1 | One that reads the table sees it as the rows before left it. They add 3 |
 | Some values that `UPDATE` overwrites, or that have a `FROM` beside them, can be a row value or an aggregate | An error |
 | A view's row number can be given a value, which is lost | An error |
 | `RETURNING` on a view that no trigger lets you write to is accepted, and does nothing | An error |
@@ -153,6 +154,11 @@ exactly.
 | `integrity_check` names a row by how many came before it, and can stay silent about an index out of order and an integer that a `REAL` column cannot hold exactly | By its row number, if it has one; both are reported |
 | `integrity_check` can skip the freelist and unused pages when there is a view (RESEARCH §1.5) | Always checked |
 | `integrity_check(0)` means 100 problems | An error |
+| A wrong JSON path is an error only where something is on the way to the wrong part | Always an error |
+| `json_each` and `json_tree` without JSON find nothing | An error |
+| `PRAGMA busy_timeout = N` gives a row, and takes what is no number, or below 0, as 0 | No row, as for any setting. Those are errors |
+| JSONB is checked only as far as it is read | All of it, before it is used |
+| The hidden columns `json` and `root`, and `rowid`, of `json_each` and `json_tree` can be read | They are not there |
 | The definition of a table made from a query is stored over several lines if it is long | Always on one line, with every name in quotes |
 
 Any other difference is a bug. Anything unsupported is an error that names it;

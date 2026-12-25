@@ -17,6 +17,7 @@ pub mod functions;
 pub mod generate;
 pub mod integrity;
 pub mod joined;
+pub mod json;
 pub mod ours;
 pub mod planted;
 pub mod pool;

@@ -24,7 +24,8 @@ pub struct Options {
     pub recursive_triggers: bool,
     /// Whether every new table must be `STRICT`.
     pub strict_tables: bool,
-    /// How long to wait for another writer.
+    /// How long to wait for another writer. `PRAGMA busy_timeout` changes it for one
+    /// connection.
     pub busy_timeout: Duration,
     /// The most that the text of a statement may hold.
     pub statements: otf_sqldb_syntax::Options,

@@ -663,3 +663,81 @@ ALTER TABLE t RENAME a TO c;
 ALTER TABLE t DROP b;
 ALTER TABLE t RENAME TO u;
 ALTER TABLE t ADD c;
+
+-- Upserts: which constraint decides, and what the update sees.
+CREATE TABLE u(id INTEGER PRIMARY KEY, a UNIQUE, b REAL, c TEXT COLLATE nocase UNIQUE, n NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX up ON u(b) WHERE b > 5;
+CREATE UNIQUE INDEX ue ON u(a + b);
+--
+INSERT INTO u VALUES (1, 'a', 1, 'x', 0), (2, 'b', 2, 'y', 0), (3, 'c', 9, 'z', 0);
+INSERT INTO u VALUES (1, 'q', 4, 'q', 0) ON CONFLICT (id) DO UPDATE SET n = n + 1, b = excluded.b, c = typeof(excluded.b);
+INSERT INTO u VALUES (1, 'b', 7, 'z', 0) ON CONFLICT (c) DO UPDATE SET n = 'c' ON CONFLICT (a) DO UPDATE SET n = 'a' ON CONFLICT (id) DO UPDATE SET n = 'id';
+INSERT INTO u VALUES (1, 'b', 7, 'z', 0) ON CONFLICT (a) DO UPDATE SET n = 'a' ON CONFLICT DO UPDATE SET n = 'any';
+INSERT INTO u VALUES (1, 'b', 7, 'z', 0) ON CONFLICT (a) DO NOTHING;
+INSERT INTO u VALUES (1, 'new', 7, 'new', 0) ON CONFLICT (a) DO NOTHING;
+INSERT INTO u VALUES (1, 'new', 7, 'new', 0) ON CONFLICT DO NOTHING;
+INSERT INTO u VALUES (9, 'nine', 9, 'nine', 0) ON CONFLICT (b) WHERE b > 5 DO UPDATE SET n = 'partial';
+INSERT INTO u VALUES (9, 'nine', 9, 'nine', 0) ON CONFLICT (b) DO NOTHING;
+INSERT INTO u VALUES (9, 'nine', 2, 'Y', 0) ON CONFLICT (c) DO UPDATE SET c = excluded.c, id = excluded.id;
+INSERT INTO u VALUES (9, 'a', 2, 'other', 0) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+INSERT OR REPLACE INTO u VALUES (9, 'a', 2, 'other', 0) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+INSERT OR IGNORE INTO u VALUES (9, 'a', 2, 'other', 0) ON CONFLICT (id) DO UPDATE SET a = excluded.a;
+INSERT OR REPLACE INTO u VALUES (9, 'a', 2, 'other', 5) ON CONFLICT (c) DO UPDATE SET n = 'c';
+INSERT INTO u(a, n) VALUES ('a', NULL) ON CONFLICT DO UPDATE SET n = 1;
+INSERT INTO u(a, n) VALUES ('a', 1) ON CONFLICT (a) DO UPDATE SET n = NULL;
+INSERT INTO u(a) VALUES ('k'), ('k'), ('k') ON CONFLICT (a) DO UPDATE SET n = n + 1, (b, c) = (n, excluded.id);
+INSERT INTO u(a) SELECT a FROM u WHERE true ON CONFLICT (a) DO UPDATE SET n = n + 10 WHERE typeof(n) = 'integer';
+INSERT INTO u AS t(a) VALUES ('k') ON CONFLICT (a) DO UPDATE SET n = t.n + 1, id = -1 RETURNING *, rowid;
+INSERT INTO u(a) VALUES ('k') ON CONFLICT (a) DO UPDATE SET id = 'x';
+
+-- Without row numbers, with triggers and foreign keys.
+CREATE TABLE p(k TEXT, l INT, v, PRIMARY KEY (k, l)) WITHOUT ROWID;
+CREATE UNIQUE INDEX pv ON p(v);
+CREATE TABLE q(k, l, FOREIGN KEY (k, l) REFERENCES p ON UPDATE CASCADE);
+CREATE TABLE log(what, x, y);
+CREATE TRIGGER b1 BEFORE INSERT ON p BEGIN INSERT INTO log VALUES ('bi', new.k, new.v); END;
+CREATE TRIGGER a1 AFTER INSERT ON p BEGIN INSERT INTO log VALUES ('ai', new.k, new.v); END;
+CREATE TRIGGER b2 BEFORE UPDATE OF v ON p BEGIN INSERT INTO log VALUES ('bu', old.v, new.v); END;
+CREATE TRIGGER a2 AFTER UPDATE ON p BEGIN INSERT INTO log VALUES ('au', old.k, new.k); END;
+--
+INSERT INTO p VALUES ('a', 1, 1), ('b', 2, 2);
+INSERT INTO q VALUES ('a', 1), ('b', 2);
+INSERT INTO p VALUES ('a', 1, 5) ON CONFLICT (l, k) DO UPDATE SET v = excluded.v;
+INSERT INTO p VALUES ('a', 1, 5) ON CONFLICT (k, l) DO UPDATE SET k = 'c', l = 3;
+INSERT INTO p VALUES ('d', 1, 2) ON CONFLICT (v) DO UPDATE SET k = excluded.k;
+INSERT INTO p VALUES ('d', 1, 2) ON CONFLICT (v) DO UPDATE SET k = 'c', l = 3;
+INSERT INTO p VALUES ('c', 3, 2) ON CONFLICT DO UPDATE SET v = v + 1 WHERE excluded.v < 0;
+DELETE FROM q;
+
+-- An upsert always acts as `OR ABORT`, and so do the triggers of its update. Upserts in
+-- triggers, and what an outer `OR` does to them.
+CREATE TABLE t(a UNIQUE, n);
+CREATE TABLE o(a UNIQUE, n);
+CREATE TABLE s(a UNIQUE, n DEFAULT 1);
+CREATE TRIGGER tu AFTER UPDATE ON t BEGIN INSERT OR REPLACE INTO o VALUES (new.n, new.a); END;
+CREATE TRIGGER oi AFTER INSERT ON o BEGIN INSERT INTO s(a) VALUES (new.n) ON CONFLICT(a) DO UPDATE SET n = n + 1; END;
+--
+INSERT INTO t VALUES (1, 0), (2, 0);
+UPDATE t SET n = 5;
+INSERT INTO t VALUES (1, 6) ON CONFLICT(a) DO UPDATE SET n = excluded.n;
+INSERT INTO t VALUES (2, 6) ON CONFLICT(a) DO UPDATE SET n = excluded.n;
+INSERT OR IGNORE INTO t VALUES (2, 6) ON CONFLICT(a) DO UPDATE SET n = excluded.n;
+INSERT OR REPLACE INTO o VALUES (7, 1), (8, 2);
+INSERT OR IGNORE INTO o VALUES (7, 1), (9, 2);
+INSERT INTO t SELECT a, n + 10 FROM t WHERE true ON CONFLICT(a) DO UPDATE SET n = excluded.n + t.n;
+
+-- A clause for all constraints goes before the replacement that the key asks for.
+CREATE TABLE t(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, a UNIQUE, n);
+--
+INSERT INTO t VALUES (1, 'a', 0), (2, 'b', 0);
+INSERT INTO t VALUES (1, 'b', 9) ON CONFLICT DO UPDATE SET n = excluded.n;
+INSERT INTO t VALUES (1, 'b', 9) ON CONFLICT(a) DO UPDATE SET n = excluded.n + 1;
+
+-- A conflict that only comes with what the trigger of a replaced row adds.
+PRAGMA recursive_triggers = ON;
+CREATE TABLE t(a UNIQUE, b UNIQUE, n);
+CREATE TRIGGER again AFTER DELETE ON t BEGIN INSERT INTO t VALUES (5, 100, 0); END;
+--
+INSERT INTO t VALUES (1, 1, 0);
+INSERT OR REPLACE INTO t VALUES (5, 1, 9) ON CONFLICT(a) DO UPDATE SET n = 1;
+INSERT INTO t VALUES (5, 1, 9) ON CONFLICT(a) DO UPDATE SET n = 1 ON CONFLICT(b) DO UPDATE SET n = 2;

@@ -179,11 +179,21 @@ for number, (function, *arguments) in enumerate([
 ]):
     seed("call", str(number), bytes([function]) + b"\xfe".join(b"t" + a.encode() for a in arguments))
 
+# How it is walked, a path without its `$`, and JSON or JSONB.
+for number, (how, path, json) in enumerate([
+    (0, b"", b'{"a": [1, -2.5e3, "x\\u00e9\\n", true, null, {}], "b c": {"d": []}}'),
+    (0, b".a[#-1]", b"{a: [.5, 5., +0x1F, 'it\\'s\\x41', Infinity, NaN,], /* c */ $b: 1} // d"),
+    (2, b'."b c"[0]', b'{"b c": [[1, 2]]}'),
+    (1, b"[1]", bytes.fromhex("cb0c1331175ac7036162630001")),
+]):
+    seed("json", str(number), bytes([how]) + path + b"\xfe" + json)
+
 # Scripts, each after the byte that says on which database it runs. 0 is a new one,
 # and others have tables from `script.rs`, with one byte of the file changed or not.
 for number, script in enumerate([
     "CREATE TABLE x(a UNIQUE, b DEFAULT 3); INSERT INTO x VALUES (1, 2), (2, 3);"
     "UPDATE OR REPLACE x SET a = 1; DELETE FROM x WHERE b; DROP TABLE x",
+    "INSERT INTO x VALUES (1, 5), (7, 7) ON CONFLICT(a) DO UPDATE SET b = excluded.b WHERE x.b > 1 ON CONFLICT DO NOTHING RETURNING *",
     "BEGIN; INSERT INTO c VALUES (9, 9); SAVEPOINT s; DROP TABLE p; ROLLBACK TO s; COMMIT",
     "CREATE UNIQUE INDEX i ON p(b || a) WHERE a > 1; DELETE FROM p; DROP INDEX i",
     "CREATE TABLE y AS SELECT * FROM p JOIN c; CREATE VIEW v AS SELECT * FROM y;"

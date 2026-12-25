@@ -291,7 +291,11 @@ const SET_OFF: &[&str] = &[
 ];
 
 fn set_off(resolved: &Resolved, write: &Write) -> Vec<String> {
-    let triggers = write.triggers.iter();
+    names(resolved, &write.triggers)
+}
+
+fn names(resolved: &Resolved, triggers: &[otf_sqldb_engine::FiredId]) -> Vec<String> {
+    let triggers = triggers.iter();
     triggers
         .map(|id| resolved.trigger(*id).trigger.name.to_string())
         .collect()
@@ -327,10 +331,16 @@ fn triggers_come_with_what_sets_them_off() {
     assert_eq!(of("UPDATE t SET rowid = 1"), [""; 0]);
     assert_eq!(of("DELETE FROM t"), [""; 0]);
     let upsert = "INSERT INTO t VALUES (1, 2, 3) ON CONFLICT(a, b) DO UPDATE SET a = 3";
-    assert_eq!(of(upsert), ["four", "one", "three"]);
-    // Each once.
-    let twice = format!("{upsert} ON CONFLICT DO UPDATE SET a = 4");
-    assert_eq!(of(&twice), ["four", "one", "three"]);
+    // Those of the update are with its clause.
+    let twice = format!("{upsert} ON CONFLICT DO UPDATE SET b = 4, a = 4");
+    assert_eq!(of(&twice), ["four", "one"]);
+    let resolved = resolve(SET_OFF, &twice);
+    let WriteKind::Insert { upserts, .. } = &resolved.root_write().unwrap().kind else {
+        panic!("no insert");
+    };
+    let own = upserts.iter();
+    let own: Vec<_> = own.map(|own| names(&resolved, &own.triggers)).collect();
+    assert_eq!(own, [vec!["three"], vec!["three", "two"]]);
 }
 
 #[test]

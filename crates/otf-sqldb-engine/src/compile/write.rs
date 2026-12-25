@@ -28,8 +28,8 @@ use crate::program::{
 };
 use crate::resolve::replaces;
 use crate::resolved::{
-    ExprId, Field, FiredId, Item, Join, Link, QueryId, Resolved, Returning, Select, SourceId,
-    SourceKind, Step, TableExprs, Unique, WriteId, WriteKind, collation, unknown_collation,
+    ExprId, Field, FiredId, Item, Join, Link, QueryId, Resolved, Returning, Select, Set, SourceId,
+    SourceKind, Step, TableExprs, Unique, Upsert, WriteId, WriteKind, collation, unknown_collation,
 };
 use crate::sort::SortOrder;
 use crate::table::{Table, folded, same_name};
@@ -227,8 +227,40 @@ struct How<'a> {
     /// The triggers it sets off, and those that rows it replaces do.
     fired: &'a [FiredId],
     replaced: &'a [FiredId],
+    /// What `ON CONFLICT …` says instead.
+    upserts: Option<Upserts<'a>>,
     /// Where to go on with the next row.
     next: Label,
+}
+
+/// The `ON CONFLICT …` of an insert.
+#[derive(Clone, Copy)]
+struct Upserts<'a> {
+    all: &'a [Upsert],
+    /// The table, as the updates name it, and the row that is not inserted.
+    table: SourceId,
+    excluded: SourceId,
+}
+
+impl<'a> Upserts<'a> {
+    /// The first that is about a constraint.
+    fn of(&self, unique: Unique) -> Option<&'a Upsert> {
+        let mut all = self.all.iter();
+        all.find(|own| own.on.is_none_or(|on| on == unique))
+    }
+
+    /// Puts the constraints that are named first, in their order.
+    fn sort(&self, order: &mut Vec<Unique>) {
+        let mut named = Vec::new();
+        for on in self.all.iter().map_while(|own| own.on) {
+            if order.contains(&on) && !named.contains(&on) {
+                named.push(on);
+            }
+        }
+        order.retain(|own| !named.contains(own));
+        named.append(order);
+        *order = named;
+    }
 }
 
 /// The routine that removes a row of a table: where it starts, where it expects the
@@ -526,24 +558,31 @@ impl<'a> Compiler<'a> {
             conflict: write.conflict,
             fired: &write.triggers,
             replaced: &write.replaced,
+            upserts: None,
             next,
         };
         match &write.kind {
             WriteKind::Insert {
                 fields,
                 rows,
+                row,
                 upserts,
-                ..
             } => {
-                if !upserts.is_empty() {
-                    return Err(unsupported("ON CONFLICT … DO, for now"));
-                }
                 // What sets off triggers must not be read while they run.
                 let kept = !write.triggers.is_empty()
+                    || upserts.iter().any(|own| !own.triggers.is_empty())
                     || !write.replaced.is_empty()
                     || self.reads_what_it_writes(id, table);
                 let next = self.label()?;
-                self.insert(&target, fields, rows.map(|rows| (rows, kept)), how(next))
+                let how = How {
+                    upserts: (!upserts.is_empty()).then_some(Upserts {
+                        all: upserts,
+                        table: write.target,
+                        excluded: *row,
+                    }),
+                    ..how(next)
+                };
+                self.insert(&target, fields, rows.map(|rows| (rows, kept)), how)
             }
             WriteKind::Update { set, from, .. } => {
                 let before = !from.is_empty() || self.reads_what_it_writes(id, table);
@@ -706,6 +745,7 @@ impl<'a> Compiler<'a> {
             conflict: None,
             fired: &[],
             replaced: &[],
+            upserts: None,
             next: opened.next,
         };
         // The row is not new, so only the index is looked at.
@@ -1087,12 +1127,12 @@ impl<'a> Compiler<'a> {
         target: &Target<'a>,
         sources: &[SourceId],
         row: Register,
-        at: Label,
+        at: impl Into<Option<Label>>,
     ) -> Result<(CursorId, usize)> {
         let cursor = self.program.cursors;
         self.program.cursors = cursor.saturating_add(1);
         self.open_cursor(cursor, target.table)?;
-        self.locate(target, cursor, row, at)?;
+        self.locate(target, cursor, row, at.into())?;
         let mut env = Env::default();
         for source in sources.iter().chain([&target.own.row]) {
             let list = count(self.program.lists.len())?;
@@ -1110,21 +1150,22 @@ impl<'a> Compiler<'a> {
         Ok((cursor, self.new_env(env)))
     }
 
+    /// Puts a cursor on a row. Without a place to go to, it must be there.
     fn locate(
         &mut self,
         target: &Target<'a>,
         cursor: CursorId,
         row: Register,
-        at: Label,
+        at: Option<Label>,
     ) -> Result<()> {
-        match self.row_key(target, row)? {
-            Some(key) => self.emit(I::LocateKey { cursor, key, at }),
-            None => self.emit(I::Locate {
-                cursor,
-                value: row,
-                at,
-            }),
-        }
+        let value = row;
+        let key = self.row_key(target, row)?;
+        self.emit(match (key, at) {
+            (Some(key), Some(at)) => I::LocateKey { cursor, key, at },
+            (Some(key), None) => I::Find { cursor, key },
+            (None, Some(at)) => I::Locate { cursor, value, at },
+            (None, None) => I::FindRow { cursor, value },
+        })
     }
 
     /// Registers for a new row, and what the table's definition sees there.
@@ -1370,10 +1411,16 @@ impl<'a> Compiler<'a> {
         indexes.retain(|index| of(*index).is_some_and(|index| index.unique));
         // In SQLite's order: the newest first, and those that replace last.
         indexes.sort_by_key(|index| (replaces(index), std::cmp::Reverse(*index)));
-        let mut order: Vec<Option<usize>> = indexes.into_iter().map(Some).collect();
+        let mut order: Vec<Unique> = indexes.into_iter().map(Unique::Index).collect();
+        let upsert = |unique| how.upserts.and_then(|own| own.of(unique));
+        let last = how.conflict.is_none()
+            && table.rowid_conflict == Some(Conflict::Replace)
+            && upsert(Unique::Rowid).is_none();
         if target.key.is_none() && moves {
-            let last = how.conflict.is_none() && table.rowid_conflict == Some(Conflict::Replace);
-            order.insert(if last { order.len() } else { 0 }, None);
+            order.insert(if last { order.len() } else { 0 }, Unique::Rowid);
+        }
+        if let Some(upserts) = how.upserts {
+            upserts.sort(&mut order);
         }
         let mut replaced = false;
         for unique in order {
@@ -1381,7 +1428,7 @@ impl<'a> Compiler<'a> {
             let width = target.width();
             let row = self.take(width)?;
             let own = match unique {
-                None => {
+                Unique::Rowid => {
                     let value = new.rowid.ok_or_else(|| internal("a row number"))?;
                     self.emit(I::RowTaken {
                         root: target.root,
@@ -1390,7 +1437,7 @@ impl<'a> Compiler<'a> {
                     })?;
                     table.rowid_conflict
                 }
-                Some(index) => {
+                Unique::Index(index) => {
                     let of = of(index).ok_or_else(|| internal("an index"))?;
                     let entry = entries.iter().find(|entry| entry.index == index);
                     let key = match entry {
@@ -1415,7 +1462,7 @@ impl<'a> Compiler<'a> {
             };
             self.emit(I::Jump { at: free })?;
             self.here(hit)?;
-            if let (None, Some(from)) = (unique, new.rowid) {
+            if let (Unique::Rowid, Some(from)) = (unique, new.rowid) {
                 self.emit(I::Copy { from, to: row })?;
             }
             if let Some((old, _)) = old {
@@ -1424,6 +1471,21 @@ impl<'a> Compiler<'a> {
                     value: same,
                     at: free,
                 })?;
+            }
+            if let (Some(upserts), Some(upsert)) = (how.upserts, upsert(unique)) {
+                if let Some((set, filter)) = &upsert.update {
+                    let how = How {
+                        conflict: Some(Conflict::Abort),
+                        fired: &upsert.triggers,
+                        replaced: &[],
+                        upserts: None,
+                        next: how.next,
+                    };
+                    self.update_instead(target, new, row, (upserts, set, *filter), how)?;
+                }
+                self.emit(I::Jump { at: how.next })?;
+                self.here(free)?;
+                continue;
             }
             match how.conflict.or(own).unwrap_or(Conflict::Abort) {
                 Conflict::Ignore => self.emit(I::Jump { at: how.next })?,
@@ -1454,15 +1516,55 @@ impl<'a> Compiler<'a> {
         Ok(replaced)
     }
 
+    /// `DO UPDATE`: changes the row at `row`, which is in the way of a new one.
+    fn update_instead(
+        &mut self,
+        target: &Target<'a>,
+        new: New,
+        row: Register,
+        (upserts, set, filter): (Upserts<'a>, &'a [Set], Option<ExprId>),
+        how: How<'a>,
+    ) -> Result<()> {
+        let (_, env) = self.opened(target, &[upserts.table], row, None)?;
+        let list = count(self.program.lists.len())?;
+        self.program.lists.push(Vec::new());
+        let known = self.envs.get_mut(env);
+        let known = known.ok_or_else(|| internal("the names of an update"))?;
+        let first = new.first;
+        let excluded = upserts.excluded;
+        known
+            .stored
+            .insert(excluded, RowsOf::Registers { first, list });
+        let rowid = new.rowid.map(|rowid| ((excluded, None), rowid));
+        known.columns.extend(rowid);
+        if let Some(filter) = filter {
+            let value = self.take(1)?;
+            self.in_env(env, |own| own.value(filter, value))?;
+            self.emit(I::JumpUnless {
+                value,
+                at: how.next,
+            })?;
+        }
+        let mut given = Vec::new();
+        for set in set {
+            let first = self.take(self.resolved.width(set.value))?;
+            self.in_env(env, |own| own.value(set.value, first))?;
+            for (field, from) in set.fields.iter().zip(first..) {
+                given.extend(field.map(|field| (field, from)));
+            }
+        }
+        self.update(target, env, row, &given, how)
+    }
+
     fn unique_failure(
         &mut self,
         target: &Target<'a>,
-        unique: Option<usize>,
+        unique: Unique,
         conflict: Conflict,
     ) -> Result<u32> {
         let table = target.table;
         let name = |column: usize| table.columns.get(column).map(|column| column.name.clone());
-        let Some(index) = unique else {
+        let Unique::Index(index) = unique else {
             let column = table.rowid_column.and_then(name);
             let columns = vec![column.unwrap_or_else(|| "rowid".into())];
             return self.failure(target, ConstraintKind::PrimaryKey, columns, None, conflict);
@@ -1749,6 +1851,7 @@ impl<'a> Compiler<'a> {
             // What was free may be taken now.
             let how = How {
                 conflict: Some(Conflict::Abort),
+                upserts: None,
                 ..how
             };
             self.check_unique(target, new, &entries, None, how)?;
@@ -2335,6 +2438,7 @@ impl<'a> Compiler<'a> {
                 &link.on_update
             },
             replaced: &[],
+            upserts: None,
             next: top,
         };
         if deletes && action(link, true) == Action::Cascade {

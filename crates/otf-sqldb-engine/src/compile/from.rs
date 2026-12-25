@@ -17,6 +17,7 @@ use otf_sqldb_syntax::Binary;
 use super::{Compiler, Label, Loop, Output, RowsOf, SortKey, Use, count, internal, unsupported};
 use crate::access::{self, Known, ROWS, describe};
 use crate::error::Result;
+use crate::json::Json;
 use crate::program::{Instruction, Register};
 use crate::resolved::{Expr, ExprId, Item, Join, QueryId, Select, SourceId, SourceKind};
 use crate::sort::SortOrder;
@@ -442,7 +443,7 @@ impl<'a> Compiler<'a> {
         exprs.extend(tree.outers.iter().flat_map(|outer| &outer.on));
         let root = tree.groups.len().saturating_sub(1);
         let sources = tree.sources(root);
-        exprs.extend(sources.iter().filter_map(|source| self.listed_for(*source)));
+        exprs.extend(sources.iter().flat_map(|source| self.given_to(*source)));
         exprs.extend(out.order_by.iter().filter_map(|(key, _)| match key {
             SortKey::Expr(expr) => Some(*expr),
             SortKey::Column(_) => None,
@@ -520,11 +521,12 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// What a listing is asked for.
-    fn listed_for(&self, source: SourceId) -> Option<ExprId> {
-        match self.resolved.source(source).kind {
-            SourceKind::Listed(_, name) => name,
-            _ => None,
+    /// What a table function is given.
+    fn given_to(&self, source: SourceId) -> &'a [ExprId] {
+        match &self.resolved.source(source).kind {
+            SourceKind::Listed(_, name) => name.as_slice(),
+            SourceKind::Json { given, .. } => given,
+            _ => &[],
         }
     }
 
@@ -538,9 +540,9 @@ impl<'a> Compiler<'a> {
                 sides.flat_map(|side| tree.sources(side)).collect()
             }
         };
-        let mut names = inside.iter().filter_map(|source| self.listed_for(*source));
+        let mut names = inside.iter().flat_map(|source| self.given_to(*source));
         names.all(|name| {
-            let uses = self.uses(name);
+            let uses = self.uses(*name);
             uses.iter()
                 .all(|source| inside.contains(source) || !unbound.contains(source))
         })
@@ -819,9 +821,20 @@ impl<'a> Compiler<'a> {
                 Ok((access.cost, access.rows))
             }
             SourceKind::Query(_) => Ok((ROWS / 256, ROWS / 256)),
-            SourceKind::Listed(..) => Ok((LISTED, LISTED)),
+            SourceKind::Listed(..) | SourceKind::Json { .. } => Ok((LISTED, LISTED)),
             _ => Ok((1, 1)),
         }
+    }
+
+    /// Whether what a table function is given is known by now.
+    fn is_given(&self, source: SourceId, state: &State) -> Result<()> {
+        let mut given = self.given_to(source).iter();
+        if given.all(|given| self.bound(*given, state)) {
+            return Ok(());
+        }
+        let what = "a table function that is asked about a table which RIGHT or FULL JOIN \
+            reads later";
+        Err(unsupported(what))
     }
 
     /// Starts a loop over the rows of one source.
@@ -893,11 +906,7 @@ impl<'a> Compiler<'a> {
                 if unsorted {
                     self.sorter(out)?;
                 }
-                if name.is_some_and(|name| !self.bound(name, state)) {
-                    let what = "a table function that is asked about a table which RIGHT or \
-                        FULL JOIN reads later";
-                    return Err(unsupported(what));
-                }
+                self.is_given(id, state)?;
                 let columns = listing.lister().columns().len();
                 let store = count(self.program.stores.len())?;
                 self.program.stores.push(count(columns)?);
@@ -916,6 +925,30 @@ impl<'a> Compiler<'a> {
                 self.emit(Instruction::List {
                     listing: own,
                     name,
+                    store,
+                })?;
+                let to = self.registers_for(id, columns)?;
+                let place = self.take(1)?;
+                return self.fetch(store, place, to, state);
+            }
+            SourceKind::Json { deep, given } => {
+                if unsorted {
+                    self.sorter(out)?;
+                }
+                self.is_given(id, state)?;
+                let columns = Json::COLUMNS;
+                let store = count(self.program.stores.len())?;
+                self.program.stores.push(count(columns)?);
+                let own = if *deep { "json_tree" } else { "json_each" };
+                self.program.plan.push(format!("SCAN {own}"));
+                let first = self.take(given.len())?;
+                for (one, to) in given.iter().zip(first..) {
+                    self.value(*one, to)?;
+                }
+                self.emit(Instruction::Json {
+                    json: first,
+                    path: (given.len() > 1).then_some(first.saturating_add(1)),
+                    deep: *deep,
                     store,
                 })?;
                 let to = self.registers_for(id, columns)?;
