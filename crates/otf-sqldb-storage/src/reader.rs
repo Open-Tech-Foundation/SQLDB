@@ -130,7 +130,12 @@ impl<S: Storage> Reader<S> {
         let whole = |error| Error::Page(1, error);
         let header = Header::parse(bytes.get(..count).unwrap_or_default()).map_err(whole)?;
         let held = if let Some(log) = &log {
-            if log.header.page_size != header.page_size {
+            // Page 1 in the WAL agrees with the WAL, also when that is of another
+            // database. The file's own has a say as long as it can be read.
+            let count = storage.read(Role::Database, 0, &mut bytes)?;
+            let own = Header::parse(bytes.get(..count).unwrap_or_default());
+            let own = own.map_or(header.page_size, |own| own.page_size);
+            if [header.page_size, own] != [log.header.page_size; 2] {
                 return Err(whole(FormatError::Corrupt(
                     "the WAL has pages of another size",
                 )));

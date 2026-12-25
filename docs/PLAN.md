@@ -11,7 +11,7 @@ pass. Tick a task in the same change that finishes it.
 | [M0](#m0-referee) | Referee: the test tools | Done |
 | [M1](#m1-read) | Reads SQLite files | Done |
 | [M2](#m2-write) | Writes them, and survives power cuts | Done, but for network drives |
-| [M3](#m3-core-sql) | Core SQL | — |
+| [M3](#m3-core-sql) | Core SQL | Done |
 | [M4](#m4-complete-sql) | All SQL in the spec; the ORMs pass | — |
 | [M5](#m5-sharing) | Several programs on one file | — |
 | [M6](#m6-first-release) | **Release 0.1** | — |
@@ -81,9 +81,9 @@ and SQLite's `integrity_check` passes on every resulting file.
 - [x] `ALTER TABLE`
 - [x] Upsert
 - [x] `json_each`, `json_tree` and `PRAGMA busy_timeout`, which the queue of ES-Runtime needs
-- [ ] An adapter for the ES-Runtime database tests, which call Turso directly today
+- [x] An adapter for the ES-Runtime database tests, which call Turso directly today
 
-*Done when:* the ES-Runtime database tests pass, but for the one on encryption (M6),
+*Done when:* the ES-Runtime database tests pass, but for the two on encryption (M6),
 and every case in RESEARCH §1.1 is an ordinary error.
 
 ## M4: Complete SQL

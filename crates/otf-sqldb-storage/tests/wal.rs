@@ -180,6 +180,13 @@ fn pages_of_another_size() {
     let wal = wal.frame(2, 3, &[2; 1024]);
     let error = marks(&database(), &wal.bytes).unwrap_err();
     assert!(error.to_string().contains("another size"), "{error}");
+    // Nor does it when the WAL brings a page 1 that agrees with it.
+    let mut small = first(3, 2);
+    small.resize(1024, 0);
+    small[16..18].copy_from_slice(&1024_u16.to_be_bytes());
+    let wal = Wal::with(1, 3_007_000, 1024).frame(1, 3, &small);
+    let error = marks(&database(), &wal.bytes).unwrap_err();
+    assert!(error.to_string().contains("another size"), "{error}");
 }
 
 #[test]

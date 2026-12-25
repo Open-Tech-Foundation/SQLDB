@@ -134,6 +134,8 @@ versioning: [SemVer](https://semver.org/).
 - `tsr fuzz` fails a target when under a fifth of its inputs reach what it tests.
 
 ### Fixed
+- A WAL with pages of another size than the database's is always an error, also when it
+  brings a page 1 of its own.
 - An aggregate that is only in the `ORDER BY` of a query without `FROM` is always an
   error, and one in a query inside `RETURNING` belongs to the query it stands in.
 - `(1, 2) IN (…)` in the `ORDER BY` of a compound query never means a result of it.

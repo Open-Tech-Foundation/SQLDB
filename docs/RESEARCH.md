@@ -9,7 +9,8 @@ choices drawn from it are in [DECISIONS.md](DECISIONS.md).
 
 ### 1.1 Security history
 
-Each becomes a regression test on the day the code it concerns is written.
+Each becomes a regression test on the day the code it concerns is written. They are in
+`crates/otf-sqldb/tests/security.rs`.
 
 | CVE | What happened in SQLite | What prevents it here |
 |---|---|---|
