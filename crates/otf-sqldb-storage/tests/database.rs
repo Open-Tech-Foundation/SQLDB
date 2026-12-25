@@ -464,10 +464,12 @@ fn after_a_failed_sync() {
     let file = Watched::default();
     let database = Database::open(&file, options(|_| ())).unwrap();
     commit(&database, 1, 1);
+    assert!(!database.is_stopped());
     file.fail.store(true, Ordering::Relaxed);
     let mut transaction = database.write(NOW).unwrap();
     put(&mut transaction, 1, 2, 10);
     assert!(matches!(transaction.commit(), Err(Error::Io(_))));
+    assert!(database.is_stopped());
     file.fail.store(false, Ordering::Relaxed);
     // Reading goes on, without what was not committed. Writing does not.
     assert_eq!(rows(&database.read()), [(1, 1)]);
@@ -475,6 +477,7 @@ fn after_a_failed_sync() {
     assert!(matches!(database.checkpoint(LONG), Err(Error::Stopped)));
     drop(database);
     let database = Database::open(&file, options(|_| ())).unwrap();
+    assert!(!database.is_stopped());
     commit(&database, 1, 3);
     assert_eq!(rows(&database.read()), [(1, 3)]);
 }
@@ -487,6 +490,7 @@ fn after_a_failed_sync_of_the_database() {
     file.fail_database.store(true, Ordering::Relaxed);
     assert!(matches!(database.checkpoint(NOW), Err(Error::Io(_))));
     file.fail_database.store(false, Ordering::Relaxed);
+    assert!(database.is_stopped());
     // To try again could succeed without the disk having anything.
     assert!(matches!(database.checkpoint(NOW), Err(Error::Stopped)));
     assert_eq!(rows(&database.read()), [(1, 1)]);
@@ -503,6 +507,7 @@ fn a_commit_that_failed_is_cut_off() {
     assert!(matches!(transaction.commit(), Err(Error::Io(_))));
     file.deny.store(false, Ordering::Relaxed);
     // Writing can go on, and a program that ends here leaves no trace of it.
+    assert!(!database.is_stopped());
     assert!(database.write(NOW).is_ok());
     let left = Reader::open(file.inner.another()).unwrap().unwrap();
     assert_eq!(rows(&left), [(1, 1)]);

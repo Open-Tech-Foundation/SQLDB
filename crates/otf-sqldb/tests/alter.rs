@@ -690,3 +690,54 @@ fn it_can_be_interrupted() {
         assert_eq!(rows(&mut conn, "SELECT a, b FROM t"), "1 2");
     }
 }
+
+#[test]
+fn a_trigger_that_writes_to_no_column_is_no_hindrance() {
+    let db = database();
+    let mut conn = db.connect();
+    // Its row has a value for a column that is not there, until the last change.
+    run(
+        &mut conn,
+        "CREATE TABLE p(a, b, c, d); CREATE TABLE l(x); CREATE VIEW v AS SELECT b AS y FROM p;
+        CREATE TRIGGER r BEFORE INSERT ON l BEGIN
+        INSERT INTO p(a, b, \"g g\") VALUES (2, new.x, '1'); UPDATE p SET b = 3, \"g g\" = 4; END;",
+    );
+    let fails = |conn: &mut Conn<'_>| {
+        let error = conn.execute("INSERT INTO l VALUES (5)", &[]).unwrap_err();
+        assert!(error.to_string().contains("g g"), "{error}");
+    };
+    fails(&mut conn);
+    run(
+        &mut conn,
+        "ALTER TABLE p RENAME COLUMN c TO e; ALTER TABLE p DROP COLUMN d;
+        ALTER TABLE p RENAME TO q; ALTER TABLE q ADD COLUMN f",
+    );
+    fails(&mut conn);
+    // Dropping what it does write to is still refused.
+    refused(&mut conn, "ALTER TABLE q DROP COLUMN a", "the trigger r");
+    run(&mut conn, "ALTER TABLE q RENAME COLUMN a TO \"g g\"");
+    let sql = sql_of(&mut conn, "r");
+    assert!(sql.contains("INTO \"q\"(\"g g\", b, \"g g\")"), "{sql}");
+    run(&mut conn, "INSERT INTO l VALUES (5)");
+    assert_eq!(rows(&mut conn, "SELECT * FROM q"), "4 3 NULL NULL");
+    is_sound(&mut conn);
+}
+
+/// A column of a view has its name from the table, so it can go with a change.
+#[test]
+fn a_trigger_keeps_the_column_of_a_view_that_it_writes_to() {
+    let db = database();
+    let mut conn = db.connect();
+    run(&mut conn, "CREATE TABLE p(a, b); CREATE TABLE l(x)");
+    run(&mut conn, "CREATE VIEW v AS SELECT * FROM p");
+    run(
+        &mut conn,
+        "CREATE TRIGGER r AFTER INSERT ON l BEGIN INSERT INTO v(a) VALUES (1); END",
+    );
+    refused(
+        &mut conn,
+        "ALTER TABLE p RENAME COLUMN a TO z",
+        "the trigger r",
+    );
+    run(&mut conn, "ALTER TABLE p RENAME COLUMN b TO z");
+}

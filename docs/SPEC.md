@@ -108,11 +108,14 @@ exactly.
 | An unknown `PRAGMA` is ignored | An error |
 | `PRAGMA foreign_keys` in a transaction, and `defer_foreign_keys` outside one, do nothing | An error |
 | Only the first statement of a text is prepared | An error, unless run as a script |
-| A condition or order that cannot matter is not checked: `nosuch AND 0`, `x IN ()`, the order in `EXISTS` | Names and shapes are always checked |
+| A condition or order that cannot matter is not checked: `nosuch AND 0`, `x IN ()`, the order in `EXISTS`, the `ON` of a `LEFT JOIN` that adds nothing to `DISTINCT` | Names and shapes are always checked |
 | `COLLATE nosuch` is accepted where nothing is compared | An error |
 | Aggregates beside window functions are refused in some sound queries, such as `HAVING` on one inside `OVER` | Accepted |
+| An aggregate that is only in the `ORDER BY` of a query without `FROM` is accepted, unless its `WHERE` has an `EXISTS` that becomes a join | An error, as with a `FROM` |
 | Two tables of one name in brackets are sometimes refused | An error only where a name could mean either |
-| Around a join in brackets that has a name, a column that `NATURAL` or `USING` joined further inside is ambiguous | It is one column, as without the name |
+| Around a join in brackets that has a name, a column that `NATURAL` or `USING` joined further inside is ambiguous. So is one of brackets within brackets under `FULL JOIN`, and in `UPDATE … FROM` | It is one column, as without the name or the inner brackets |
+| A name for a join in brackets changes how `VALUES` with several rows compares: `(VALUES (w.a), (1)) = '1'` | As without the name |
+| In the `ORDER BY` of a compound query, `1 IS NOT NULL` means a result written as `1` | Only one written the same way |
 | Names of a result can change to `a:1`, `column1` or `_ROWID_`, for joins in brackets and an `ORDER BY` with `COLLATE` after `UNION` | Those that the first `SELECT` gives |
 | Before an outer join, `ON` can use a table to its right through the name of a result | An error, as it is by the column's own name |
 | An aggregate in `VALUES` with several rows is accepted before `UNION` | An error, as it is alone |
@@ -127,6 +130,7 @@ exactly.
 | `RETURNING` on a view that no trigger lets you write to is accepted, and does nothing | An error |
 | The alias of a view that is written to is unknown in `WHERE` | Known |
 | A trigger for `UPDATE OF` a column that is not there is accepted, and never runs | An error |
+| From a table with a stored generated column that needs its own value, which no row can be put into, rows can be deleted and that column read | An error naming the column |
 | A foreign key that a trigger keeps from acting, or whose row a `BEFORE` trigger changes, can fail though no key is broken, as SQLite counts them | It fails if a row is left without its parent |
 | A row that a trigger does not let go is overwritten by `REPLACE`, if the conflict is about the key of a `WITHOUT ROWID` table | An error, as for any other key |
 | A trigger may not delete from a table while `UPDATE OR REPLACE` replaces a row of it | It may |
@@ -148,6 +152,7 @@ exactly.
 | `NULL` allowed in most primary keys | Refused in tables SQLDB creates, whose stored SQL says `NOT NULL` for it; kept for existing ones |
 | `DROP NOT NULL` works on a column of the primary key | An error |
 | `ALTER TABLE` can change what a name in a view or trigger stands for, or break one, such as a trigger that gives the dropped column a value | An error that names the view or trigger |
+| `ALTER TABLE` works beside a trigger that inserts a wrong number of values | An error that names the trigger, which has to be put right or dropped first |
 | `ALTER TABLE` works while a deferred foreign key of the table, or to it, is broken | An error. One mended since is no hindrance, unless `ROLLBACK TO` could break it again |
 | Of several rows that refer to one, a foreign key acts on that with the lowest number first, if a trigger can see it | In the order of the index that finds them; none is promised |
 | `INSERT OR REPLACE … SELECT` can read rows that its own delete triggers add | Only those that were there before the statement |
@@ -291,8 +296,11 @@ cut can then corrupt the file.
 | `FULL` (default) | Every transaction whose `COMMIT` returned is there |
 | `NORMAL` | The last few may be missing. The database is intact |
 
-If a sync fails, the connection stops writing. The database recovers when it is
-opened again.
+If a sync fails, the commit gives `Io` and the database stops: every later write, on any
+of its connections, gives `Stopped`, and `db.is_stopped()` says so. Trying again cannot
+help, as the system may have dropped what it could not write. Reading goes on, from the
+last commit that was synced. To write again, drop the `Database` with its connections and
+open it anew; that recovers it. A write that fails without a failed sync stops nothing.
 
 ### 5.3 Group commit
 
@@ -475,5 +483,5 @@ tx.commit()?;
 - `Options`: limits, policy, host, codec, extensions, `strict_tables`, `read_only`,
   cache size, `busy_timeout`.
 - **Errors** carry a stable code (`UniqueViolation`, `Busy`, `BusySnapshot`,
-  `Corrupt`, `LimitExceeded`, `Unsupported`, …), the table, columns and
+  `Corrupt`, `Stopped`, `LimitExceeded`, `Unsupported`, …), the table, columns and
   constraint as fields, and the position in the SQL.

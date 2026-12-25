@@ -155,7 +155,9 @@ impl Judge {
                 // It looks at the use of row values last.
                 let several = several
                     || ["row value misused", "out of range"].contains(&one)
-                    || sql.contains(" LIMIT a");
+                    || sql.contains(" LIMIT a")
+                    // An aggregate in another is found before the names in it.
+                    || (one, two) == ("misuse", "no such column");
                 if one == two || several || matches!(ours.kind, ErrorKind::Unsupported(_)) {
                     return Ok(false);
                 }
@@ -265,7 +267,9 @@ impl Judge {
                     return !(full && *access == "coalesce()");
                 };
                 // Even if one has the name of a table.
-                if sql.contains(&format!(") AS {table}")) {
+                if sql.contains(&format!(") AS {table}"))
+                    || sql.contains(&format!("WITH {table} AS"))
+                {
                     return false;
                 }
                 let table = self.schema.table(table);
@@ -300,16 +304,25 @@ impl Judge {
     /// Whether SQLite finds a column ambiguous only because a join in brackets has a
     /// name: it accepts the same query without that.
     fn is_named_join(&self, sql: &str, theirs: &str) -> bool {
-        let mut parts = sql.split(") AS x ");
-        let (first, rest) = (parts.next().unwrap_or(""), parts.collect::<Vec<_>>());
         theirs.starts_with("ambiguous column name: ")
-            && first.contains("(")
-            && first.contains(" JOIN ")
-            && !rest.is_empty()
-            && self
-                .connection
-                .prepare(&format!("{first}) {}", rest.join(") ")))
-                .is_ok()
+            && without_name(sql).is_some_and(|sql| self.connection.prepare(&sql).is_ok())
+    }
+
+    /// The types of the columns of a query, as those of a view.
+    fn view_types(&self, sql: &str) -> rusqlite::Result<Vec<String>> {
+        let read = || {
+            let view = format!("CREATE TEMP VIEW probe AS {sql}");
+            self.connection.execute_batch(&view)?;
+            let sql = "SELECT type FROM pragma_table_info('probe')";
+            let mut statement = self.connection.prepare(sql)?;
+            let types = statement.query_map([], |row| row.get::<_, String>(0))?;
+            types.collect()
+        };
+        let types = read();
+        let _ = self
+            .connection
+            .execute_batch("DROP VIEW IF EXISTS temp.probe");
+        types
     }
 
     /// Compares the affinity of the columns, which SQLite tells of a view.
@@ -317,33 +330,31 @@ impl Judge {
         if !parse_has_no_parameters(sql) {
             return Ok(());
         }
-        let read = || {
-            let view = format!("CREATE TEMP VIEW probe AS {sql}");
-            self.connection.execute_batch(&view)?;
-            let sql = "SELECT type FROM pragma_table_info('probe')";
-            let mut statement = self.connection.prepare(sql)?;
-            let types = statement.query_map([], |row| row.get::<_, String>(0))?;
-            types.collect::<Result<Vec<_>, _>>()
-        };
-        let types = read();
-        let _ = self
-            .connection
-            .execute_batch("DROP VIEW IF EXISTS temp.probe");
-        let types = types.map_err(|error| format!("as a view: {error}"))?;
+        let types = self
+            .view_types(sql)
+            .map_err(|error| format!("as a view: {error}"))?;
         let columns = ours.root().map(|query| query.columns.as_slice());
         let ours: Vec<_> = columns
             .unwrap_or_default()
             .iter()
             .map(|column| column.affinity.unwrap_or(Affinity::Blob))
             .collect();
-        let theirs: Vec<_> = types
-            .iter()
-            .map(|name| match name.as_str() {
+        let affinities = |types: &[String]| -> Vec<Affinity> {
+            let of = |name: &String| match name.as_str() {
                 "" => Affinity::Blob,
                 name => Affinity::of(name),
-            })
-            .collect();
-        if ours == theirs {
+            };
+            types.iter().map(of).collect()
+        };
+        // `VALUES` with several rows lose theirs if a join in brackets has a name.
+        let unnamed = || {
+            let types = self.view_types(&without_name(sql)?).ok()?;
+            Some(affinities(&types))
+        };
+        if ours == affinities(&types) {
+            Ok(())
+        } else if sql.contains("VALUES") && unnamed().is_some_and(|theirs| theirs == ours) {
+            self.passed.fetch_add(1, Ordering::Relaxed);
             Ok(())
         } else {
             Err(format!("affinities {ours:?}; SQLite: {types:?}"))
@@ -407,6 +418,27 @@ impl Writes {
 fn parse_has_no_parameters(sql: &str) -> bool {
     let parsed = parse(sql, 0, &Options::default());
     matches!(parsed, Ok(Some(parsed)) if parsed.tree.parameters().is_empty())
+}
+
+/// The query without the name of its joins in brackets, if they have one.
+fn without_name(sql: &str) -> Option<String> {
+    let mut parts = sql.split(") AS x ");
+    let (first, rest) = (parts.next()?, parts.collect::<Vec<_>>());
+    let named = first.contains('(')
+        && (first.contains(" JOIN ") || first.contains(", "))
+        && !rest.is_empty();
+    named.then(|| format!("{first}) {}", rest.join(") ")))
+}
+
+/// Whether an update takes from a join in brackets. Beside something else, SQLite makes a
+/// query of that in which the brackets have a name.
+fn takes_from_brackets(resolved: &Resolved) -> bool {
+    resolved.writes().iter().any(|write| match &write.kind {
+        WriteKind::Update { from, .. } => {
+            from.iter().any(|join| matches!(join.item, Item::Nested(_)))
+        }
+        _ => false,
+    })
 }
 
 fn has_brackets(resolved: &Resolved) -> bool {
@@ -490,6 +522,29 @@ fn fired(ours: &Resolved) -> String {
     texts.map(|sql| format!("\n    {sql}")).collect()
 }
 
+/// Whether a place in a text is in the `ORDER BY` of a query without `FROM`.
+fn orders_nothing(sql: &str, at: usize) -> bool {
+    let mut depth = 0_usize;
+    let mut around = Vec::new();
+    for byte in sql.as_bytes()[..at].iter().rev() {
+        match byte {
+            b')' => depth += 1,
+            // Unless something was closed after it, this place is inside.
+            b'(' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                around.push(*byte);
+                if around.ends_with(b" TCELES") {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    around.reverse();
+    let around = String::from_utf8_lossy(&around);
+    around.contains("ORDER BY") && !around.contains("FROM")
+}
+
 /// Queries that only SQLite accepts, for a reason that SPEC.md §2.4 gives.
 fn only_theirs(sql: &str, error: &Error) -> bool {
     let what = error.to_string();
@@ -519,6 +574,10 @@ fn only_theirs(sql: &str, error: &Error) -> bool {
     if what.contains("misuse") && sql.contains("UPDATE") && sql.contains("FROM") {
         return true;
     }
+    // Mostly it drops this order before it looks for the aggregate's group.
+    if what.contains("misuse of aggregate") && error.at.is_some_and(|at| orders_nothing(sql, at)) {
+        return true;
+    }
     // It does not look at the second of two for one constraint.
     if sql.matches("ON CONFLICT(").count() > 1 {
         return true;
@@ -530,13 +589,25 @@ fn only_theirs(sql: &str, error: &Error) -> bool {
     {
         return true;
     }
+    // It finds this only when a row is put in, which never works.
+    if what.contains("generated column loop") {
+        return true;
+    }
+    // To it `1 IS NOT NULL` is written as `1`, also where a result is looked for.
+    if what.contains("does not match any column")
+        && ["1 IS N", "1.5 IS N", "'x' IS N"]
+            .iter()
+            .any(|constant| sql.contains(constant))
+    {
+        return true;
+    }
     match &error.kind {
         ErrorKind::NoSuch { what, .. } => *what == "collation",
         ErrorKind::Unsupported(_) => true,
         // It does not look at an order or a column that changes nothing.
         _ => {
             let unused = [
-                "ORDER BY", "EXISTS", "(SELECT", "(WITH", " OR ", " AND ", "VALUES",
+                "ORDER BY", "EXISTS", "(SELECT", "(WITH", " OR ", " AND ", "VALUES", "DISTINCT",
             ];
             let late = ["columns - expected", "row value misused", "misuse"];
             let through = sql.contains(" AS ") || sql.contains(" z");
@@ -546,6 +617,14 @@ fn only_theirs(sql: &str, error: &Error) -> bool {
                     && late.contains(&reason(&error.to_string())))
         }
     }
+}
+
+/// Whether what a message calls ambiguous is of a name that two tables have.
+fn twice(sql: &str, message: &str) -> bool {
+    message
+        .strip_prefix("ambiguous column name: ")
+        .and_then(|name| name.split_once('.'))
+        .is_some_and(|(table, _)| sql.matches(&format!(" AS {table} ")).count() > 1)
 }
 
 /// Queries that only we accept, for a reason that SPEC.md §2.4 gives.
@@ -569,8 +648,9 @@ fn only_ours(sql: &str, ours: &Resolved, message: &str) -> bool {
         && (["main.", "*."]
             .iter()
             .any(|table| message.starts_with(&format!("ambiguous column name: {table}")))
+            || twice(sql, message)
             || (!ours.writes().is_empty() && message.starts_with("ambiguous column name: ")))
-        && !message.contains(" at offset ");
+        && (!message.contains(" at offset ") || takes_from_brackets(ours));
     let known = ["HAVING", "misuse", "GROUP BY"];
     // It does not see that `true` is 1.
     let truth = message.contains("does not match any column") && sql.contains("true");

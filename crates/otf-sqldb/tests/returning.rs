@@ -353,3 +353,43 @@ fn a_policy_is_asked_about_what_is_shown() {
         "1"
     );
 }
+
+/// What `RETURNING` shows is one row and no group. So an aggregate of its columns is one
+/// of the query it stands in, and counts that query's rows.
+#[test]
+fn an_aggregate_of_the_row_is_of_the_query_it_stands_in() {
+    let db = database(Options::default());
+    let mut conn = db.connect();
+    conn.execute_script(
+        "CREATE TABLE p(a, b); CREATE TABLE g(a, f); INSERT INTO g VALUES (1, 1), (2, 2), (3, NULL)",
+    )
+    .unwrap();
+    let insert =
+        "INSERT INTO p VALUES (1, 7), (2, NULL), (3, 9) RETURNING (SELECT count(b) FROM g)";
+    assert_eq!(rows(&mut conn, insert), "3 | 0 | 3");
+    for (what, expected) in [
+        (
+            "(SELECT max(b) FROM g), (SELECT sum(b) FROM g)",
+            "7 21 | NULL NULL | 9 27",
+        ),
+        (
+            "(SELECT count(b) FROM g WHERE 0), (SELECT count(b))",
+            "0 1 | 0 0 | 0 1",
+        ),
+        ("(SELECT count(DISTINCT b) FROM g)", "1 | 0 | 1"),
+        ("(SELECT (SELECT count(b)) FROM g)", "1 | 0 | 1"),
+        ("(SELECT (SELECT count(b) FROM g) FROM g)", "3 | 0 | 3"),
+        ("(SELECT count(b + f) FROM g)", "2 | 0 | 2"),
+    ] {
+        let sql = format!("UPDATE p SET a = a RETURNING {what}");
+        assert_eq!(rows(&mut conn, &sql), expected, "{what}");
+    }
+    for what in [
+        "count(b)",
+        "(SELECT f FROM g WHERE count(b) > 0)",
+        "(SELECT f FROM g ORDER BY count(b))",
+    ] {
+        let sql = format!("UPDATE p SET a = a RETURNING {what}");
+        assert_eq!(code(&mut conn, &sql), ErrorCode::Invalid, "{what}");
+    }
+}

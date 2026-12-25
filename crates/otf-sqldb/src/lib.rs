@@ -70,6 +70,14 @@ impl<S: Storage> Database<S> {
         Connection::new(&self.storage, &self.options)
     }
 
+    /// Whether it stopped writing, because a sync failed. Statements that write then
+    /// give [`ErrorCode::Stopped`], and only opening the database again helps. Drop this
+    /// one and its connections first, as they keep it locked. Reading goes on.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.storage.is_stopped()
+    }
+
     /// Closes it, and moves everything that was committed into the database file.
     /// Returns whether all of it could be. If not, the rest is in the WAL, and nothing
     /// is lost.

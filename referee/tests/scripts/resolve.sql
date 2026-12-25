@@ -138,3 +138,14 @@ SELECT * FROM ((t JOIN u USING (b)) JOIN w USING (a))
 SELECT * FROM ((t JOIN u USING (a)) JOIN vj USING (b))
 SELECT * FROM (w JOIN (t JOIN u USING (b)) USING (a))
 SELECT * FROM ((SELECT 1 AS x) JOIN (t JOIN u USING (a)) JOIN (SELECT 2 AS b) USING (b))
+SELECT 1 WHERE EXISTS (SELECT 1, * FROM p AS y) ORDER BY ((1 IS TRUE) AND min(1)) DESC, 1
+SELECT 1 WHERE EXISTS (SELECT 1 FROM p) ORDER BY row_number() OVER ()
+SELECT max(2) ORDER BY min(1)
+SELECT ((1, 1) IN ((1, 2), (3, 4))), x.a, (total(DISTINCT z) BETWEEN x.z AND CASE z WHEN z THEN x.z ELSE x.z END) FROM v AS x INTERSECT SELECT max((+v.rowid)), w.a AS x, ((v.z IN (w.a, 1.5)) COLLATE binary) FROM w RIGHT JOIN v USING (a) ORDER BY ((1, 1) IN ((1, 2), (3, 4))), 1 COLLATE nocase
+SELECT ((1, 1) IN ((1, 2), (3, 4))) FROM v ORDER BY ((1, 1) IN ((1, 2), (3, 4)))
+SELECT a, (a, z) = (1, 2) FROM v UNION SELECT a, z FROM v ORDER BY (a, z) = (1, 2)
+SELECT a, a IN (1, 2) FROM v UNION SELECT a, z FROM v ORDER BY a IN (1, 2)
+-- What longer runs found.
+VALUES (sum(min(u.a)))
+SELECT DISTINCT t.k FROM (w AS t) LEFT JOIN w ON (1, 2)
+SELECT c.c, (+w.k), (SELECT x.k FROM w AS x WHERE x.k INTERSECT VALUES (w.a), (1)) FROM (w, vj AS x) AS x LEFT JOIN vj AS c USING (a)

@@ -159,6 +159,14 @@ fn aggregates_belong_to_the_query_of_their_columns() {
     refused("SELECT sum(sum(a)) FROM t", "misuse of aggregate");
     refused("SELECT a FROM t GROUP BY sum(a)", "aggregate");
     refused("VALUES (min(1)), (1)", "misuse of aggregate");
+    // Without a FROM too, though SQLite mostly does not notice.
+    refused("SELECT 1 ORDER BY min(1)", "misuse of aggregate");
+    refused(
+        "SELECT 1 WHERE EXISTS (SELECT 1, * FROM p AS y) ORDER BY ((1 IS TRUE) AND min(1)) DESC, 1",
+        "misuse of aggregate",
+    );
+    read("SELECT max(2) ORDER BY min(1)");
+    read("SELECT 1 ORDER BY row_number() OVER ()");
     refused("SELECT a FROM t HAVING a", "HAVING");
     refused(
         "SELECT a FROM t WHERE row_number() OVER ()",
@@ -171,7 +179,7 @@ fn aggregates_belong_to_the_query_of_their_columns() {
 /// Without tables there is one row at most.
 #[test]
 fn an_order_without_tables_is_checked_and_dropped() {
-    let resolved = read("SELECT 1 ORDER BY min(1), row_number() OVER ()");
+    let resolved = read("SELECT 1 ORDER BY 2 - 1, row_number() OVER ()");
     let query = resolved.root().unwrap();
     let Part::Select(select) = &query.parts[0].1 else {
         panic!("VALUES");
@@ -421,4 +429,22 @@ fn joins_in_brackets_stay_together() {
     };
     assert!(select.from[1].left);
     assert!(matches!(&select.from[1].item, Item::Nested(inner) if inner.len() == 2));
+}
+
+/// To SQLite the list that a row is looked for in is a query, and no two are the same.
+#[test]
+fn a_row_in_a_list_is_no_result_to_order_a_compound_query_by() {
+    let why = "does not match any column";
+    refused(
+        "SELECT ((1, 1) IN ((1, 2), (3, 4))) FROM t INTERSECT SELECT a FROM u \
+        ORDER BY ((1, 1) IN ((1, 2), (3, 4))), 1 COLLATE nocase",
+        why,
+    );
+    refused(
+        "SELECT 1, 2 + ((a, b) IN ((1, 2))) FROM t UNION SELECT 1, 2 ORDER BY 2 + ((a, b) IN ((1, 2)))",
+        why,
+    );
+    read("SELECT ((1, 1) IN ((1, 2))) FROM t ORDER BY ((1, 1) IN ((1, 2)))");
+    read("SELECT a IN (1, 2) FROM t UNION SELECT 3 ORDER BY a IN (1, 2)");
+    read("SELECT (a, b) = (1, 2) FROM t UNION SELECT 3 ORDER BY (a, b) = (1, 2)");
 }

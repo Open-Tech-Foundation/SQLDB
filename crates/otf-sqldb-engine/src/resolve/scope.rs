@@ -302,6 +302,8 @@ pub(super) struct Scope<'a> {
     pub(super) window: bool,
     /// Whether an aggregate can only be of a query further out.
     pub(super) ungrouped: bool,
+    /// Whether it is the one row that `RETURNING` shows, which is never a group.
+    pub(super) row: bool,
     pub(super) aggregates: Vec<ExprId>,
     pub(super) windows: Vec<ExprId>,
     /// What its `WINDOW` clause defines.
@@ -784,16 +786,18 @@ impl<'a> Resolver<'a> {
     }
 
     /// The scope an aggregate belongs to: the innermost of those whose tables its
-    /// arguments use, which were found since `mark`.
+    /// arguments use, which were found since `mark`. What `RETURNING` shows is one row
+    /// and no group, so there it is the query that it stands in.
     pub(super) fn owner(&self, scope: ScopeId, mark: usize) -> ScopeId {
         let state = self.state.borrow();
         let found = state.found.get(mark..).unwrap_or_default();
         let mut next = Some(scope);
         while let Some(id) = next {
-            if found.contains(&id) {
+            let own = state.scopes.get(id.0);
+            if found.contains(&id) && own.is_some_and(|own| !own.row) {
                 return id;
             }
-            next = state.scopes.get(id.0).and_then(|scope| scope.parent);
+            next = own.and_then(|own| own.parent);
         }
         scope
     }

@@ -127,8 +127,19 @@ versioning: [SemVer](https://semver.org/).
 - Triggers on tables: `CREATE TRIGGER`, before or after a row, with `UPDATE OF`, `WHEN`
   and `RAISE`. `PRAGMA recursive_triggers`, or `Options::recursive_triggers`, lets one
   set off itself. `RunLimits::triggers` says how deep they may go.
+- `ErrorCode::Stopped` and `Database::is_stopped`: after a failed sync a database stops
+  writing until it is opened again, and says so.
+- `tsr fuzz` fails a target when under a fifth of its inputs reach what it tests.
 
 ### Fixed
+- An aggregate that is only in the `ORDER BY` of a query without `FROM` is always an
+  error, and one in a query inside `RETURNING` belongs to the query it stands in.
+- `(1, 2) IN (…)` in the `ORDER BY` of a compound query never means a result of it.
+- `ALTER TABLE` no longer fails because of a trigger that writes to a column that was
+  not there before either.
+- Of equal values that differ, such as `0` and `0.0`, `EXCEPT` keeps the first.
+- In a condition, a `NULL` ends an `AND` or `BETWEEN` early, so that what follows cannot
+  fail.
 - A foreign key whose column has another type than its parent's is compared as the
   parent does. Deleting a parent `'1'` could delete the rows of a parent `1`, and
   children without a type were not found for a parent of type `TEXT`.

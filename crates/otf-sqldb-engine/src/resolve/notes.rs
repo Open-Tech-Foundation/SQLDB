@@ -41,6 +41,9 @@ pub(crate) enum Meaning {
     Key(Box<str>, Box<str>),
     /// Nothing: a string in double quotes, as old schemas have.
     Text,
+    /// Nothing: a column that a trigger writes to, and that is not there. The trigger
+    /// fails when it runs, which hinders no change of a table.
+    Nothing,
 }
 
 /// Something of the schema that has a text.

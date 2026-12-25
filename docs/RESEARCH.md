@@ -85,8 +85,8 @@ with itself, so the random queries avoid them. SPEC §2.4 says what SQLDB does.
   the parts.
 - `SELECT v.k, (SELECT count(v.k) FROM t) FROM v` without a row in the view `v` gives
   `k` its value if it is a constant there, and `NULL` if it is a column.
-- Of values that are equal and differ, `UNION` shows the last and `INTERSECT` the
-  first, but after `UNION ALL` an `ORDER BY` changes that: `SELECT 1 UNION ALL SELECT
+- Of values that are equal and differ, `UNION` shows the last, and `INTERSECT`
+  and `EXCEPT` the first, but after `UNION ALL` an `ORDER BY` changes that: `SELECT 1 UNION ALL SELECT
   1.0 UNION SELECT 2` begins with 1.0, and with `ORDER BY 1` with 1.
 
 ### 1.8 A replaced row and its foreign keys can damage the database

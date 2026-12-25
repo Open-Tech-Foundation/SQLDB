@@ -143,6 +143,7 @@ impl<'a> Resolver<'a> {
             let own = self.names_of(row);
             let scope = self.push_scope(Scope {
                 items: Rc::new(vec![visible(None, row, own)]),
+                row: true,
                 ..Scope::default()
             });
             let context = Context {
@@ -248,6 +249,9 @@ impl<'a> Resolver<'a> {
     ) -> Result<Option<(Field, Option<usize>)>> {
         let Some(place) = goal.names.column(&name.text) else {
             let rowid = is_rowid(&name.text) && goal.names.has_rowid();
+            if !rowid {
+                self.note_name(context, name, super::Meaning::Nothing);
+            }
             return Ok(rowid.then_some((Field::Rowid, None)));
         };
         if let Some(table) = goal.table {
@@ -264,6 +268,9 @@ impl<'a> Resolver<'a> {
                 let why = format!("cannot {verb} generated column \"{}\"", name.text);
                 return Err(self.fail_name(context, name, ErrorKind::Invalid(why)));
             }
+        } else {
+            let own = super::Meaning::Key(folded(goal.name), folded(&name.text));
+            self.note_name(context, name, own);
         }
         Ok(Some((Field::Column(place), Some(place))))
     }
@@ -293,6 +300,11 @@ impl<'a> Resolver<'a> {
         let mut fields = Vec::with_capacity(insert.columns.len());
         for name in &insert.columns {
             let Some((field, _)) = self.field(context, goal, name, "INSERT into")? else {
+                // It is noted that this stands for nothing.
+                if self.purpose == Purpose::Names {
+                    fields.push(None);
+                    continue;
+                }
                 let why = format!("table {} has no column named {}", goal.name, name.text);
                 return Err(self.fail_name(context, name, ErrorKind::Invalid(why)));
             };
@@ -592,6 +604,10 @@ impl<'a> Resolver<'a> {
             let mut fields = Vec::with_capacity(one.columns.len());
             for name in &one.columns {
                 let Some((field, column)) = self.field(context, goal, name, "UPDATE")? else {
+                    if self.purpose == Purpose::Names {
+                        fields.push(None);
+                        continue;
+                    }
                     let kind = ErrorKind::NoSuch {
                         what: "column",
                         name: name.text.as_ref().into(),

@@ -223,3 +223,15 @@ SELECT strftime('%f', '2024-01-01 12:00:59.9999'), strftime('%f', '2024-01-01 12
 SELECT unixepoch('2024-01-01 12:00:00.9999', 'subsec'), strftime('%s', '12:00:59.9999'), strftime('%f', 2460311.0006944, 'subsec'), strftime('%f %f', 2460310.999999999)
 SELECT date('2000-01-31', '+1 month', 'floor'), date('1900-01-31', '+1 month', 'floor'), hex(char(1114111)), hex(char(1114112))
 SELECT datetime('1960-02-29 12:00', 'localtime'), datetime('2050-07-01 12:00', 'localtime')
+-- Where only true matters, `NULL` ends an `AND` early, and what follows cannot fail.
+CREATE TABLE halt(z, c)
+INSERT INTO halt VALUES (NULL, -9223372036854775807 - 1)
+SELECT 1 FROM halt WHERE 5 BETWEEN z AND abs(c)
+SELECT 1 FROM halt WHERE (z AND abs(c)) OR z
+SELECT 1 FROM halt WHERE (5 BETWEEN z AND abs(c)) OR c
+SELECT 1 FROM halt WHERE (1, 5) BETWEEN (1, z) AND (abs(c), 1)
+SELECT CASE WHEN z AND abs(c) THEN 1 ELSE 2 END, iif(z AND abs(c), 1, 2) FROM halt
+SELECT count(*) FILTER (WHERE z AND abs(c)) FROM halt
+SELECT max(z) FROM halt GROUP BY c HAVING max(z) AND abs(c)
+SELECT 1 FROM halt WHERE 5 NOT BETWEEN 9 AND abs(c)
+SELECT 1 FROM halt WHERE NOT (0 AND abs(c))

@@ -91,10 +91,17 @@ fn column_number(tree: &syntax::Tree, mut expr: Written) -> Option<i64> {
     }
 }
 
+/// Whether an expression has a query in it. For SQLite the list that a row is looked
+/// for in is one.
 fn has_query(tree: &syntax::Tree, expr: Written) -> bool {
     let mut left = vec![expr];
     let mut found = false;
     while let Some(expr) = left.pop() {
+        if let syntax::Expr::In { value, .. } = tree.expr(expr)
+            && matches!(tree.expr(*value), syntax::Expr::Row(_))
+        {
+            return true;
+        }
         tree.expr(expr).children(&mut |child| match child {
             Child::Expr(expr) => left.push(expr),
             _ => found = true,
@@ -424,9 +431,9 @@ impl<'a> Resolver<'a> {
         }
         self.in_scope(scope, |scope| scope.ungrouped = false);
         // Without tables there is at most one row, which needs no order. The terms
-        // must still mean something.
+        // must still mean something, and as much as with tables.
         let orderless = core.from.is_none();
-        allow(grouped || orderless, true);
+        allow(grouped, true);
         let marks = self.in_scope(scope, |scope| (scope.aggregates.len(), scope.windows.len()));
         if let Some((terms, orders)) = terms {
             for (place, term) in terms.iter().enumerate() {

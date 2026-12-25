@@ -370,6 +370,7 @@ impl<'a, S: Storage> Maker<'a, S> {
             Meaning::Joined(name, place) => Meaning::Joined(moved(name), *place),
             Meaning::Key(name, column) => Meaning::Key(moved(name), column.clone()),
             Meaning::Text => Meaning::Text,
+            Meaning::Nothing => Meaning::Nothing,
         })?;
         Ok(schema)
     }
@@ -383,7 +384,18 @@ impl<'a, S: Storage> Maker<'a, S> {
     ) -> Result<()> {
         let after = self.known(schema, "would not work after this")?;
         for (before, after) in before.iter().zip(&after) {
-            if meanings(&before.notes, &map) != meanings(&after.notes, Meaning::clone) {
+            let mut old = meanings(&before.notes, &map);
+            let mut new = meanings(&after.notes, Meaning::clone);
+            // What stood for nothing may come to stand for something.
+            let nothing: BTreeSet<usize> = old
+                .iter()
+                .filter(|(_, meaning)| *meaning == Meaning::Nothing)
+                .map(|(place, _)| *place)
+                .collect();
+            for meanings in [&mut old, &mut new] {
+                meanings.retain(|(place, _)| !nothing.contains(place));
+            }
+            if old != new {
                 return Err(before.refused("this would change what a name stands for in"));
             }
         }

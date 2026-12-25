@@ -157,6 +157,9 @@ pub enum ErrorCode {
     Corrupt,
     ReadOnly,
     Io,
+    /// A sync failed earlier, so nothing is written until the database is opened again.
+    /// Trying again cannot help. What was committed is there.
+    Stopped,
     /// A fault in SQLDB itself.
     Internal,
 }
@@ -179,7 +182,8 @@ impl Error {
             | ErrorKind::Unsupported(_) => ErrorCode::Unsupported,
             ErrorKind::Syntax(_) => ErrorCode::Syntax,
             ErrorKind::Storage(error) => match error {
-                Storage::Io(_) | Storage::Stopped => ErrorCode::Io,
+                Storage::Io(_) => ErrorCode::Io,
+                Storage::Stopped => ErrorCode::Stopped,
                 Storage::Unsupported(_) => ErrorCode::Unsupported,
                 Storage::Page(_, error) => format(error),
                 Storage::ReadOnly(_) => ErrorCode::ReadOnly,

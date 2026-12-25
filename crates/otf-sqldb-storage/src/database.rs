@@ -456,6 +456,14 @@ impl<S: Storage> Database<S> {
         })
     }
 
+    /// Whether a sync failed. Then writing gives [`Error::Stopped`] until the
+    /// database is opened again, for which this one and its snapshots have to be
+    /// dropped. Reading goes on.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.shared.state().failed
+    }
+
     /// A snapshot: the database as of the last commit. It stays as it is
     /// whatever is committed later, but a checkpoint cannot finish before those
     /// that are older are dropped.
@@ -477,6 +485,16 @@ impl<S: Storage> Database<S> {
         self.transaction(turn, base)
     }
 
+    /// Why a snapshot cannot be written on. A newer one is no help after a failed sync,
+    /// and what that commit wrote may be all that is newer.
+    fn outdated(&self) -> Error {
+        if self.is_stopped() {
+            Error::Stopped
+        } else {
+            Error::BusySnapshot
+        }
+    }
+
     /// Begins to write on what a snapshot showed.
     ///
     /// # Errors
@@ -487,11 +505,11 @@ impl<S: Storage> Database<S> {
         let same = || base.end() == Some(self.shared.state().appended.view.end);
         // Waiting could not help.
         if !Arc::ptr_eq(base.files(), &self.files) || !same() {
-            return Err(Error::BusySnapshot);
+            return Err(self.outdated());
         }
         let turn = self.shared.take_turn(patience)?;
         if !same() {
-            return Err(Error::BusySnapshot);
+            return Err(self.outdated());
         }
         let base = self.shared.snapshot(&self.files, true);
         self.transaction(turn, base)

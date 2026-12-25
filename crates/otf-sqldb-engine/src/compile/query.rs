@@ -25,7 +25,12 @@ pub(super) struct Called {
 #[derive(Debug, Clone, Copy)]
 enum Step {
     Add(u32),
-    Keep { from: u32, to: u32 },
+    /// Adds only what is not there.
+    Fresh(u32),
+    Keep {
+        from: u32,
+        to: u32,
+    },
     Remove(u32),
 }
 
@@ -257,11 +262,21 @@ impl<'a> Compiler<'a> {
         let (collected, rest) = parts.split_at(sets.map_or(0, |last| last.saturating_add(1)));
         let mut set = 0;
         for (place, (compound, part)) in collected.iter().enumerate() {
+            // Of equal values, SQLite shows the first of what `EXCEPT` takes away from.
+            let rest = collected.iter().skip(place.saturating_add(1));
+            let mut rest = rest.filter_map(|(compound, _)| *compound);
+            let next = rest.find(|compound| *compound != Compound::UnionAll);
+            let first = next == Some(Compound::Except);
             let step = match compound {
                 _ if place == 0 => {
                     set = self.set_of(query)?;
-                    Step::Add(set)
+                    if first {
+                        Step::Fresh(set)
+                    } else {
+                        Step::Add(set)
+                    }
                 }
+                Some(Compound::UnionAll) if first => Step::Fresh(set),
                 None | Some(Compound::Union | Compound::UnionAll) => Step::Add(set),
                 Some(Compound::Except) => Step::Remove(set),
                 Some(Compound::Intersect) => {
@@ -275,6 +290,7 @@ impl<'a> Compiler<'a> {
                 width: out.width,
                 sink: match step {
                     Step::Add(set) => Sink::Add(set),
+                    Step::Fresh(set) => Sink::Fresh(set),
                     Step::Keep { from, to } => Sink::Keep { from, to },
                     Step::Remove(set) => Sink::Remove(set),
                 },
@@ -547,6 +563,11 @@ impl<'a> Compiler<'a> {
                 self.emit(I::Jump { at: out.end })
             }
             Sink::Add(set) => self.emit(I::SetAdd { set: *set, first }),
+            Sink::Fresh(set) => self.emit(I::Seen {
+                set: *set,
+                first,
+                at: next,
+            }),
             Sink::Remove(set) => self.emit(I::SetRemove { set: *set, first }),
             Sink::Keep { from, to } => {
                 // SQLite shows the values of the left side.
@@ -651,7 +672,7 @@ impl<'a> Compiler<'a> {
             self.narrow(filter)?;
             let before = self.next;
             let value = self.take(1)?;
-            self.value(filter, value)?;
+            self.truth(filter, value)?;
             self.emit(Instruction::JumpUnless { value, at: next })?;
             self.next = before;
         }

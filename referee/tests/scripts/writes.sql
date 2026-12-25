@@ -741,3 +741,24 @@ CREATE TRIGGER again AFTER DELETE ON t BEGIN INSERT INTO t VALUES (5, 100, 0); E
 INSERT INTO t VALUES (1, 1, 0);
 INSERT OR REPLACE INTO t VALUES (5, 1, 9) ON CONFLICT(a) DO UPDATE SET n = 1;
 INSERT INTO t VALUES (5, 1, 9) ON CONFLICT(a) DO UPDATE SET n = 1 ON CONFLICT(b) DO UPDATE SET n = 2;
+
+-- An aggregate of the row that RETURNING shows is one of the query it stands in.
+CREATE TABLE p(a, b);
+CREATE TABLE g(a, f);
+INSERT INTO g VALUES (1, 1), (2, 2), (3, NULL);
+--
+INSERT INTO p VALUES (1, 7), (2, NULL), (3, 9) RETURNING (SELECT count(b) FROM g);
+UPDATE p SET a = a RETURNING (SELECT max(b) FROM g), (SELECT sum(b) FROM g), (SELECT count(b) FROM g WHERE 0), (SELECT count(b));
+UPDATE p SET a = a RETURNING (SELECT count(DISTINCT b) FROM g), (SELECT (SELECT count(b)) FROM g), (SELECT (SELECT count(b) FROM g) FROM g);
+DELETE FROM p WHERE a > 1 RETURNING (SELECT count(b + f) FROM g), (SELECT count(b) FROM g GROUP BY f);
+
+-- A trigger that writes to a column that is not there, until another gets its name.
+CREATE TABLE p(a NUMERIC COLLATE nocase, b COLLATE nocase DEFAULT 2, c TEXT, CONSTRAINT small CHECK (a < 3));
+CREATE TABLE log(n INTEGER PRIMARY KEY, what, x, y);
+--
+CREATE TRIGGER r2 BEFORE INSERT ON log BEGIN INSERT INTO p(a, b, "g g") VALUES (2, new.x, '1'); END;
+INSERT INTO log(x) VALUES (1);
+ALTER TABLE p RENAME COLUMN c TO d;
+ALTER TABLE p RENAME COLUMN a TO "g g";
+INSERT INTO log(x) VALUES (1);
+SELECT * FROM p;

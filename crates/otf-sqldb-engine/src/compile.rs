@@ -46,6 +46,13 @@ enum Work {
         row: Option<SourceId>,
         to: Register,
     },
+    /// The same where it only matters whether it is true. `NULL` is as good as false
+    /// then, and ends an `AND` early.
+    Truth {
+        expr: ExprId,
+        row: Option<SourceId>,
+        to: Register,
+    },
     /// Adds an instruction. If it jumps, `at` is a label.
     Emit(Instruction),
     Here(Label),
@@ -158,6 +165,8 @@ enum Sink {
     Exists(Register),
     /// Into a set, or out of it.
     Add(u32),
+    /// Adds only what is not there.
+    Fresh(u32),
     Remove(u32),
     /// From one set into another, if they are in the first.
     Keep {
@@ -533,10 +542,21 @@ impl<'a> Compiler<'a> {
         self.run()
     }
 
+    /// Finds out now whether an expression is true.
+    fn truth(&mut self, expr: ExprId, to: Register) -> Result<()> {
+        self.plan([Work::Truth {
+            expr,
+            row: None,
+            to,
+        }]);
+        self.run()
+    }
+
     fn run(&mut self) -> Result<()> {
         while let Some(work) = self.work.pop() {
             match work {
-                Work::Value { expr, row, to } => self.expand(expr, row, to)?,
+                Work::Value { expr, row, to } => self.expand(expr, row, to, false)?,
+                Work::Truth { expr, row, to } => self.expand(expr, row, to, true)?,
                 Work::Emit(instruction) => self.emit(instruction)?,
                 Work::Here(label) => self.here(label)?,
                 Work::Release(register) => self.next = register,
@@ -1192,12 +1212,28 @@ impl<'a> Compiler<'a> {
         self.emit(Instruction::Copy { from: value, to })
     }
 
-    /// Writes an expression, or plans its parts.
-    fn expand(&mut self, expr: ExprId, row: Option<SourceId>, to: Register) -> Result<()> {
+    /// Writes an expression, or plans its parts. With `truth`, only whether it is true
+    /// matters.
+    fn expand(
+        &mut self,
+        expr: ExprId,
+        row: Option<SourceId>,
+        to: Register,
+        truth: bool,
+    ) -> Result<()> {
         use Instruction as I;
         let resolved = self.resolved;
         let before = self.next;
         let value = |expr: ExprId, to| Work::Value { expr, row, to };
+        let part = |expr: ExprId, to| match truth {
+            true => Work::Truth { expr, row, to },
+            false => value(expr, to),
+        };
+        // Goes to the end if the first half decides it.
+        let decide = |and: bool, value, at| match and && truth {
+            true => Work::Emit(I::JumpUnless { value, at }),
+            false => Work::Emit(I::Decide { and, value, at }),
+        };
         let written = resolved.expr(expr);
         match written {
             Expr::Literal(Literal::Integer(value)) => self.emit(I::Integer { value: *value, to }),
@@ -1280,13 +1316,9 @@ impl<'a> Compiler<'a> {
                 let other = self.take(1)?;
                 let end = self.label()?;
                 self.plan([
-                    value(*left, to),
-                    Work::Emit(I::Decide {
-                        and,
-                        value: to,
-                        at: end,
-                    }),
-                    value(*right, other),
+                    part(*left, to),
+                    decide(and, to, end),
+                    part(*right, other),
                     Work::Emit(I::Logic {
                         and,
                         left: to,
@@ -1354,11 +1386,15 @@ impl<'a> Compiler<'a> {
                     value(*inner, first),
                     value(low.0, other),
                     Work::Emit(low_half),
-                    Work::Emit(I::Decide {
-                        and: true,
-                        value: to,
-                        at: end,
-                    }),
+                    // `NOT` makes something else of false than of `NULL`.
+                    match negated {
+                        true => Work::Emit(I::Decide {
+                            and: true,
+                            value: to,
+                            at: end,
+                        }),
+                        false => decide(true, to, end),
+                    },
                     value(high.0, other),
                     Work::Emit(high_half),
                     Work::Emit(I::Logic {
@@ -1436,7 +1472,14 @@ impl<'a> Compiler<'a> {
                 steps.extend(base.map(|base| value(base, first)));
                 for (when, then) in branches {
                     let next = self.label()?;
-                    steps.push(value(*when, other));
+                    steps.push(match base {
+                        Some(_) => value(*when, other),
+                        None => Work::Truth {
+                            expr: *when,
+                            row,
+                            to: other,
+                        },
+                    });
                     if let Some(base) = base {
                         let (one, two) = ((*base, first), (*when, other));
                         let compared = self.compared(Binary::Equal, one, two, other)?;
@@ -1611,7 +1654,11 @@ impl<'a> Compiler<'a> {
                 for [when, then] in pairs {
                     let next = self.label()?;
                     steps.extend([
-                        value(when, test),
+                        Work::Truth {
+                            expr: *when,
+                            row,
+                            to: test,
+                        },
                         Work::Emit(I::JumpUnless {
                             value: test,
                             at: next,
