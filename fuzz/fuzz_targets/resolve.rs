@@ -1,14 +1,17 @@
 //! Names in any statement on a schema with shared names, views of views, and
 //! triggers that set each other off.
+//!
+//! An input reaches this if the names of a statement are found.
 #![no_main]
 
 use std::cell::Cell;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{Corpus, fuzz_mutator, fuzz_target};
 use otf_sqldb_engine::{Access, Limits, QueryLimits, Schema, resolve};
 use otf_sqldb_format::{PageNumber, Value, write_record};
+use otf_sqldb_fuzz::{count, text};
 use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage};
 use otf_sqldb_syntax::{Options, parse};
 
@@ -118,12 +121,18 @@ static SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
     Schema::read(&*transaction, 4, Limits::default(), &Options::default()).unwrap()
 });
 
-fuzz_target!(|bytes: &[u8]| {
+fuzz_target!(|bytes: &[u8]| -> Corpus { count(run(bytes)) });
+
+fuzz_mutator!(|data: &mut [u8], size: usize, most: usize, seed: u32| {
+    text::mutate(data, size, most, seed, 0, &text::SQL)
+});
+
+fn run(bytes: &[u8]) -> bool {
     let Ok(sql) = std::str::from_utf8(bytes) else {
-        return;
+        return false;
     };
     let Ok(Some(parsed)) = parse(sql, 0, &Options::untrusted()) else {
-        return;
+        return false;
     };
     let limits = QueryLimits::untrusted();
     let asked = Cell::new(0_u32);
@@ -135,7 +144,7 @@ fuzz_target!(|bytes: &[u8]| {
         Ok(resolved) => resolved,
         Err(error) => {
             let _ = error.to_string();
-            return;
+            return false;
         }
     };
     for query in resolved.queries() {
@@ -161,4 +170,5 @@ fuzz_target!(|bytes: &[u8]| {
         };
         assert!(resolve(&parsed, sql, &SCHEMA, &refuse, &limits).is_err());
     }
-});
+    true
+}

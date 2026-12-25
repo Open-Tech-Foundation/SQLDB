@@ -1,13 +1,17 @@
 //! Any text as a script on a new database, on one with tables, and on a damaged one.
 //! It must end, what was sound must be sound and stay readable, and `integrity_check`
 //! must say so. It must end on what is damaged too.
+//!
+//! An input reaches this if a statement runs.
 #![no_main]
 
 use std::sync::LazyLock;
 
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{Corpus, fuzz_mutator, fuzz_target};
 use otf_sqldb::{Database, ErrorKind, MemoryStorage, Options, Role, Storage};
+use otf_sqldb_fuzz::{count, text};
 use otf_sqldb_storage::Reader;
+use otf_sqldb_syntax::{Options as Syntax, parse};
 
 const SCRIPT: &str = "
 CREATE TABLE p(id INTEGER PRIMARY KEY AUTOINCREMENT, a UNIQUE, b TEXT COLLATE nocase);
@@ -41,12 +45,18 @@ fn is_sound(storage: &MemoryStorage) -> bool {
     }
 }
 
-fuzz_target!(|bytes: &[u8]| {
+fuzz_target!(|bytes: &[u8]| -> Corpus { count(run(bytes)) });
+
+fuzz_mutator!(|data: &mut [u8], size: usize, most: usize, seed: u32| {
+    text::mutate(data, size, most, seed, 3, &text::SQL)
+});
+
+fn run(bytes: &[u8]) -> bool {
     let Some((&[start, page, at], script)) = bytes.split_first_chunk() else {
-        return;
+        return false;
     };
     let Ok(script) = std::str::from_utf8(script) else {
-        return;
+        return false;
     };
     let storage = MemoryStorage::new();
     let hurt = start % 3 == 2;
@@ -63,20 +73,35 @@ fuzz_target!(|bytes: &[u8]| {
     options.running.memory = 1 << 22;
     let was_sound = !hurt;
     let Ok(database) = Database::open(storage.another(), options) else {
-        return assert!(hurt);
+        assert!(hurt);
+        return false;
     };
     let mut connection = database.connect();
     let check = "PRAGMA integrity_check(20); PRAGMA quick_check(sqlite_schema)";
     let keys = "PRAGMA foreign_key_check";
-    for part in [
-        script,
+    // On its own, to know whether it ran. The rest runs only then, as in one script.
+    let first = parse(script, 0, &Syntax::untrusted());
+    let next = first.ok().flatten().map(|parsed| parsed.next);
+    let (first, rest) = script.split_at(next.unwrap_or(script.len()));
+    let mut reached = false;
+    for (place, part) in [
+        first,
+        rest,
         check,
         "COMMIT",
         "SELECT * FROM sqlite_schema",
         check,
         keys,
-    ] {
-        if let Err(error) = connection.execute_script(part) {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if place == 1 && !reached {
+            continue;
+        }
+        let done = connection.execute_script(part);
+        reached |= place == 0 && next.is_some() && done.is_ok();
+        if let Err(error) = done {
             let internal = matches!(error.kind, ErrorKind::Internal(_));
             assert!(!internal, "{error}");
             // What the file says is damaged was damaged before.
@@ -99,4 +124,5 @@ fuzz_target!(|bytes: &[u8]| {
         let found: String = found.next().unwrap().unwrap().get(0).unwrap();
         assert_eq!(found, "ok");
     }
-});
+    reached
+}

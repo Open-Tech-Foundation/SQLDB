@@ -75,5 +75,11 @@ the database it is given, and `run`, which runs queries, and `script`, which run
 whole scripts, also on a damaged file. `tsr fuzz` starts them from
 pieces of a database SQLite makes, and from statements of every kind.
 
+Each target reports its *reach*: the share of its inputs that got as far as what it is
+for, such as SQL that parsed and ran. Under a fifth it fails, since such a run mostly
+tests how nonsense is refused. So SQL and JSON are changed by their words
+(`fuzz/src/text.rs`), and one time in eight byte by byte. A target says at its top what
+counts as reached.
+
 **Speed** is measured with a committed benchmark against SQLite on the same
 machine. The release target is in [PLAN.md](PLAN.md#m6-first-release).

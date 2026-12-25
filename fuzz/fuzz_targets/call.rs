@@ -1,14 +1,17 @@
 //! Any arguments for the functions that take a text apart.
+//!
+//! An input reaches this if a function gives a value.
 #![no_main]
 
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{Corpus, fuzz_target};
 use otf_sqldb_engine::{
     AllowAll, ErrorKind, Host, Limits, OwnedValue, QueryLimits, RunLimits, Schema, Session,
     compile, resolve,
 };
+use otf_sqldb_fuzz::count;
 use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage, Reader};
 use otf_sqldb_syntax::{Options, parse};
 
@@ -63,9 +66,11 @@ impl Host for Zone {
 
 // The function by the first byte, then its arguments, each after a byte for its type and
 // up to a byte that ends it.
-fuzz_target!(|bytes: &[u8]| {
+fuzz_target!(|bytes: &[u8]| -> Corpus { count(run(bytes)) });
+
+fn run(bytes: &[u8]) -> bool {
     let Some((first, rest)) = bytes.split_first() else {
-        return;
+        return false;
     };
     let name = NAMES[usize::from(*first) % NAMES.len()];
     let given: Vec<_> = rest
@@ -95,7 +100,7 @@ fuzz_target!(|bytes: &[u8]| {
     let limits = QueryLimits::default();
     // Too many arguments, or too few.
     let Ok(resolved) = resolve(&parsed, &sql, schema, &AllowAll, &limits) else {
-        return;
+        return false;
     };
     let program = compile(&resolved, &limits).unwrap();
     let most = RunLimits {
@@ -124,7 +129,11 @@ fuzz_target!(|bytes: &[u8]| {
                 OwnedValue::Real(value) => assert!(!value.is_nan()),
                 _ => {}
             }
+            true
         }
-        Err(error) => assert!(!matches!(error.kind, ErrorKind::Internal(_)), "{error}"),
+        Err(error) => {
+            assert!(!matches!(error.kind, ErrorKind::Internal(_)), "{error}");
+            false
+        }
     }
-});
+}

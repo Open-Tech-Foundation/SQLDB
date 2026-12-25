@@ -1,16 +1,19 @@
 //! Any text as queries on a table with awkward rows, some of them damaged.
+//!
+//! An input reaches this if a query runs.
 #![no_main]
 
 use std::cell::Cell;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{Corpus, fuzz_mutator, fuzz_target};
 use otf_sqldb_engine::{
     AllowAll, ErrorKind, Host, Limits, OwnedValue, QueryLimits, RunLimits, Schema, Session,
     compile, resolve,
 };
 use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value, write_record};
+use otf_sqldb_fuzz::{count, text};
 use otf_sqldb_storage::{Database, MemoryStorage, Options as Storage, Reader};
 use otf_sqldb_syntax::{Options, parse};
 
@@ -105,22 +108,31 @@ impl Host for Fixed {
     }
 }
 
-fuzz_target!(|bytes: &[u8]| {
+fuzz_target!(|bytes: &[u8]| -> Corpus { count(run(bytes)) });
+
+fuzz_mutator!(|data: &mut [u8], size: usize, most: usize, seed: u32| {
+    text::mutate(data, size, most, seed, 0, &text::SQL)
+});
+
+fn run(bytes: &[u8]) -> bool {
     let Ok(sql) = std::str::from_utf8(bytes) else {
-        return;
+        return false;
     };
     let Ok(Some(parsed)) = parse(sql, 0, &Options::untrusted()) else {
-        return;
+        return false;
     };
     let (reader, schema) = &*DATABASE;
     let limits = QueryLimits::untrusted();
     let Ok(resolved) = resolve(&parsed, sql, schema, &AllowAll, &limits) else {
-        return;
+        return false;
     };
     let sound = |kind: &ErrorKind| assert!(!matches!(kind, ErrorKind::Internal(_)), "{kind:?}");
     let program = match compile(&resolved, &limits) {
         Ok(program) => program,
-        Err(error) => return sound(&error.kind),
+        Err(error) => {
+            sound(&error.kind);
+            return false;
+        }
     };
     let given = [OwnedValue::Integer(3), OwnedValue::text("1x")];
     let most = RunLimits {
@@ -160,4 +172,5 @@ fuzz_target!(|bytes: &[u8]| {
     }
     assert!(matches!(rows.next(), Ok(None)));
     assert!(asked.get() <= 101);
-});
+    true
+}

@@ -1,12 +1,21 @@
 //! Any text as SQL: read, written from its tree, and read again.
+//!
+//! An input reaches this if a statement is read.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{Corpus, fuzz_mutator, fuzz_target};
+use otf_sqldb_fuzz::{count, text};
 use otf_sqldb_syntax::{Options, parse, print};
 
-fuzz_target!(|bytes: &[u8]| {
+fuzz_target!(|bytes: &[u8]| -> Corpus { count(run(bytes)) });
+
+fuzz_mutator!(|data: &mut [u8], size: usize, most: usize, seed: u32| {
+    text::mutate(data, size, most, seed, 0, &text::SQL)
+});
+
+fn run(bytes: &[u8]) -> bool {
     let Ok(sql) = std::str::from_utf8(bytes) else {
-        return;
+        return false;
     };
     let mut from = 0;
     loop {
@@ -37,4 +46,5 @@ fuzz_target!(|bytes: &[u8]| {
     }
     // Low limits are met earlier, and are errors as well.
     let _ = parse(sql, 0, &Options::untrusted());
-});
+    from > 0
+}

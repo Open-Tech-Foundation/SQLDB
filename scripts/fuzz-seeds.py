@@ -118,6 +118,14 @@ SCHEMAS = [
     " PRIMARY KEY (b DESC, b, a COLLATE nocase)) WITHOUT ROWID\nCREATE INDEX i ON w(c)",
     "CREATE TABLE s(a INT PRIMARY KEY, b ANY, c TEXT CHECK (c > 1), UNIQUE (c)) STRICT\n"
     "CREATE VIRTUAL TABLE f USING fts5(a, b)",
+    "CREATE TABLE t(a, b DEFAULT 1, c TEXT UNIQUE)",
+    "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b AS (a + 1), CHECK (a > 0))",
+    "CREATE TABLE t(a, b, PRIMARY KEY (a, b)) WITHOUT ROWID\nCREATE INDEX i ON t(b DESC)",
+    "CREATE TABLE t(a REFERENCES t(b) ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED, b UNIQUE)",
+    "CREATE TABLE t(a, b)\nCREATE UNIQUE INDEX i ON t(a, b + 1) WHERE b NOT NULL",
+    "CREATE VIEW v AS WITH w(x) AS (VALUES (1)) SELECT x, count(*) FROM w GROUP BY x",
+    "CREATE TABLE t(a)\nCREATE TRIGGER r BEFORE UPDATE OF a ON t WHEN new.a > 1 BEGIN"
+    " DELETE FROM t WHERE a = old.a; INSERT INTO t VALUES (1); END",
 ]
 for number, text in enumerate(SCHEMAS):
     seed("schema", str(number), text.encode())
@@ -185,6 +193,10 @@ for number, (how, path, json) in enumerate([
     (0, b".a[#-1]", b"{a: [.5, 5., +0x1F, 'it\\'s\\x41', Infinity, NaN,], /* c */ $b: 1} // d"),
     (2, b'."b c"[0]', b'{"b c": [[1, 2]]}'),
     (1, b"[1]", bytes.fromhex("cb0c1331175ac7036162630001")),
+    (0, b"", b"[[], {}, [1, [2, {'x': -0.0}]], \"\\ud83d\\ude00\"]"),
+    (2, b"", b"{a: 1, b: [true, false], c: 'x'}"),
+    (0, b".x", b'{"x": "y", "z": 9e99}'),
+    (3, b"", bytes.fromhex("4c17611331")),
 ]):
     seed("json", str(number), bytes([how]) + path + b"\xfe" + json)
 

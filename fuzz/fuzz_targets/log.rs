@@ -4,10 +4,13 @@
 //! The first byte says how many of the pages that follow are the database's. In
 //! the rest, each frame is 8 bytes, its page and the commit mark, and a page;
 //! salts and checksums are added here, or no input would get past them.
+//!
+//! An input reaches this if the pages of a database are compared.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{Corpus, fuzz_target};
 use otf_sqldb_format::{Checksum, PageNumber};
+use otf_sqldb_fuzz::count;
 use otf_sqldb_storage::{Database, MemoryStorage, Options, Reader, Role, Source, Storage};
 
 mod seal;
@@ -15,9 +18,11 @@ use seal::seal;
 
 const SIZE: usize = 512;
 
-fuzz_target!(|bytes: &[u8]| {
+fuzz_target!(|bytes: &[u8]| -> Corpus { count(run(bytes)) });
+
+fn run(bytes: &[u8]) -> bool {
     let Some((&count, rest)) = bytes.split_first() else {
-        return;
+        return false;
     };
     let (database, rest) = rest.split_at(rest.len().min(usize::from(count % 8) * SIZE));
 
@@ -70,10 +75,10 @@ fuzz_target!(|bytes: &[u8]| {
     };
     if database.is_empty() {
         assert!(open(database, &wal).unwrap().is_none());
-        return;
+        return false;
     }
     let (Ok(Some(ours)), copied) = (open(database, &wal), open(&copied, &[])) else {
-        return;
+        return false;
     };
     let copied = copied.unwrap().unwrap();
     recover(database, &wal, &ours);
@@ -90,7 +95,8 @@ fuzz_target!(|bytes: &[u8]| {
             }
         }
     }
-});
+    true
+}
 
 /// Opening for writing moves the WAL into the database. That must show the same
 /// pages, before and after a commit, if they can be read at all.

@@ -11,6 +11,11 @@ cargo-fuzz = true
 # must not leak into the main workspace's build.
 [workspace]
 
+[lib]
+name = "otf_sqldb_fuzz"
+test = false
+doctest = false
+
 [dependencies]
 # The fuzzing runtime, never shipped.
 libfuzzer-sys = "0.4.13"

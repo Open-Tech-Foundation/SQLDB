@@ -1,14 +1,30 @@
 //! Any bytes as JSON or JSONB, and a path into it.
+//!
+//! An input reaches this if the JSON is read.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
+use libfuzzer_sys::{Corpus, fuzz_mutator, fuzz_target, fuzzer_mutate};
 use otf_sqldb::{Database, ErrorCode, MemoryStorage, Options, Value};
+use otf_sqldb_fuzz::{count, text};
 
 // The first byte says whether it is a blob and how it is walked. The path follows, up to
 // a byte that ends it.
-fuzz_target!(|bytes: &[u8]| {
+fuzz_target!(|bytes: &[u8]| -> Corpus { count(run(bytes)) });
+
+fuzz_mutator!(|data: &mut [u8], size: usize, most: usize, seed: u32| {
+    // The JSON itself, if it is a text. The path and the rest change byte by byte.
+    let json = data[..size].iter().position(|byte| *byte == 0xfe);
+    match json {
+        Some(end) if data[0] & 1 == 0 && seed % 8 > 0 => {
+            text::mutate(data, size, most, seed / 8, end + 1, &text::JSON)
+        }
+        _ => fuzzer_mutate(data, size, most),
+    }
+});
+
+fn run(bytes: &[u8]) -> bool {
     let Some((first, rest)) = bytes.split_first() else {
-        return;
+        return false;
     };
     let mut parts = rest.splitn(2, |byte| *byte == 0xfe);
     let (path, json) = (parts.next().unwrap_or(b""), parts.next().unwrap_or(b""));
@@ -39,7 +55,7 @@ fuzz_target!(|bytes: &[u8]| {
         }
         Ok::<_, otf_sqldb::Error>(())
     })();
-    if let Err(error) = done {
+    if let Err(error) = &done {
         assert_ne!(error.code(), ErrorCode::Internal, "{error}");
     }
     for json in again.into_iter().take(4) {
@@ -50,4 +66,5 @@ fuzz_target!(|bytes: &[u8]| {
             Err(error) => assert_eq!(error.code(), ErrorCode::LimitExceeded, "{error}"),
         }
     }
-});
+    done.is_ok()
+}
