@@ -163,6 +163,9 @@ exactly.
 | `json_each` and `json_tree` without JSON find nothing | An error |
 | `PRAGMA busy_timeout = N` gives a row, and takes what is no number, or below 0, as 0 | No row, as for any setting. Those are errors |
 | JSONB is checked only as far as it is read | All of it, before it is used |
+| JSONB that `jsonb_set` and the like have changed can have larger headers than it needs | The smallest, so equal JSON changed in different ways is mostly equal as JSONB |
+| `json_error_position` counts from where its reader stopped, such as the start of an array that ends wrongly | From the value or sign that is wrong; 0 means the same in both |
+| In a query with `GROUP BY`, the value of a `json_each` row is a text to `json_group_array` | JSON, as without `GROUP BY` |
 | The hidden columns `json` and `root`, and `rowid`, of `json_each` and `json_tree` can be read | They are not there |
 | The definition of a table made from a query is stored over several lines if it is long | Always on one line, with every name in quotes |
 

@@ -577,7 +577,7 @@ fn making_tables() {
         ),
         (
             "CREATE TABLE other.x (a)",
-            "no such database: other, at byte 13",
+            "no such database: other (at byte 13)",
         ),
     ] {
         let mut found = error(&mut conn, sql);
@@ -686,7 +686,7 @@ fn making_indexes() {
         ("CREATE INDEX i ON v (a)", "views may not be indexed"),
         (
             "CREATE INDEX i ON nosuch (a)",
-            "no such table: nosuch, at byte 18",
+            "no such table: nosuch (at byte 18)",
         ),
         (
             "CREATE INDEX i ON sqlite_schema (name)",
@@ -714,10 +714,11 @@ fn dropping() {
     )
     .unwrap();
     for (sql, message) in [
-        ("DROP INDEX tb", "no such index: tb, at byte 11"),
-        ("DROP TABLE x", "no such table: x, at byte 11"),
-        ("DROP VIEW x", "no such view: x, at byte 10"),
-        ("DROP TRIGGER x", "no such trigger: x, at byte 13"),
+        ("DROP INDEX tb", "no such index: tb (at byte 11)"),
+        ("DROP TABLE x", "no such table: x (at byte 11)"),
+        ("DELETE FROM main.x", "no such table: main.x (at byte 17)"),
+        ("DROP VIEW x", "no such view: x (at byte 10)"),
+        ("DROP TRIGGER x", "no such trigger: x (at byte 13)"),
         ("DROP TABLE IF EXISTS v", "use DROP VIEW to delete view v"),
         ("DROP VIEW t", "use DROP TABLE to delete table t"),
         (

@@ -372,16 +372,11 @@ fn a_program_has_a_largest_size() {
 fn what_is_missing_is_named() {
     let (_, schema) = numbers(1);
     for (sql, what) in [
-        (
-            "SELECT json_group_array(a) FROM t",
-            "the function json_group_array()",
-        ),
         ("SELECT row_number() OVER () FROM t", "window functions"),
         (
             "SELECT (SELECT sum(a) OVER () FROM t) FROM t",
             "window functions",
         ),
-        ("SELECT a -> 1 FROM t", "the function ->()"),
         ("DELETE FROM t", "writing to generated columns"),
     ] {
         let error = program(&schema, sql).unwrap_err();

@@ -292,7 +292,7 @@ impl fmt::Display for Error {
             ErrorKind::Internal(what) => write!(f, "a fault in SQLDB: {what}")?,
         }
         if let Some(at) = self.at {
-            write!(f, ", at byte {at}")?;
+            write!(f, " (at byte {at})")?;
         }
         if let Some(inside) = &self.inside {
             write!(f, ", in {inside}")?;

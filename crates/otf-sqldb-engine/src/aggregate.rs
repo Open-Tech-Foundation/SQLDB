@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result, invalid};
-use crate::sort::{Row, RowKey, Seen, SortOrder, Sorter, Sorting, search, size};
+use crate::json::{self, Given};
+use crate::sort::{Row, RowKey, Seen, SortOrder, Sorter, Sorting, is_json, mark, search, size};
 use crate::value::OwnedValue;
 
 /// The functions there are.
@@ -21,6 +22,14 @@ pub(crate) enum Function {
     Greatest,
     /// Texts, with a second one between them.
     Concat,
+    /// JSON, perhaps as JSONB.
+    JsonArray {
+        binary: bool,
+    },
+    /// Of labels and values.
+    JsonObject {
+        binary: bool,
+    },
 }
 
 impl Function {
@@ -33,6 +42,10 @@ impl Function {
             "min" => Self::Least,
             "max" => Self::Greatest,
             "group_concat" | "string_agg" => Self::Concat,
+            "json_group_array" => Self::JsonArray { binary: false },
+            "jsonb_group_array" => Self::JsonArray { binary: true },
+            "json_group_object" => Self::JsonObject { binary: false },
+            "jsonb_group_object" => Self::JsonObject { binary: true },
             _ => return None,
         })
     }
@@ -182,6 +195,8 @@ struct State {
     sum: Sum,
     /// The least or the greatest.
     best: OwnedValue,
+    /// Whether that is JSON that a function made.
+    json: bool,
     text: Option<Vec<u8>>,
     /// The values there were, for `DISTINCT`.
     seen: Seen,
@@ -191,7 +206,56 @@ struct State {
     held: usize,
 }
 
+/// What a function of JSON adds to its text for a row, if anything.
+fn piece(function: Function, row: &[OwnedValue], width: usize) -> Result<Option<Vec<u8>>> {
+    let given = |place: usize| Given {
+        value: row.get(place).cloned().unwrap_or_default(),
+        json: is_json(row, width, place),
+    };
+    match function {
+        Function::JsonArray { .. } => json::written_value(&given(0)).map(Some),
+        Function::JsonObject { .. } => json::member(&given(0).value, &given(1)),
+        _ => Ok(None),
+    }
+}
+
 impl State {
+    /// Appends to its text, with something between it and what is there.
+    fn append(&mut self, value: &[u8], between: &[u8], longest: usize) -> Result<()> {
+        let too_long = || ErrorKind::Limit("the bytes of a value").into();
+        let first = self.text.is_none();
+        let text = self.text.get_or_insert_default();
+        let before = text.len();
+        let more = value.len().saturating_add(between.len());
+        if before.saturating_add(more) > longest.saturating_add(between.len()) {
+            return Err(too_long());
+        }
+        if !first {
+            text.extend_from_slice(between);
+        }
+        text.extend_from_slice(value);
+        if text.len() > longest {
+            return Err(too_long());
+        }
+        let more = text.len().saturating_sub(before);
+        self.held = self.held.saturating_add(more);
+        Ok(())
+    }
+
+    /// The text of JSON, between its marks.
+    fn json(self, [start, end]: [u8; 2], binary: bool, longest: usize) -> Result<OwnedValue> {
+        let mut text = vec![start];
+        text.extend(self.text.unwrap_or_default());
+        text.push(end);
+        if text.len() > longest {
+            return Err(ErrorKind::Limit("the bytes of a value").into());
+        }
+        if !binary {
+            return Ok(OwnedValue::Text(text.into()));
+        }
+        json::binary(&text)
+    }
+
     /// Takes a row in. Returns whether it is the best so far.
     fn step(&mut self, of: &Aggregate, arguments: &[OwnedValue], longest: usize) -> Result<bool> {
         let Some(value) = arguments.first() else {
@@ -221,29 +285,18 @@ impl State {
                 self.best = value.clone();
                 return Ok(true);
             }
+            Function::JsonArray { .. } | Function::JsonObject { .. } => {
+                // It is a piece of the text by now.
+                let value = value.clone().into_bytes();
+                self.append(&value, b",", longest)?;
+            }
             Function::Concat => {
                 let between: Arc<[u8]> = match arguments.get(1) {
                     None => b",".as_slice().into(),
                     Some(OwnedValue::Null) => [].into(),
                     Some(value) => value.clone().into_bytes(),
                 };
-                let first = self.text.is_none();
-                let text = self.text.get_or_insert_default();
-                let before = text.len();
-                let value = value.clone().into_bytes();
-                let more = value.len().saturating_add(between.len());
-                if before.saturating_add(more) > longest.saturating_add(between.len()) {
-                    return Err(ErrorKind::Limit("the bytes of a value").into());
-                }
-                if !first {
-                    text.extend_from_slice(&between);
-                }
-                text.extend_from_slice(&value);
-                if text.len() > longest {
-                    return Err(ErrorKind::Limit("the bytes of a value").into());
-                }
-                let more = text.len().saturating_sub(before);
-                self.held = self.held.saturating_add(more);
+                self.append(&value.clone().into_bytes(), &between, longest)?;
             }
         }
         Ok(false)
@@ -267,6 +320,11 @@ impl State {
                 self.step(of, arguments, longest)?;
             }
         }
+        match of.function {
+            Function::JsonArray { binary } => return self.json(*b"[]", binary, longest),
+            Function::JsonObject { binary } => return self.json(*b"{}", binary, longest),
+            _ => {}
+        }
         let sum = &self.sum;
         Ok(match of.function {
             Function::Count => OwnedValue::Integer(sum.count),
@@ -278,6 +336,8 @@ impl State {
             Function::Concat => self
                 .text
                 .map_or(OwnedValue::Null, |text| OwnedValue::Text(text.into())),
+            // Done above.
+            Function::JsonArray { .. } | Function::JsonObject { .. } => OwnedValue::Null,
         })
     }
 }
@@ -347,7 +407,8 @@ impl Groups {
         let (Some(aggregate), Some(state)) = (of.aggregates.get(place), state) else {
             return Ok(false);
         };
-        let values = values.get(..aggregate.width()).unwrap_or_default();
+        let (row, width) = (values, aggregate.width());
+        let values = values.get(..width).unwrap_or_default();
         let Some(arguments) = values.get(..aggregate.arguments as usize) else {
             return Ok(false);
         };
@@ -367,15 +428,33 @@ impl Groups {
             }
             new
         };
-        if new && aggregate.sorting.by.is_empty() {
-            let best = state.step(aggregate, arguments, longest)?;
+        let mut values = std::borrow::Cow::Borrowed(values);
+        let mut wanted = new;
+        if new
+            && matches!(
+                aggregate.function,
+                Function::JsonArray { .. } | Function::JsonObject { .. }
+            )
+        {
+            let piece = piece(aggregate.function, row, width)?;
+            wanted = piece.is_some();
+            if let (Some(piece), Some(first)) = (piece, values.to_mut().first_mut()) {
+                spend(piece.len())?;
+                *first = OwnedValue::Text(piece.into());
+            }
+        }
+        if wanted && aggregate.sorting.by.is_empty() {
+            let arguments = values.get(..aggregate.arguments as usize);
+            let best = state.step(aggregate, arguments.unwrap_or_default(), longest)?;
             if aggregate.chooses() {
                 self.keep = best;
+                if best {
+                    state.json = is_json(row, width, 0);
+                }
             }
-        } else if new {
-            state
-                .waiting
-                .add(values.into(), &aggregate.sorting, spend)?;
+        } else if wanted {
+            let values = values.into_owned().into();
+            state.waiting.add(values, &aggregate.sorting, spend)?;
         }
         self.held = self
             .held
@@ -415,13 +494,22 @@ impl Groups {
             return Ok(None);
         };
         let group = std::mem::replace(group, empty);
+        let width = of.kept as usize;
+        let marks: Vec<bool> = (group.states.iter().zip(&of.aggregates))
+            .map(|(state, aggregate)| match aggregate.function {
+                Function::JsonArray { binary } | Function::JsonObject { binary } => !binary,
+                _ => state.json,
+            })
+            .chain((0..width).map(|place| is_json(&group.kept, width, place)))
+            .collect();
         let mut values = Vec::with_capacity(group.states.len().saturating_add(group.kept.len()));
         for (state, aggregate) in group.states.into_iter().zip(&of.aggregates) {
             self.held = self.held.saturating_sub(state.size());
             values.push(state.finish(aggregate, longest, &mut spend)?);
         }
         self.held = self.held.saturating_sub(size(&group.kept));
-        values.extend(group.kept);
+        values.extend(group.kept.into_iter().take(width));
+        mark(&mut values, marks.into_iter());
         Ok(Some(values))
     }
 }

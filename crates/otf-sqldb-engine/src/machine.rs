@@ -12,12 +12,12 @@ use otf_sqldb_syntax::Binary;
 use crate::aggregate::Groups;
 use crate::error::{Error, ErrorKind, Result, Undoes, invalid};
 use crate::host::Session;
-use crate::json::{Json, Wrong};
+use crate::json::{self, Json};
 use crate::pattern::{Wildcards, matches, single};
 use crate::program::{Builtin, Instruction, KeyOrder, Place, Program, Register};
 use crate::resolved::{Comparison, Fixed};
 use crate::scalar;
-use crate::sort::{Row as Kept, RowKey, Seen, Sorter, search, size};
+use crate::sort::{Row as Kept, RowKey, Seen, Sorter, is_json, mark, search, size};
 use crate::table::Table;
 use crate::time::{self, Clock};
 use crate::value::{OwnedValue, arithmetic, joined};
@@ -90,6 +90,9 @@ pub type Stop<'a> = &'a dyn Fn() -> bool;
 struct Slot {
     value: OwnedValue,
     made: usize,
+    /// Whether it is JSON that a function made, so that others take it as JSON and not
+    /// as a text.
+    json: bool,
 }
 
 /// What a program runs on: a database to read, or a transaction to change.
@@ -440,18 +443,6 @@ fn compare_rows(
     Some(matches!(operator, Binary::LessEqual | Binary::GreaterEqual))
 }
 
-/// What is wrong with JSON, as SQLite says it.
-fn json_error(wrong: Wrong, path: &[u8]) -> Error {
-    match wrong {
-        Wrong::Malformed => invalid("malformed JSON"),
-        Wrong::Path => {
-            let path = String::from_utf8_lossy(path).replace('\'', "''");
-            invalid(format!("bad JSON path: '{path}'"))
-        }
-        Wrong::Large => ErrorKind::Limit("memory").into(),
-    }
-}
-
 fn internal(what: &str) -> Error {
     ErrorKind::Internal(what.to_owned()).into()
 }
@@ -633,7 +624,11 @@ impl<B: Base> Rows<'_, B> {
 
     /// A value it only passes on.
     fn give(&mut self, to: Register, value: OwnedValue) -> Result<()> {
-        self.put(to, Slot { value, made: 0 })
+        let slot = Slot {
+            value,
+            ..Slot::default()
+        };
+        self.put(to, slot)
     }
 
     /// A value it made.
@@ -642,7 +637,15 @@ impl<B: Base> Rows<'_, B> {
         if made > 0 {
             self.spend(made)?;
         }
-        self.put(to, Slot { value, made })
+        let json = false;
+        self.put(to, Slot { value, made, json })
+    }
+
+    /// Says whether a value is JSON.
+    fn mark(&mut self, to: Register, json: bool) {
+        if let Some(slot) = self.registers.get_mut(to as usize) {
+            slot.json = json;
+        }
     }
 
     fn change(
@@ -653,6 +656,7 @@ impl<B: Base> Rows<'_, B> {
         let slot = self.registers.get_mut(register as usize);
         let slot = slot.ok_or_else(|| internal("a register"))?;
         let (value, made) = (std::mem::take(&mut slot.value), slot.made);
+        let json = slot.json;
         // Reading a number from a text takes time too.
         let size = value.size();
         let value = change(value);
@@ -662,7 +666,8 @@ impl<B: Base> Rows<'_, B> {
         } else {
             value.size()
         };
-        self.put(register, Slot { value, made })
+        let json = json && matches!(value, OwnedValue::Text(_));
+        self.put(register, Slot { value, made, json })
     }
 
     fn scan(&mut self, cursor: u32) -> Result<&mut Scan> {
@@ -794,7 +799,7 @@ impl<B: Base> Rows<'_, B> {
             let next = self.keys.get_mut(link as usize).ok_or_else(wrong)?;
             if let Some(next) = next.pop_first() {
                 self.noted = self.noted.saturating_sub(size(&next.row));
-                self.unpack(first, next.row)?;
+                self.unpack(first, of.width as usize, next.row)?;
                 self.at = at;
             }
             return Ok(());
@@ -861,6 +866,7 @@ impl<B: Base> Rows<'_, B> {
             | I::IsTruth { .. }
             | I::Cast { .. }
             | I::Convert { .. }
+            | I::Plain { .. }
             | I::Widen { .. }
             | I::Adapt { .. }
             | I::Call { .. } => self.calculate(instruction),
@@ -1236,11 +1242,22 @@ impl<B: Base> Rows<'_, B> {
         Ok(slots.iter().map(|slot| slot.value.clone()).collect())
     }
 
-    /// Puts a row into registers side by side.
-    fn unpack(&mut self, first: Register, row: impl IntoIterator<Item = OwnedValue>) -> Result<()> {
-        for (to, value) in (first..).zip(row) {
+    /// The same, and which of them are JSON.
+    fn marked_row(&self, first: Register, width: usize) -> Result<Vec<OwnedValue>> {
+        let mut row = self.row(first, width)?.into_vec();
+        let slots = self.registers.iter().skip(first as usize).take(width);
+        mark(&mut row, slots.map(|slot| slot.json));
+        Ok(row)
+    }
+
+    /// Puts a row of so many values into registers side by side.
+    fn unpack(&mut self, first: Register, width: usize, row: Kept) -> Result<()> {
+        let json: Vec<_> = (0..width)
+            .map(|place| is_json(&row, width, place))
+            .collect();
+        for ((to, value), json) in (first..).zip(row).zip(json) {
             let made = value.size();
-            self.put(to, Slot { value, made })?;
+            self.put(to, Slot { value, made, json })?;
         }
         Ok(())
     }
@@ -1308,7 +1325,7 @@ impl<B: Base> Rows<'_, B> {
             I::SortEnd { .. } => own.finish(sorting, |bytes| self.spend(bytes))?,
             I::SortNext { first, at, .. } => {
                 if let Some(row) = own.next() {
-                    self.unpack(first, row)?;
+                    self.unpack(first, sorting.width as usize, row)?;
                     self.at = at;
                 }
             }
@@ -1384,7 +1401,7 @@ impl<B: Base> Rows<'_, B> {
             I::SetNext { first, at, .. } => {
                 if let Some(next) = own.pop_first() {
                     self.holds(size(&next.row), 0)?;
-                    self.unpack(first, next.row)?;
+                    self.unpack(first, width, next.row)?;
                     self.at = at;
                 }
                 Ok(())
@@ -1497,8 +1514,12 @@ impl<B: Base> Rows<'_, B> {
                     return Ok(());
                 };
                 self.give(place, OwnedValue::Integer(next.saturating_add(1)))?;
-                for (to, value) in (first..).zip(row) {
+                let json: Vec<_> = (0..width)
+                    .map(|place| is_json(&row, width, place))
+                    .collect();
+                for ((to, value), json) in (first..).zip(row).zip(json) {
                     self.give(to, value)?;
+                    self.mark(to, json);
                 }
                 Ok(())
             }
@@ -1585,7 +1606,7 @@ impl<B: Base> Rows<'_, B> {
         self.spend(given.len())?;
         let held = self.memory.saturating_add(self.noted);
         let left = self.limits.memory.saturating_sub(held);
-        let wrong = |wrong| json_error(wrong, path);
+        let wrong = |wrong| json::error(wrong, path);
         let known = if blob { Json::from_blob(&given) } else { None };
         let json = match known {
             Some(json) => json,
@@ -1593,7 +1614,15 @@ impl<B: Base> Rows<'_, B> {
         };
         let holds = json.size();
         self.holds(0, holds)?;
-        json.each(path, deep, wrong, |row| self.add_row(store, row.into()))?;
+        json.each(path, deep, wrong, |mut row| {
+            // The value of an array or object is JSON.
+            if let [_, OwnedValue::Text(_), OwnedValue::Text(kind), ..] = &row[..]
+                && matches!(&**kind, b"array" | b"object")
+            {
+                mark(&mut row, (0..Json::COLUMNS).map(|place| place == 1));
+            }
+            self.add_row(store, row.into())
+        })?;
         self.holds(holds, 0)
     }
 
@@ -1625,16 +1654,21 @@ impl<B: Base> Rows<'_, B> {
             } => {
                 let aggregate = aggregate as usize;
                 let width = of.aggregates.get(aggregate).map_or(0, |of| of.width());
-                let row = self.row(first, width)?;
+                let row = self.marked_row(first, width)?;
                 if !own.step(of, aggregate, &row, longest, |bytes| self.spend(bytes))? {
                     return Err(internal("an aggregate"));
                 }
             }
             I::UnlessKept { at, .. } => self.jump_if(!own.keeps(), at),
+            // Groups are sorted first in SQLite, and what was sorted is no longer JSON.
+            I::Keep { first, .. } if of.keys.is_empty() => {
+                own.keep(self.marked_row(first, of.kept as usize)?.into());
+            }
             I::Keep { first, .. } => own.keep(self.row(first, of.kept as usize)?),
             I::NextGroup { first, at, .. } => {
                 if let Some(row) = own.next(of, longest, |bytes| self.spend(bytes))? {
-                    self.unpack(first, row)?;
+                    let width = of.aggregates.len().saturating_add(of.kept as usize);
+                    self.unpack(first, width, row.into())?;
                     self.at = at;
                 }
             }
@@ -1853,6 +1887,10 @@ impl<B: Base> Rows<'_, B> {
             I::Cast { value, affinity } => self.change(value, |value| value.cast(affinity)),
             I::Adapt { value, affinity } => self.change(value, |value| value.adapted(affinity)),
             I::Convert { value, affinity } => self.change(value, |value| value.converted(affinity)),
+            I::Plain { value } => {
+                self.mark(value, false);
+                Ok(())
+            }
             I::Widen { value } => self.change(value, OwnedValue::into_real),
             I::Call {
                 function,
@@ -1865,6 +1903,33 @@ impl<B: Base> Rows<'_, B> {
                 let end = first.saturating_add(count);
                 let arguments = self.registers.get(first as usize..end as usize);
                 let arguments = arguments.ok_or_else(|| internal("arguments"))?;
+                if function.is_json() {
+                    let given = arguments.iter().map(|slot| json::Given {
+                        value: slot.value.clone(),
+                        json: slot.json,
+                    });
+                    let given: Vec<_> = given.collect();
+                    let held = self.memory.saturating_add(self.noted);
+                    let mut work = json::Work {
+                        most: self.limits.length,
+                        memory: self.limits.memory.saturating_sub(held),
+                        tick: &mut |bytes| self.spend(bytes),
+                    };
+                    let made = json::call(function, &given, &mut work)?;
+                    self.set(to, made.value)?;
+                    self.mark(to, made.json);
+                    return Ok(());
+                }
+                // They give one of their arguments, which stays what it is: of equal ones
+                // the first, or for `min()` the last.
+                let json: Vec<_> = if matches!(function, Builtin::Max | Builtin::Min)
+                    && arguments.iter().any(|slot| slot.json)
+                {
+                    let own = arguments.iter().map(|slot| (slot.value.clone(), slot.json));
+                    own.collect()
+                } else {
+                    Vec::new()
+                };
                 let mut arguments: Vec<_> =
                     arguments.iter().map(|slot| slot.value.clone()).collect();
                 match (function, &mut arguments[..]) {
@@ -1886,7 +1951,16 @@ impl<B: Base> Rows<'_, B> {
                     }
                     _ => {
                         let value = self.called(function, &arguments, collation, fixed)?;
-                        self.set(to, value)
+                        let mut same = json.iter().filter(|(own, _)| *own == value);
+                        let own = if function == Builtin::Min {
+                            same.next_back()
+                        } else {
+                            same.next()
+                        };
+                        let json = own.is_some_and(|(_, json)| *json);
+                        self.set(to, value)?;
+                        self.mark(to, json);
+                        Ok(())
                     }
                 }
             }

@@ -253,7 +253,8 @@ SELECT julianday('2000-01-01'), unixepoch('2024-01-01', 'start of year', 'weekda
 SELECT sqrt(16), pow(2, 10), ln(1), floor(2.7), mod(7, 3), pi() > 3;
 
 # JSON
-SELECT json_extract('{"a": [1, 2]}', '$.a[1]'), '{"a": 5}' ->> 'a', json_array(1, 'x'), json_set('{}', '$.b', 2);
+SELECT json_extract('{"a": [1, 2]}', '$.a[1]'), '{"a": 5}' ->> 'a', json_array(1, 'x'), json_set('{}', '$.b', 2), json_patch('{"a":1}', '{"a":null}'), json(jsonb('[1]'));
+SELECT json_group_array(a), json_group_object(a, 1) FROM (SELECT 1 AS a);
 SELECT key, value FROM json_each('[10, 20]');
 
 # Aggregates with an order (`group_concat(x ORDER BY y)`)

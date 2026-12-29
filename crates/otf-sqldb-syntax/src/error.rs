@@ -37,13 +37,13 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let at = self.at.start;
         match &self.kind {
-            ErrorKind::Syntax(near) => write!(f, "syntax error near {near}, at byte {at}"),
+            ErrorKind::Syntax(near) => write!(f, "syntax error near {near} (at byte {at})"),
             ErrorKind::Incomplete => write!(f, "the statement is not complete"),
             ErrorKind::Unrecognized => write!(f, "unrecognised characters at byte {at}"),
             ErrorKind::Unsupported(what) | ErrorKind::Attach(what) => {
                 write!(f, "not supported: {what}")
             }
-            ErrorKind::Invalid(why) => write!(f, "{why}, at byte {at}"),
+            ErrorKind::Invalid(why) => write!(f, "{why} (at byte {at})"),
             ErrorKind::Limit(what) => write!(f, "over the limit: {what}"),
         }
     }

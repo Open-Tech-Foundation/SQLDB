@@ -1,4 +1,4 @@
-//! Random JSON, paths into it, and queries of `json_each` and `json_tree`.
+//! Random JSON, paths into it, and queries of the functions of JSON.
 use std::path::Path;
 
 use otf_sqldb_sim::Rng;
@@ -310,6 +310,241 @@ pub fn walked(directory: &Path, seed: u64) -> Result<Summary, String> {
                 }
                 summary.findings.push((format!("{}\n{query}", sql), what));
             }
+        }
+    }
+    Ok(summary)
+}
+
+/// Values that are no JSON, or look like it.
+const VALUES: &[&str] = &[
+    "NULL",
+    "1",
+    "-7",
+    "9223372036854775807",
+    "1.5",
+    "-0.0",
+    "0.1",
+    "1e300",
+    "9e999",
+    "-9e999",
+    "'a'",
+    "''",
+    "'it\"s \\ é'",
+    "char(1, 9, 10, 31, 127, 47)",
+    "'a' || char(0) || 'b'",
+    "'[1]'",
+    "'null'",
+    "x'00'",
+    "x'616263'",
+    "x'5b315d'",
+];
+
+/// Where `->` looks: also what is no path.
+const SHORT: &[&str] = &[
+    "0", "1", "-1", "-9", "'a'", "'b'", "'0'", "'[0]'", "'[#-1]'", "'a.b'", "'x y'", "''", "'é'",
+    "1.0", "NULL", "'$'", "'$.a'", "'$['", "'a\"b'", "'_'",
+];
+
+fn quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// A path that mostly leads somewhere, or right after it.
+fn near(rng: &mut Rng) -> String {
+    if rng.percent(4) {
+        return "NULL".to_owned();
+    }
+    if rng.percent(40) {
+        return quote(&path(rng));
+    }
+    let steps = rng.index(4);
+    let steps = (0..steps).map(|_| {
+        one(
+            rng,
+            &[
+                "[0]",
+                "[1]",
+                "[2]",
+                "[#]",
+                "[#-1]",
+                ".a",
+                ".b",
+                ".c1",
+                ".\"a\"",
+                ".\"x\\ty\"",
+                ".new",
+                ".\"\"",
+            ],
+        )
+    });
+    quote(&format!("${}", steps.collect::<String>()))
+}
+
+/// Something that is JSON, mostly.
+fn json(rng: &mut Rng, depth: usize) -> String {
+    match rng.below(if depth == 0 { 6 } else { 12 }) {
+        0..=3 => quote(&document(rng)),
+        4 => format!("jsonb({})", quote(&document(rng))),
+        5 => one(
+            rng,
+            &[
+                "'{\"a\":[1,2,{\"b\":null}],\"b\":\"x\"}'",
+                "'[[1,2],{\"a\":{\"c1\":true}},\"t\"]'",
+                "'{}'",
+                "'[]'",
+                "'{\"a\":1,\"a\":{\"b\":2}}'",
+            ],
+        )
+        .to_owned(),
+        _ => function(rng, depth - 1),
+    }
+}
+
+fn value(rng: &mut Rng, depth: usize) -> String {
+    if rng.percent(60) {
+        one(rng, VALUES).to_owned()
+    } else {
+        json(rng, depth)
+    }
+}
+
+/// A call of a function of JSON.
+fn function(rng: &mut Rng, depth: usize) -> String {
+    let values = |rng: &mut Rng, count: usize| -> Vec<String> {
+        (0..count).map(|_| value(rng, depth)).collect()
+    };
+    let changes = |rng: &mut Rng| -> String {
+        let count = rng.index(3);
+        let odd = rng.percent(2);
+        let mut all = json(rng, depth);
+        for _ in 0..count {
+            all += &format!(", {}, {}", near(rng), value(rng, depth));
+        }
+        if odd {
+            all += ", '$'";
+        }
+        all
+    };
+    let binary = if rng.percent(25) { "b" } else { "" };
+    match rng.below(24) {
+        0 | 1 => format!("json{binary}({})", json(rng, depth)),
+        2 => {
+            let count = rng.index(4);
+            format!("json{binary}_array({})", values(rng, count).join(", "))
+        }
+        3 => {
+            let mut all = Vec::new();
+            for _ in 0..rng.index(3) {
+                let label = if rng.percent(3) { "1" } else { "'k\"'" };
+                all.push(format!("{label}, {}", value(rng, depth)));
+            }
+            format!("json{binary}_object({})", all.join(", "))
+        }
+        4..=6 => format!("json{binary}_set({})", changes(rng)),
+        7 => format!("json{binary}_insert({})", changes(rng)),
+        8 => format!("json{binary}_replace({})", changes(rng)),
+        9 => format!("json{binary}_array_insert({})", changes(rng)),
+        10 | 11 => {
+            let mut all = json(rng, depth);
+            for _ in 0..rng.index(3) {
+                all += &format!(", {}", near(rng));
+            }
+            format!("json{binary}_remove({all})")
+        }
+        12 | 13 => format!(
+            "json{binary}_patch({}, {})",
+            json(rng, depth),
+            json(rng, depth)
+        ),
+        14 | 15 => {
+            let mut all = json(rng, depth);
+            for _ in 0..rng.index(3) {
+                all += &format!(", {}", near(rng));
+            }
+            format!("json{binary}_extract({all})")
+        }
+        16 | 17 => {
+            let arrow = one(rng, &["->", "->>"]);
+            format!("({} {arrow} {})", json(rng, depth), one(rng, SHORT))
+        }
+        18 => format!("json_type({}, {})", json(rng, depth), near(rng)),
+        19 => format!("json_array_length({}, {})", json(rng, depth), near(rng)),
+        20 => {
+            let indent = one(rng, &["", ", '  '", ", ''", ", NULL", ", char(9)"]);
+            format!("json_pretty({}{indent})", json(rng, depth))
+        }
+        21 => format!("json_quote({})", value(rng, depth)),
+        22 => {
+            let own = if rng.percent(50) {
+                json(rng, depth)
+            } else {
+                one(rng, VALUES).to_owned()
+            };
+            let flags = rng.below(17);
+            format!("json_valid({own}, {flags})")
+        }
+        _ => {
+            let other = one(rng, &["coalesce", "max", "min", "ifnull"]);
+            let own = values(rng, 2);
+            // A value that passes through stays JSON.
+            format!("json_array({other}({}))", own.join(", "))
+        }
+    }
+}
+
+/// Compares random calls of the functions of JSON, alone and of many rows.
+///
+/// # Errors
+///
+/// When the database cannot be made.
+pub fn called(directory: &Path, seed: u64) -> Result<Summary, String> {
+    let mut rng = Rng::new(seed);
+    let table = Table::new(directory, &["CREATE TABLE t(a)".to_owned()])?;
+    let mut summary = Summary::default();
+    for _ in 0..600 {
+        let query = if rng.percent(85) {
+            let call = function(&mut rng, 2);
+            // An edit leaves headers in SQLite's JSONB that are larger than they need be.
+            let edits = ["set(", "insert(", "replace(", "remove(", "patch("];
+            if call.starts_with("jsonb") && edits.iter().any(|edit| call.contains(edit)) {
+                format!("SELECT json({call})")
+            } else {
+                format!("SELECT {call}")
+            }
+        } else {
+            let rows: Vec<_> = (0..rng.index(4))
+                .map(|_| format!("SELECT {} AS k", rng.below(3)))
+                .collect();
+            let from = if rows.is_empty() {
+                "(SELECT 1 AS k) WHERE k = 2".to_owned()
+            } else {
+                format!("({})", rows.join(" UNION ALL "))
+            };
+            let binary = if rng.percent(20) { "b" } else { "" };
+            // Each row has another value.
+            let own = format!(
+                "CASE k WHEN 0 THEN {} WHEN 1 THEN {} ELSE {} END",
+                value(&mut rng, 1),
+                value(&mut rng, 1),
+                value(&mut rng, 1)
+            );
+            let order = one(&mut rng, &["", "", " ORDER BY k DESC"]);
+            let distinct = one(&mut rng, &["", "", "DISTINCT "]);
+            if rng.percent(60) {
+                let distinct = if order.is_empty() { distinct } else { "" };
+                format!("SELECT json{binary}_group_array({distinct}{own}{order}) FROM {from}")
+            } else {
+                let label = one(&mut rng, &["k", "nullif(k, 1)", "'n' || k"]);
+                format!("SELECT json{binary}_group_object({label}, {own}{order}) FROM {from}")
+            }
+        };
+        if let Err(what) = table.compare((&query, Defined::Order), &mut summary) {
+            // SQLite sees that a path is wrong only as far as it follows it.
+            if what.starts_with("we say: bad JSON path") {
+                summary.contradicted += 1;
+                continue;
+            }
+            summary.findings.push((query, what));
         }
     }
     Ok(summary)

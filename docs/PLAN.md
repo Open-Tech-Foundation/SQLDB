@@ -91,7 +91,7 @@ and every case in RESEARCH §1.1 is an ordinary error.
 - [ ] Window functions
 - [ ] Writing to views, generated columns
 - [ ] `VACUUM`, `ANALYZE`
-- [ ] The rest of JSON
+- [x] The rest of JSON
 - [ ] The full planner, each rewrite with a switch for tests
 
 *Done when:* the Drizzle, Prisma and Kysely suites pass, and at least 99% of the

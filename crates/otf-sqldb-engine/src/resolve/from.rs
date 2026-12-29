@@ -734,7 +734,13 @@ impl<'a> Resolver<'a> {
                 let kind = ErrorKind::Unsupported(format!("the table function {text}"));
                 return Err(self.fail_name(context, &name.name, kind));
             }
-            return Err(missing("table", &name.name));
+            // With the schema if that was given, as SQLite names it.
+            let schema = name.schema.as_ref();
+            let kind = ErrorKind::NoSuch {
+                what: "table",
+                name: schema.map_or(text.to_string(), |own| format!("{}.{text}", own.text)),
+            };
+            return Err(self.fail_name(context, &name.name, kind));
         };
         self.check(context, Action::ReadTable(&view.name))?;
         if let Some(IndexedBy::Index(index)) = indexed {

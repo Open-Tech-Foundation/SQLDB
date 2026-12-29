@@ -94,6 +94,10 @@ pub(crate) enum Instruction {
         value: Register,
         affinity: Affinity,
     },
+    /// Makes JSON that a function made a text like any other.
+    Plain {
+        value: Register,
+    },
     /// Makes an integer a real, and leaves other values.
     Widen {
         value: Register,
@@ -625,7 +629,7 @@ pub(crate) struct SetOf {
 macro_rules! builtins {
     ($($own:ident: $($name:literal)|+, $least:literal, $most:expr;)*) => {
         /// A function the machine calls.
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
         pub(crate) enum Builtin {
             $($own,)*
         }
@@ -656,6 +660,8 @@ macro_rules! builtins {
 const ANY: u32 = u32::MAX;
 
 builtins! {
+    Arrow: "->", 2, 2;
+    LongArrow: "->>", 2, 2;
     Abs: "abs", 1, 1;
     Acos: "acos", 1, 1;
     Acosh: "acosh", 1, 1;
@@ -680,6 +686,32 @@ builtins! {
     Glob: "glob", 2, 2;
     Hex: "hex", 1, 1;
     Instr: "instr", 2, 2;
+    Json: "json", 1, 1;
+    JsonArray: "json_array", 0, ANY;
+    JsonArrayInsert: "json_array_insert", 0, ANY;
+    JsonArrayLength: "json_array_length", 1, 2;
+    JsonErrorPosition: "json_error_position", 1, 1;
+    JsonExtract: "json_extract", 0, ANY;
+    JsonInsert: "json_insert", 0, ANY;
+    JsonObject: "json_object", 0, ANY;
+    JsonPatch: "json_patch", 2, 2;
+    JsonPretty: "json_pretty", 1, 2;
+    JsonQuote: "json_quote", 1, 1;
+    JsonRemove: "json_remove", 0, ANY;
+    JsonReplace: "json_replace", 0, ANY;
+    JsonSet: "json_set", 0, ANY;
+    JsonType: "json_type", 1, 2;
+    JsonValid: "json_valid", 1, 2;
+    Jsonb: "jsonb", 1, 1;
+    JsonbArray: "jsonb_array", 0, ANY;
+    JsonbArrayInsert: "jsonb_array_insert", 0, ANY;
+    JsonbExtract: "jsonb_extract", 0, ANY;
+    JsonbInsert: "jsonb_insert", 0, ANY;
+    JsonbObject: "jsonb_object", 0, ANY;
+    JsonbPatch: "jsonb_patch", 2, 2;
+    JsonbRemove: "jsonb_remove", 0, ANY;
+    JsonbReplace: "jsonb_replace", 0, ANY;
+    JsonbSet: "jsonb_set", 0, ANY;
     JulianDay: "julianday", 0, ANY;
     LastRowid: "last_insert_rowid", 0, 0;
     LeftTrim: "ltrim", 1, 2;
@@ -729,6 +761,12 @@ builtins! {
 }
 
 impl Builtin {
+    /// Whether it is about JSON.
+    pub(crate) fn is_json(self) -> bool {
+        (Self::Json..=Self::JsonbSet).contains(&self)
+            || matches!(self, Self::Arrow | Self::LongArrow)
+    }
+
     /// Its name, for an error about the time.
     pub(crate) fn time_name(self) -> &'static str {
         match self {
@@ -900,6 +938,7 @@ impl Program {
                 } => register(value) && register(to),
                 I::Cast { value, affinity: _ }
                 | I::Convert { value, affinity: _ }
+                | I::Plain { value }
                 | I::Widen { value }
                 | I::Adapt { value, affinity: _ }
                 | I::WholeNumber { value } => register(value),

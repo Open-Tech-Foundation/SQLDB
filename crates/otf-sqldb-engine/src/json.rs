@@ -4,9 +4,14 @@
 //! Text is read with the extensions of JSON5, as SQLite reads it. Neither what is read
 //! nor what is walked uses the stack of the program for what is nested, so no input can
 //! exhaust it.
+mod call;
+mod edit;
+
 use std::ops::Range;
 
 use crate::value::OwnedValue;
+
+pub(crate) use call::{Given, Work, binary, call, error, member, written_value};
 
 /// How deep arrays and objects can be nested, as in SQLite.
 const DEEPEST: usize = 1000;
@@ -81,6 +86,10 @@ impl Kind {
 pub(crate) enum Wrong {
     Malformed,
     Path,
+    /// The path leads to no element of an array.
+    NotElement,
+    /// It is a blob, and no JSONB.
+    Blob,
     /// It takes more memory than it may.
     Large,
 }
@@ -208,6 +217,8 @@ struct Parser<'t> {
     open: Vec<(usize, usize)>,
     /// How many elements there may be.
     most: usize,
+    /// Whether something is not JSON, but of JSON5.
+    five: bool,
 }
 
 /// What a text without its quotes is.
@@ -217,13 +228,14 @@ struct Quoted {
     end: usize,
 }
 
-fn quoted(text: &[u8], start: usize) -> Result<Quoted> {
+/// Reads a text in quotes. Where it is wrong is the error.
+fn quoted(text: &[u8], start: usize) -> std::result::Result<Quoted, usize> {
     let quote = at(text, start);
     let mut kind = Kind::Text;
     let first = start.saturating_add(1);
     let mut place = first;
     loop {
-        let byte = *text.get(place).ok_or(Wrong::Malformed)?;
+        let byte = *text.get(place).ok_or(text.len())?;
         let next = place.saturating_add(1);
         match byte {
             _ if byte == quote => {
@@ -244,7 +256,7 @@ fn quoted(text: &[u8], start: usize) -> Result<Quoted> {
                     b'\r' if at(text, after) == b'\n' => (true, after.saturating_add(1)),
                     b'\r' => (true, after),
                     0xe2 if matches!(from(text, after), [0x80, 0xa8 | 0xa9, ..]) => (true, after),
-                    _ => return Err(Wrong::Malformed),
+                    _ => return Err(next),
                 };
                 kind = if five {
                     Kind::Text5
@@ -254,7 +266,7 @@ fn quoted(text: &[u8], start: usize) -> Result<Quoted> {
                 place = end;
                 continue;
             }
-            0 => return Err(Wrong::Malformed),
+            0 => return Err(place),
             ..=0x1f | b'"' => kind = Kind::Text5,
             _ => {}
         }
@@ -341,6 +353,7 @@ fn number(text: &[u8], start: usize) -> Result<Quoted> {
 
 impl Parser<'_> {
     fn add(&mut self, kind: Kind, made: Made, end: usize) {
+        self.five |= matches!(kind, Kind::Text5 | Kind::Integer5 | Kind::Real5);
         self.place = end;
         self.count(made.size());
         self.made.push((kind, made));
@@ -374,8 +387,28 @@ impl Parser<'_> {
     }
 
     fn skip(&mut self) -> u8 {
-        self.place = space(self.text, self.place);
+        let end = space(self.text, self.place);
+        let skipped = self.text.get(self.place..end).unwrap_or_default();
+        self.five |= !skipped
+            .iter()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'));
+        self.place = end;
         at(self.text, self.place)
+    }
+
+    /// Reads a text in quotes.
+    fn quoted(&mut self) -> Result<()> {
+        self.five |= at(self.text, self.place) == b'\'';
+        match quoted(self.text, self.place) {
+            Ok(own) => {
+                self.add(own.kind, Made::Text(own.text), own.end);
+                Ok(())
+            }
+            Err(place) => {
+                self.place = place;
+                Err(Wrong::Malformed)
+            }
+        }
     }
 
     /// Whether it is in an object.
@@ -390,8 +423,7 @@ impl Parser<'_> {
     fn label(&mut self) -> Result<()> {
         let byte = self.skip();
         if matches!(byte, b'"' | b'\'') {
-            let own = quoted(self.text, self.place)?;
-            self.add(own.kind, Made::Text(own.text), own.end);
+            self.quoted()?;
         } else {
             let (text, start) = (self.text, self.place);
             let mut kind = Kind::Text;
@@ -414,6 +446,7 @@ impl Parser<'_> {
             if end == start {
                 return Err(Wrong::Malformed);
             }
+            self.five = true;
             self.add(kind, Made::Text(start..end), end);
         }
         if self.skip() != b':' {
@@ -429,12 +462,9 @@ impl Parser<'_> {
         let after = |length: usize| start.saturating_add(length);
         let ends = |length: usize| !at(text, after(length)).is_ascii_alphanumeric();
         match byte {
-            b'"' | b'\'' => {
-                let own = quoted(text, start)?;
-                self.add(own.kind, Made::Text(own.text), own.end);
-                return Ok(());
-            }
+            b'"' | b'\'' => return self.quoted(),
             b'+' | b'-' if starts_any_case(text, after(1), "inf") => {
+                self.five = true;
                 let long = starts_any_case(text, after(4), "inity");
                 let own: &[u8] = if byte == b'-' { b"-9e999" } else { INFINITE };
                 self.add(
@@ -445,6 +475,7 @@ impl Parser<'_> {
                 return Ok(());
             }
             b'+' | b'-' | b'.' | b'0'..=b'9' => {
+                self.five |= byte == b'+';
                 let own = number(text, start)?;
                 self.add(own.kind, Made::Text(own.text), own.end);
                 return Ok(());
@@ -468,6 +499,7 @@ impl Parser<'_> {
                 } else {
                     (Kind::Null, &b""[..])
                 };
+                self.five = true;
                 self.add(kind, Made::Fixed(own), after(word.len()));
                 return Ok(());
             }
@@ -485,6 +517,9 @@ impl Parser<'_> {
             let object = self.in_object();
             let ends = !self.open.is_empty() && byte == if object { b'}' } else { b']' };
             if ends {
+                // After a comma, unless nothing is in it.
+                let last = self.made.len().checked_sub(1);
+                self.five |= self.open.last().map(|(place, _)| *place) != last;
                 self.end();
             } else {
                 if object {
@@ -753,35 +788,46 @@ impl Json {
 
     /// Reads JSON or JSON5. That may take so many bytes of `memory`.
     pub(crate) fn parse(text: &[u8], memory: usize) -> Result<Self> {
+        Self::read(text, memory)
+            .map_err(|(wrong, _)| wrong)
+            .map(|(own, _)| own)
+    }
+
+    /// Reads JSON or JSON5, and says whether it is JSON5 only. If it is wrong, also
+    /// where.
+    fn read(text: &[u8], memory: usize) -> std::result::Result<(Self, bool), (Wrong, usize)> {
         let mut parser = Parser {
             text,
             place: 0,
             made: Vec::new(),
             open: Vec::new(),
             most: memory.checked_div(size_of::<(Kind, Made)>()).unwrap_or(0),
+            five: false,
         };
-        parser.run()?;
+        parser.run().map_err(|wrong| (wrong, parser.place))?;
+        let five = parser.five;
         let mut out = Vec::with_capacity(text.len());
         for (kind, made) in parser.made {
-            put_header(&mut out, kind, made.size())?;
+            put_header(&mut out, kind, made.size()).map_err(|wrong| (wrong, 0))?;
             match made {
                 Made::Text(range) => out.extend(text.get(range).unwrap_or_default()),
                 Made::Fixed(text) => out.extend(text),
                 Made::Holds(_) => {}
             }
         }
-        Ok(Self(out))
+        Ok((Self(out), five))
     }
 
     /// JSONB that is well formed all through.
     pub(crate) fn from_blob(blob: &[u8]) -> Option<Self> {
         let own = Self(blob.to_vec());
-        own.is_sound().then_some(own)
+        own.fault().is_none().then_some(own)
     }
 
-    fn is_sound(&self) -> bool {
+    /// Where the first element that is not well formed is.
+    fn fault(&self) -> Option<usize> {
         let Some(root) = self.element(0).filter(|root| root.end == self.0.len()) else {
-            return false;
+            return Some(0);
         };
         // Those around: whether each is an object, where it ends, and whether a label
         // comes next.
@@ -800,7 +846,7 @@ impl Json {
                 kind => is_text(kind, text),
             };
             if !sound {
-                return false;
+                return Some(own.at);
             }
             let mut place = own.end;
             if own.kind.has_elements() {
@@ -813,17 +859,17 @@ impl Json {
                 if place >= *end {
                     // Each label has a value.
                     if place > *end || (*object && !*label) {
-                        return false;
+                        return Some(place);
                     }
                     open.pop();
                     continue;
                 }
                 let Some(own) = self.element(place).filter(|own| own.end <= *end) else {
-                    return false;
+                    return Some(place);
                 };
                 if *object {
                     if *label && !own.kind.is_text() {
-                        return false;
+                        return Some(place);
                     }
                     *label = !*label;
                 }
@@ -831,7 +877,7 @@ impl Json {
                 break;
             }
         }
-        true
+        None
     }
 
     /// The element at a place, if one is there and is whole.
@@ -894,6 +940,30 @@ impl Json {
 
     /// An element as JSON.
     fn written(&self, root: Element) -> Result<Vec<u8>> {
+        let text = self.write(root, None)?;
+        text.ok_or(Wrong::Malformed)
+    }
+
+    /// The whole of it as JSON on many lines, each with so much before it. `None` if it
+    /// has more than `most` bytes.
+    fn pretty(&self, indent: &[u8], most: usize) -> Result<Option<Vec<u8>>> {
+        self.write(self.there(0)?, Some((indent, most)))
+    }
+
+    fn write(&self, root: Element, pretty: Option<(&[u8], usize)>) -> Result<Option<Vec<u8>>> {
+        // A new line inside so many. Whether it still fits.
+        let line = |out: &mut Vec<u8>, depth: usize| {
+            let Some((indent, most)) = pretty else {
+                return true;
+            };
+            let more = indent.len().saturating_mul(depth);
+            if out.len().saturating_add(more) >= most {
+                return false;
+            }
+            out.push(b'\n');
+            (0..depth).for_each(|_| out.extend(indent));
+            true
+        };
         let mut out = Vec::with_capacity(root.end.saturating_sub(root.at));
         // Whether each around is an object, where it ends, and how many are written.
         let mut open: Vec<(bool, usize, usize)> = Vec::new();
@@ -937,21 +1007,32 @@ impl Json {
             }
             loop {
                 let Some((object, end, count)) = open.last_mut() else {
-                    return Ok(out);
+                    return Ok(Some(out));
                 };
+                let (object, any) = (*object, *count > 0);
                 if place < *end {
-                    if *count > 0 {
-                        out.push(if *object && *count % 2 == 1 {
-                            b':'
-                        } else {
-                            b','
-                        });
-                    }
+                    let value = object && *count % 2 == 1;
                     *count = count.saturating_add(1);
+                    if value {
+                        out.push(b':');
+                        if pretty.is_some() {
+                            out.push(b' ');
+                        }
+                        break;
+                    }
+                    if any {
+                        out.push(b',');
+                    }
+                    if !line(&mut out, open.len()) {
+                        return Ok(None);
+                    }
                     break;
                 }
-                out.push(if *object { b'}' } else { b']' });
                 open.pop();
+                if any && !line(&mut out, open.len()) {
+                    return Ok(None);
+                }
+                out.push(if object { b'}' } else { b']' });
             }
         }
     }
@@ -980,7 +1061,9 @@ impl Json {
                 continue;
             };
             found = match step {
-                Step::Label(key) if own.kind == Kind::Object => self.labelled(own, &key)?,
+                Step::Label(key) if own.kind == Kind::Object => {
+                    self.labelled(own, &key.unescaped())?
+                }
                 Step::Index { place, from_end } if own.kind == Kind::Array => {
                     self.indexed(own, place, from_end)?
                 }
@@ -1008,15 +1091,20 @@ impl Json {
         Ok(None)
     }
 
+    /// How many elements an array has.
+    fn count(&self, array: Element) -> Result<u64> {
+        let mut count = 0_u64;
+        let mut place = array.first;
+        while place < array.end {
+            place = self.there(place)?.end;
+            count = count.saturating_add(1);
+        }
+        Ok(count)
+    }
+
     fn indexed(&self, array: Element, index: u64, from_end: bool) -> Result<Option<Found>> {
         let index = if from_end {
-            let mut count = 0_u64;
-            let mut place = array.first;
-            while place < array.end {
-                place = self.there(place)?.end;
-                count = count.saturating_add(1);
-            }
-            let Some(index) = count.checked_sub(index) else {
+            let Some(index) = self.count(array)?.checked_sub(index) else {
                 return Ok(None);
             };
             index
@@ -1187,8 +1275,25 @@ enum Place {
     Index(i64),
 }
 
-enum Step {
-    Label(Vec<u8>),
+/// A label in a path.
+struct Key<'p> {
+    /// As it is written.
+    text: &'p [u8],
+    escaped: bool,
+}
+
+impl Key<'_> {
+    fn unescaped(&self) -> std::borrow::Cow<'_, [u8]> {
+        if self.escaped {
+            unescaped(self.text).into()
+        } else {
+            self.text.into()
+        }
+    }
+}
+
+enum Step<'p> {
+    Label(Key<'p>),
     /// `[#-1]` counts from the end.
     Index {
         place: u64,
@@ -1197,7 +1302,7 @@ enum Step {
 }
 
 /// Reads one step of a path. Returns what follows it.
-fn step(path: &[u8]) -> Result<(Step, &[u8])> {
+fn step(path: &[u8]) -> Result<(Step<'_>, &[u8])> {
     match path {
         [b'.', b'"', rest @ ..] => {
             let mut end = 0;
@@ -1209,10 +1314,11 @@ fn step(path: &[u8]) -> Result<(Step, &[u8])> {
                 end = end.saturating_add(if escape { 2 } else { 1 });
             }
             let key = rest.get(..end).ok_or(Wrong::Path)?;
-            Ok((
-                Step::Label(unescaped(key)),
-                from(rest, end.saturating_add(1)),
-            ))
+            let key = Key {
+                text: key,
+                escaped: key.contains(&b'\\'),
+            };
+            Ok((Step::Label(key), from(rest, end.saturating_add(1))))
         }
         [b'.', rest @ ..] => {
             let end = rest.iter().position(|byte| matches!(byte, b'.' | b'['));
@@ -1220,7 +1326,11 @@ fn step(path: &[u8]) -> Result<(Step, &[u8])> {
             if key.is_empty() {
                 return Err(Wrong::Path);
             }
-            Ok((Step::Label(key.to_vec()), more))
+            let key = Key {
+                text: key,
+                escaped: false,
+            };
+            Ok((Step::Label(key), more))
         }
         [b'[', rest @ ..] => {
             let end = rest

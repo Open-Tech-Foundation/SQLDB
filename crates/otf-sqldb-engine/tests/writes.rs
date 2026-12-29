@@ -106,7 +106,7 @@ fn values_that_do_not_fit_are_refused() {
         ("INSERT INTO w(rowid) VALUES (1)", "no column named rowid"),
         ("INSERT INTO g(b) VALUES (1)", "generated column \"b\""),
         ("INSERT INTO t VALUES (sum(1), 1, 1)", "misuse"),
-        ("UPDATE t SET x = 1", "no such column: x, at byte 13"),
+        ("UPDATE t SET x = 1", "no such column: x (at byte 13)"),
         ("UPDATE w SET rowid = 1", "no such column: rowid"),
         ("UPDATE g SET d = 1", "generated column \"d\""),
         ("UPDATE t SET a = sum(b)", "misuse"),

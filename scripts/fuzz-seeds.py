@@ -197,6 +197,9 @@ for number, (how, path, json) in enumerate([
     (2, b"", b"{a: 1, b: [true, false], c: 'x'}"),
     (0, b".x", b'{"x": "y", "z": 9e99}'),
     (3, b"", bytes.fromhex("4c17611331")),
+    *[(4 * place, b".a", b'{"a": {"b": [1, 2]}, "c": null}') for place in range(1, 14)],
+    (4 * 5, b"[1]", b'[1, [2], "x"]'),
+    (4 * 1, b".a.new[0].x", b'{"a": {}}'),
 ]):
     seed("json", str(number), bytes([how]) + path + b"\xfe" + json)
 

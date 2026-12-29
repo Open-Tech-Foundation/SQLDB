@@ -475,6 +475,16 @@ impl<'a> Compiler<'a> {
         for (value, to) in values.iter().zip(out.first..) {
             self.narrow(*value)?;
             self.value(*value, to)?;
+            // Outside a subquery JSON is a text, as in SQLite, but for a column that the
+            // subquery only passes on.
+            let inside = matches!(out.sink, Sink::Yield { .. } | Sink::First(_));
+            let passed = matches!(
+                self.resolved.expr(*value),
+                Expr::Column(..) | Expr::Rowid(_) | Expr::Literal(_) | Expr::Parameter(_)
+            );
+            if inside && (!passed || out.set.is_some()) {
+                self.emit(Instruction::Plain { value: to })?;
+            }
         }
         if let Some(set) = out.set {
             self.emit(Instruction::Seen {

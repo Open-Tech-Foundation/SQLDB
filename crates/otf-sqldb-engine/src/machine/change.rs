@@ -351,7 +351,8 @@ impl<B: Base> Rows<'_, B> {
         for (to, place) in (first..).zip(places) {
             let value = values.get(*place as usize).cloned().unwrap_or_default();
             let made = value.size();
-            self.put(to, Slot { value, made })?;
+            let json = false;
+            self.put(to, Slot { value, made, json })?;
         }
         self.at = at;
         Ok(())

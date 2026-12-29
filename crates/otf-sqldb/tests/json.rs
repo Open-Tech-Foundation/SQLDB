@@ -1,4 +1,4 @@
-//! `json_each` and `json_tree`.
+//! The functions of JSON, `json_each` and `json_tree`.
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use std::sync::Arc;
@@ -239,4 +239,270 @@ fn json_counts_as_memory_while_it_is_read() {
     .unwrap();
     let sql = "SELECT count(*), sum(length(value)) FROM t, json_each(a)";
     assert_eq!(rows(conn, sql), "100 6000000");
+}
+
+/// Each query and its one row.
+fn all(cases: &[(&str, &str)]) {
+    let db = database(Options::default());
+    let conn = &mut db.connect();
+    for (sql, expected) in cases {
+        assert_eq!(rows(conn, &format!("SELECT {sql}")), *expected, "{sql}");
+    }
+}
+
+#[test]
+fn json_is_made_and_read() {
+    all(&[
+        (
+            r#"json(' { "a" : [ 1 , 2.50 ], b: ''x'', } ')"#,
+            r#"{"a":[1,2.50],"b":"x"}"#,
+        ),
+        ("json(NULL)", "NULL"),
+        ("json(jsonb('[1, [], \"é\"]'))", "[1,[],\"é\"]"),
+        ("typeof(jsonb('[]'))", "blob"),
+        (
+            "json_array(1, 2.0, NULL, 'a\"', 9e999)",
+            r#"[1,2.0,null,"a\"",9.0e+999]"#,
+        ),
+        ("json_array(), json_object()", "[] {}"),
+        (
+            "json_object('a', 1, 'b', json('[2]'))",
+            r#"{"a":1,"b":[2]}"#,
+        ),
+        (
+            "json_quote('a\\b'), json_quote(1), json_quote(NULL)",
+            r#""a\\b" 1 null"#,
+        ),
+        (r#"'{"a":{"b":[5,6]}}' -> 'a' -> 'b' ->> -1"#, "6"),
+        (r#"'{"a":"x"}' -> 'a', '{"a":"x"}' ->> '$.a'"#, r#""x" x"#),
+        ("typeof('[1.5]' ->> 0), '[1]' -> 3", "real NULL"),
+        (
+            r#"json_extract('{"a":1,"b":[true]}', '$.a', '$.b', '$.c')"#,
+            "[1,[true],null]",
+        ),
+        (
+            "json_type('[1.5]'), json_type('[1.5]', '$[0]')",
+            "array real",
+        ),
+        ("json_array_length('[1,2]'), json_array_length('{}')", "2 0"),
+        (
+            "json_pretty('{\"a\":[1,{}]}', ' ')",
+            "{\n \"a\": [\n  1,\n  {}\n ]\n}",
+        ),
+        (
+            "json_valid('[1]'), json_valid('[1,]'), json_valid(NULL)",
+            "1 0 NULL",
+        ),
+        ("json_valid('[1,]', 2), json_valid(jsonb('1'), 8)", "1 1"),
+        ("json_error_position('[1, 2]')", "0"),
+        ("json_error_position('[1, x]') > 0", "1"),
+    ]);
+}
+
+#[test]
+fn json_is_changed() {
+    all(&[
+        (
+            r#"json_set('{"a":1}', '$.a', 2, '$.b.c', json('[]'))"#,
+            r#"{"a":2,"b":{"c":[]}}"#,
+        ),
+        (
+            r#"json_insert('{"a":1}', '$.a', 2, '$.b', 3)"#,
+            r#"{"a":1,"b":3}"#,
+        ),
+        (
+            r#"json_replace('{"a":1}', '$.a', 2, '$.b', 3)"#,
+            r#"{"a":2}"#,
+        ),
+        ("json_set('[1]', '$[#]', 2, '$[9]', 3)", "[1,2]"),
+        ("json_array_insert('[1,2]', '$[1]', 'x')", r#"[1,"x",2]"#),
+        ("json_set('[1]', '$', 5), json_remove('[1]', '$')", "5 NULL"),
+        ("json_remove('[1,2,3]', '$[0]', '$[0]')", "[3]"),
+        (r#"json_remove('{"a":1,"b":2}', '$.a')"#, r#"{"b":2}"#),
+        (
+            r#"json_patch('{"a":{"b":1,"c":2}}', '{"a":{"b":null,"d":{"e":null}}}')"#,
+            r#"{"a":{"c":2,"d":{}}}"#,
+        ),
+        ("json(jsonb_set('[1]', '$[0]', 'a'))", r#"["a"]"#),
+        // What is long takes a larger header.
+        (
+            "length(json_extract(jsonb_set('[1]', '$[0]', printf('%.*c', 70000, 'x')), '$[0]'))",
+            "70000",
+        ),
+        (
+            "json_set(NULL, '$.a', 1), json_set('[1]', NULL, 2)",
+            "NULL [1]",
+        ),
+    ]);
+}
+
+#[test]
+fn json_in_json_is_no_text() {
+    let db = database(Options::default());
+    let conn = &mut db.connect();
+    conn.execute_script(
+        r#"CREATE TABLE t(a, b); INSERT INTO t VALUES (1, '[1]'), (1, '{"x":2}'), (2, '[3]')"#,
+    )
+    .unwrap();
+    for (sql, expected) in [
+        ("SELECT json_array(b) FROM t WHERE a = 2", r#"["[3]"]"#),
+        ("SELECT json_array(json(b)) FROM t WHERE a = 2", "[[3]]"),
+        (
+            "SELECT json_array(CASE a WHEN 2 THEN json(b) END) FROM t WHERE a = 2",
+            "[[3]]",
+        ),
+        (
+            "SELECT json_array(json(b) || '') FROM t WHERE a = 2",
+            r#"["[3]"]"#,
+        ),
+        (
+            "SELECT json_group_array(json(b)) FROM t",
+            r#"[[1],{"x":2},[3]]"#,
+        ),
+        (
+            "SELECT json_group_array(json(b) ORDER BY b DESC) FROM t",
+            r#"[{"x":2},[3],[1]]"#,
+        ),
+        (
+            "SELECT json_group_object(a, json_array(b)) FROM t WHERE a = 2",
+            r#"{"2":["[3]"]}"#,
+        ),
+        (
+            "SELECT a, json_group_array(DISTINCT a) FROM t GROUP BY a",
+            "1 [1] | 2 [2]",
+        ),
+        ("SELECT json_group_array(a) FROM t WHERE 0", "[]"),
+        ("SELECT json_group_object(a, a) FROM t WHERE 0", "{}"),
+        ("SELECT json_group_object(NULL, a) FROM t", "{}"),
+        ("SELECT typeof(jsonb_group_array(a)) FROM t", "blob"),
+        ("SELECT json_array(json_group_array(a)) FROM t", "[[1,1,2]]"),
+        ("SELECT json_array(max(json(b))) FROM t", r#"[{"x":2}]"#),
+        // As SQLite from 3.47, a subquery gives a text. `json()` makes it JSON.
+        ("SELECT json_array((SELECT json('[1]')))", r#"["[1]"]"#),
+        ("SELECT json_array(json((SELECT json('[1]'))))", "[[1]]"),
+        (
+            "SELECT json_array(j) FROM (SELECT json('[1]') AS j)",
+            r#"["[1]"]"#,
+        ),
+        // But not one that only passes a column on.
+        (
+            "SELECT json_array((SELECT value FROM json_each('[[1]]')))",
+            "[[1]]",
+        ),
+    ] {
+        assert_eq!(rows(conn, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn wrong_calls_say_what_is_wrong() {
+    let db = database(Options::default());
+    let conn = &mut db.connect();
+    for (sql, expected) in [
+        ("json('[1')", "malformed JSON"),
+        ("json(x'ff')", "malformed JSON"),
+        ("json_patch('{}', '{')", "malformed JSON"),
+        ("json_extract('[]', '$[')", "bad JSON path: '$['"),
+        (
+            "json_set('[]', '$')",
+            "json_set() needs an odd number of arguments",
+        ),
+        (
+            "json_object('a')",
+            "json_object() requires an even number of arguments",
+        ),
+        ("json_object(1, 2)", "json_object() labels must be TEXT"),
+        ("json_array(x'ffff')", "JSON cannot hold BLOB values"),
+        ("json_group_array(x'ffff')", "JSON cannot hold BLOB values"),
+        (
+            "json_array_insert('{}', '$.a', 1)",
+            "not an array element: '$.a'",
+        ),
+        (
+            "json_valid('1', 16)",
+            "FLAGS parameter to json_valid() must be between 1 and 15",
+        ),
+    ] {
+        let error = fails(conn, &format!("SELECT {sql}"));
+        assert!(error.contains(expected), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn made_json_is_within_the_limits() {
+    let db = database(Options::untrusted());
+    let conn = &mut db.connect();
+    let long = params!["x".repeat(400_000)];
+    let nested = |depth| params![format!("{}{}", "[".repeat(depth), "]".repeat(depth))];
+    let (nested, deepest) = (nested(900), nested(999));
+    for (sql, given_) in [
+        ("SELECT json_array(?1, ?1, ?1)", &long),
+        (
+            "SELECT json_group_array(?1) FROM json_each('[1,2,3]')",
+            &long,
+        ),
+        (
+            "SELECT json_set('[1,2,3]', '$[0]', ?1, '$[1]', ?1, '$[2]', ?1)",
+            &long,
+        ),
+        // Each line is as long as it is deep.
+        ("SELECT json_pretty(?1, printf('%2000s', ''))", &nested),
+        // Deeper than JSON can be.
+        ("SELECT json(json_array(json_array(json(?1))))", &deepest),
+        ("SELECT jsonb_array(json_array(json(?1)))", &deepest),
+        ("SELECT jsonb_set('[[1]]', '$[0][0]', json(?1))", &deepest),
+    ] {
+        let error = given(conn, sql, given_).unwrap_err();
+        let limited = error.code() == ErrorCode::LimitExceeded;
+        assert!(
+            limited || error.to_string().contains("malformed JSON"),
+            "{sql}: {error}"
+        );
+    }
+}
+
+#[test]
+fn rare_calls_give_what_sqlite_gives() {
+    all(&[
+        // A label, as there is no such place in an array.
+        (r#"'{"[]":1}' -> '[]'"#, "1"),
+        // Of equal values the first, or for `min()` the last, which here is JSON.
+        (
+            "json_array(max('null', json('null')), min('null', json('null')))",
+            r#"["null",null]"#,
+        ),
+        // Characters and not bytes.
+        (r#"json_error_position('["é",x]')"#, "6"),
+        // A column beside an aggregate.
+        (
+            "json_array(value), count(*) FROM json_each('[[1]]')",
+            "[[1]] 1",
+        ),
+    ]);
+}
+
+#[test]
+fn json_is_limited_on_its_way_to_the_result() {
+    let mut options = Options::default();
+    options.running.length = 100;
+    options.running.memory = 2 << 20;
+    let db = database(options);
+    let conn = &mut db.connect();
+    let x = |count: usize| params!["x".repeat(count)];
+    let group = "SELECT length(json_group_array(?)) FROM json_each('[1]')";
+    assert_eq!(given(conn, group, &x(96)).unwrap(), "100");
+    let set = "SELECT json_set('{}', '$.a', ?1, '$.b', ?1, '$', 1)";
+    assert_eq!(given(conn, set, &x(40)).unwrap(), "1");
+    for (sql, count) in [(group, 97), (set, 60)] {
+        let error = given(conn, sql, &x(count)).unwrap_err();
+        assert_eq!(error.code(), ErrorCode::LimitExceeded, "{sql}");
+    }
+
+    let mut options = Options::default();
+    options.running.memory = 2 << 20;
+    let db = database(options);
+    let conn = &mut db.connect();
+    let wide = params![format!("[{}1]", "1,".repeat(100_000))];
+    let error = given(conn, "SELECT json_array_length(?)", &wide).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::LimitExceeded, "{error}");
 }

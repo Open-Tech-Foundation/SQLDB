@@ -1259,7 +1259,8 @@ pub fn many(directory: &Path, first: u64, time: Duration, jobs: usize) -> Result
             // Listings, functions alone, one table and several take turns.
             let found = match seed % 10 {
                 0 => listed(&directory, seed)?,
-                5 if seed % 20 == 5 => crate::json::walked(&directory, seed)?,
+                5 if seed % 40 == 5 => crate::json::walked(&directory, seed)?,
+                5 if seed % 40 == 25 => crate::json::called(&directory, seed)?,
                 5 => called(&directory, seed)?,
                 1 | 2 | 6 | 7 => round(&directory, seed)?,
                 _ => joined(&directory, seed)?,

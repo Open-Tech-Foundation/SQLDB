@@ -60,6 +60,23 @@ pub(crate) fn size(row: &[OwnedValue]) -> usize {
         .fold(size_of::<Row>(), usize::saturating_add)
 }
 
+/// Says which values of a row are JSON that a function made, in one more value after
+/// them. If none is, there is no such value.
+pub(crate) fn mark(row: &mut Vec<OwnedValue>, json: impl Iterator<Item = bool>) {
+    let marks: Vec<u8> = json.map(u8::from).collect();
+    if marks.contains(&1) {
+        row.push(OwnedValue::Blob(marks.into()));
+    }
+}
+
+/// Whether a value of a row of so many is JSON that a function made.
+pub(crate) fn is_json(row: &[OwnedValue], width: usize, place: usize) -> bool {
+    match row.get(width) {
+        Some(OwnedValue::Blob(marks)) => marks.get(place) == Some(&1),
+        _ => false,
+    }
+}
+
 /// Rows as keys, in their order.
 #[derive(Debug, Clone)]
 pub(crate) struct RowKey {

@@ -62,6 +62,8 @@ versioning: [SemVer](https://semver.org/).
 - `INSERT … ON CONFLICT … DO UPDATE` and `DO NOTHING`, with several clauses, `excluded`,
   `WHERE`, and in triggers.
 - `json_each` and `json_tree`, for JSON, JSON5 and JSONB. `tsr fuzz` has a target for them.
+- All other functions of JSON: `json_*` and `jsonb_*`, with `json_group_array` and
+  `json_group_object`, and `->` and `->>`.
 - `PRAGMA busy_timeout`: how long one connection waits for others that write.
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
