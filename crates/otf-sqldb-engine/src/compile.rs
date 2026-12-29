@@ -8,11 +8,12 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use otf_sqldb_format::PageNumber;
 use otf_sqldb_syntax::{
     Binary, Expr as Written, ExprId as WrittenId, Literal, Now, Quote, Tree, Unary,
 };
 
-use crate::access::{Access, Edge, Equal, Planner, is_table, membership};
+use crate::access::{self, Access, Edge, Equal, Planner, Used, is_table, membership};
 use crate::affinity::Affinity;
 use crate::error::{ErrorKind, Result};
 use crate::program::{
@@ -73,6 +74,16 @@ struct Stored<'a> {
     values: Vec<Option<Register>>,
     /// The list of registers to clear when the cursor moves.
     list: u32,
+    /// The index that leads to its rows, where some columns can be read as well.
+    index: Option<Through>,
+}
+
+/// An index on the way to a table.
+struct Through {
+    cursor: CursorId,
+    root: PageNumber,
+    /// Where each column is in its entries, and the row number.
+    places: BTreeMap<Option<usize>, u32>,
 }
 
 /// Something that is written behind the statement, and called from where it is used.
@@ -208,6 +219,7 @@ struct Compiler<'a> {
     again: bool,
     expr_uses: RefCell<BTreeMap<ExprId, Rc<BTreeSet<SourceId>>>>,
     query_uses: RefCell<BTreeMap<QueryId, Rc<BTreeSet<SourceId>>>>,
+    used: Rc<Used>,
     scans: &'a Scans,
     /// Where loops over stores end, by where they start.
     ends: BTreeMap<Label, Label>,
@@ -256,6 +268,10 @@ struct Output {
     spare: Option<u32>,
     /// The rows there were, for `DISTINCT`.
     set: Option<u32>,
+    /// Whether rows that repeat follow each other.
+    adjacent: bool,
+    /// Whether the rows only have to keep equal ones together, in any order.
+    together: bool,
     sink: Sink,
 }
 
@@ -272,6 +288,8 @@ impl Output {
             sorter: None,
             spare: None,
             set: None,
+            adjacent: false,
+            together: false,
             sink: Sink::Host,
         }
     }
@@ -349,7 +367,7 @@ pub fn check_later(
 pub(crate) fn fill(resolved: &Resolved, index: usize, limits: &QueryLimits) -> Result<Program> {
     let scans = Scans::of_table(resolved);
     // An index cannot be read while it is made.
-    let planner = Planner { lookups: false };
+    let planner = Planner::PLAIN;
     let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
     compiler.fill(index)?;
     whole(compiler)
@@ -379,7 +397,7 @@ pub(crate) struct Inspection {
 pub(crate) fn inspect(resolved: &Resolved, limits: &QueryLimits) -> Result<(Program, Inspection)> {
     let scans = Scans::of_table(resolved);
     // The indexes are what is checked.
-    let planner = Planner { lookups: false };
+    let planner = Planner::PLAIN;
     let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
     let inspection = compiler.inspect()?;
     Ok((whole(compiler)?, inspection))
@@ -388,7 +406,9 @@ pub(crate) fn inspect(resolved: &Resolved, limits: &QueryLimits) -> Result<(Prog
 /// A program that gives the rows that break one of these foreign keys.
 pub(crate) fn broken_keys(resolved: &Resolved, limits: &QueryLimits) -> Result<Program> {
     let scans = Scans::of_children(resolved);
-    let mut compiler = Compiler::new(resolved, &scans, limits, Planner::default())?;
+    // An index may not match the rows, which are what is checked.
+    let planner = Planner::PLAIN;
+    let mut compiler = Compiler::new(resolved, &scans, limits, planner)?;
     compiler.broken_keys()?;
     whole(compiler)
 }
@@ -411,6 +431,15 @@ pub fn constant_rows(names: &[&str], rows: Vec<Vec<OwnedValue>>) -> Program {
     }
     program.code.push(Instruction::Halt);
     program
+}
+
+impl Stored<'_> {
+    /// Where a column is in an entry of the index that leads to the row.
+    fn in_index(&self, column: Option<usize>) -> Option<(CursorId, u32)> {
+        let index = self.index.as_ref()?;
+        let place = index.places.get(&column)?;
+        Some((index.cursor, *place))
+    }
 }
 
 impl<'a> Compiler<'a> {
@@ -439,6 +468,7 @@ impl<'a> Compiler<'a> {
             again: false,
             expr_uses: RefCell::default(),
             query_uses: RefCell::default(),
+            used: Rc::new(access::used(resolved)),
         }
     }
 
@@ -742,14 +772,16 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    /// Goes through the entries of an index, and from each to its row in the table.
+    /// Goes through the entries of an index, and if it is to `find` them, from each to
+    /// its row in the table.
     fn by_key(
         &mut self,
-        table_cursor: CursorId,
+        (id, table_cursor): (SourceId, CursorId),
         table: &Table,
         index: &Index,
         access: &Access<'a>,
         done: Label,
+        find: bool,
     ) -> Result<Loop> {
         let own = is_table(table, index);
         let cursor = if own {
@@ -833,8 +865,26 @@ impl<'a> Compiler<'a> {
                 at: over,
             })?;
         }
-        if !own {
+        if !own && find {
             self.find(cursor, index, table_cursor, table)?;
+            let mut places = BTreeMap::new();
+            for (place, part) in index.parts.iter().enumerate() {
+                let column = match part.value {
+                    Indexed::Column(column) => Some(column),
+                    Indexed::Rowid => None,
+                    Indexed::Expr(_) => continue,
+                };
+                places.entry(column).or_insert(count(place)?);
+            }
+            let root = index.root.ok_or_else(|| internal("an index not stored"))?;
+            let through = Through {
+                cursor,
+                root,
+                places,
+            };
+            if let Some(RowsOf::Table(stored)) = self.env_mut()?.stored.get_mut(&id) {
+                stored.index = Some(through);
+            }
         }
         Ok(Loop {
             cursor,
@@ -866,7 +916,12 @@ impl<'a> Compiler<'a> {
         if !table.without_rowid() {
             let mut parts = index.parts.iter();
             let value = read(self, parts.position(|part| part.value == Indexed::Rowid))?;
-            return self.emit(Instruction::FindRow { cursor, value });
+            let later = true;
+            return self.emit(Instruction::FindRow {
+                cursor,
+                value,
+                later,
+            });
         }
         let mut keys = table.indexes.iter();
         let own = keys.find(|index| is_table(table, index));
@@ -879,7 +934,8 @@ impl<'a> Compiler<'a> {
             key.push((value, key_order(part)));
         }
         let key = self.key(key)?;
-        self.emit(Instruction::Find { cursor, key })
+        let later = true;
+        self.emit(Instruction::Find { cursor, key, later })
     }
 
     fn key(&mut self, key: Vec<(Register, KeyOrder)>) -> Result<u32> {
@@ -1030,6 +1086,7 @@ impl<'a> Compiler<'a> {
             places,
             values,
             list,
+            index: None,
         };
         self.env_mut()?.stored.insert(id, RowsOf::Table(stored));
         self.open_cursor(cursor, table)?;
@@ -1133,7 +1190,12 @@ impl<'a> Compiler<'a> {
             return self.emit(Instruction::Copy { from, to });
         }
         let cursor = match self.rows_of(source, row)?.2 {
-            RowsOf::Table(stored) => Some(stored.cursor),
+            RowsOf::Table(stored) => {
+                if let Some((cursor, place)) = stored.in_index(None) {
+                    return self.entry(cursor, place, to);
+                }
+                Some(stored.cursor)
+            }
             RowsOf::Registers { .. } => None,
         };
         match cursor {
@@ -1166,12 +1228,22 @@ impl<'a> Compiler<'a> {
         let cursor = stored.cursor;
         let table = stored.table;
         if table.rowid_column == Some(column) {
-            return self.emit(Instruction::Rowid { cursor, to });
+            return match stored.in_index(None) {
+                Some((cursor, place)) => self.entry(cursor, place, to),
+                None => self.emit(Instruction::Rowid { cursor, to }),
+            };
         }
         let own = table
             .columns
             .get(column)
             .ok_or_else(|| internal("a column"))?;
+        if let Some((cursor, place)) = stored.in_index(Some(column)) {
+            self.entry(cursor, place, to)?;
+            if own.affinity == Affinity::Real {
+                self.emit(Instruction::Widen { value: to })?;
+            }
+            return Ok(());
+        }
         if let Some(place) = stored.places.get(column).copied().flatten() {
             let missing = default(table, column)?;
             let missing = self.constant(missing)?;
@@ -1210,6 +1282,17 @@ impl<'a> Compiler<'a> {
         };
         self.emit(Instruction::Enter { at: label })?;
         self.emit(Instruction::Copy { from: value, to })
+    }
+
+    /// Reads a part of an entry of an index.
+    fn entry(&mut self, cursor: CursorId, place: u32, to: Register) -> Result<()> {
+        let missing = self.constant(OwnedValue::Null)?;
+        self.emit(Instruction::Column {
+            cursor,
+            place,
+            missing,
+            to,
+        })
     }
 
     /// Writes an expression, or plans its parts. With `truth`, only whether it is true

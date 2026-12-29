@@ -125,6 +125,19 @@ SELECT name, ncol FROM pragma_table_list WHERE type = 'view';
 
 This says that `good` has 0 columns. SQLDB says 2.
 
+### 1.10 A condition on a row value and a subquery that groups
+
+SQLite 3.46.1 and 3.55.0 leave out a row for which the condition is true:
+
+```sql
+CREATE TABLE q(a TEXT, b TEXT COLLATE nocase, d TEXT);
+INSERT INTO q VALUES ('1', 'a', 0);
+SELECT (n.d, 'A') = (SELECT count(*), n.b WHERE n.a = n.b) FROM q n;       -- 1
+SELECT 1 FROM q n WHERE (n.d, 'A') = (SELECT count(*), n.b WHERE n.a = n.b); -- no row
+```
+
+With a `+` before the condition the row is there. SQLDB gives it in both cases.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using
@@ -158,6 +171,40 @@ prepared statement per row.
 Rows in random order: one in five fills its page, whose entries are then shared
 out with its neighbours'. That takes about half the time without the cache's
 limit, and more than half of it goes into writing the page above anew.
+
+Queries whose speed depends on the planner, with `bench/planner.sh`, 2026-12-29: before
+and after it learned covering indexes, those on expressions and of only some rows,
+`OR` over several, those made for a join, and groups in the order of an index. 100,000
+users and 300,000 orders, all in the cache, each query prepared afresh. The machine was in use
+(load 10 on 12 cores), and the two versions ran one after the other, so the ratios to
+SQLite, each from its own run, mean more than the numbers.
+
+| Times per second | Before | After | SQLite | Ratio before | Ratio after |
+|---|---:|---:|---:|---:|---:|
+| A row by its id | 53,942 | 42,910 | 111,241 | 0.51 | 0.39 |
+| Ids from a list | 40,803 | 34,768 | 74,531 | 0.59 | 0.47 |
+| An index range, only its columns | 142 | 532 | 4,669 | 0.03 | 0.11 |
+| An index range, other columns | 120 | 174 | 902 | 0.21 | 0.19 |
+| The first of an order | 32,191 | 47,200 | 97,847 | 0.48 | 0.48 |
+| The least and the greatest | 54,519 | 47,403 | 98,148 | 0.59 | 0.48 |
+| How many | 56 | 16,410 | 45,908 | 0.001 | 0.36 |
+| How many of each | 23 | 38 | 237 | 0.11 | 0.16 |
+| Each once | 26 | 56 | 401 | 0.08 | 0.14 |
+| All rows, added up | 16 | 28 | 169 | 0.11 | 0.17 |
+| One or the other | 23 | 28,534 | 80,981 | <0.001 | 0.35 |
+| An index of an expression | 25 | 29,412 | 88,723 | <0.001 | 0.33 |
+| A partial index | 11 | 36,993 | 89,307 | <0.001 | 0.41 |
+| A join by an index | 2 | 15 | 85 | 0.03 | 0.17 |
+| A join of a few rows | 26,355 | 20,840 | 72,992 | 0.37 | 0.29 |
+| A join without an index | 1 | 219 | 986 | 0.001 | 0.22 |
+| A subquery for each row | 93 | 225 | 1,841 | 0.06 | 0.12 |
+
+- The index range used its index before too. It was slow because each row was also
+  fetched from the table, though the entry had all that was needed, and because each
+  row cost too much: pages parsed again, values copied, conditions asked twice.
+- A lookup of one row became slower: to weigh indexes on expressions takes about 2.5 µs
+  for each statement on a table that has one, and 0.5 µs on others.
+- What is left of the difference is mostly the cost of a row, not the way to it.
 
 ## 3. Concurrent writes
 

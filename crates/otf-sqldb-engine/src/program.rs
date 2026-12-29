@@ -182,10 +182,12 @@ pub(crate) enum Instruction {
         value: Register,
         at: Place,
     },
-    /// Moves to the row with this number, which an index says is there.
+    /// Moves to the row with this number, which an index says is there. If `later`, once
+    /// something of the row is needed.
     FindRow {
         cursor: CursorId,
         value: Register,
+        later: bool,
     },
     /// Moves to the first entry that is not before a key, or `after` all those that
     /// start with it. Backwards, to the entry before that one. Jumps if there is none.
@@ -205,10 +207,12 @@ pub(crate) enum Instruction {
         equal: bool,
         at: Place,
     },
-    /// Moves to the entry with this key, which an index says is there.
+    /// Moves to the entry with this key, which an index says is there. If `later`, once
+    /// something of the entry is needed.
     Find {
         cursor: CursorId,
         key: u32,
+        later: bool,
     },
     /// Changes a value to what a comparison with a column of this kind sees.
     Adapt {
@@ -297,6 +301,25 @@ pub(crate) enum Instruction {
         first: Register,
         at: Place,
     },
+    /// Jumps if the row in these registers is the same as the last one it was asked
+    /// about, for rows of which equal ones follow each other.
+    Repeats {
+        set: u32,
+        first: Register,
+        at: Place,
+    },
+    /// Counts all entries of a tree.
+    CountRows {
+        cursor: CursorId,
+        to: Register,
+    },
+    /// Jumps if there is no group yet, or the only one is that whose key starts in this
+    /// register.
+    SameGroup {
+        grouping: u32,
+        first: Register,
+        at: Place,
+    },
     /// Goes to the group whose key starts in this register.
     Group {
         first: Register,
@@ -352,6 +375,21 @@ pub(crate) enum Instruction {
     SetNext {
         set: u32,
         first: Register,
+        at: Place,
+    },
+    /// Adds the row in these registers to a set, unless memory is short: then it jumps.
+    Collect {
+        set: u32,
+        first: Register,
+        at: Place,
+    },
+    /// Puts the last value of the next row of a set in its register. That is the first
+    /// after the row in the registers, and must have its first `keys` values. Jumps if
+    /// there is none.
+    SetSeek {
+        set: u32,
+        first: Register,
+        keys: u32,
         at: Place,
     },
     /// Copies the first value of a set after the `last`, which it becomes. Jumps if
@@ -979,7 +1017,9 @@ impl Program {
                     value,
                     at,
                 } => cursor(id) && register(value) && place(at),
-                I::FindRow { cursor: id, value } => cursor(id) && register(value),
+                I::FindRow {
+                    cursor: id, value, ..
+                } => cursor(id) && register(value),
                 I::Seek {
                     cursor: id,
                     back: _,
@@ -997,6 +1037,7 @@ impl Program {
                 I::Find {
                     cursor: id,
                     key: of,
+                    ..
                 } => cursor(id) && key(of),
                 I::Gather {
                     first,
@@ -1051,10 +1092,19 @@ impl Program {
                 I::SortNext { sorter, first, at } => {
                     sorting(sorter).is_some_and(|of| range(first, of.width as usize)) && place(at)
                 }
-                I::Seen { set, first, at } | I::SetNext { set, first, at } => {
+                I::Seen { set, first, at }
+                | I::Repeats { set, first, at }
+                | I::Collect { set, first, at }
+                | I::SetNext { set, first, at } => {
                     let set = self.sets.get(*set as usize);
                     set.is_some_and(|set| range(first, set.width as usize)) && place(at)
                 }
+                I::CountRows { cursor: id, to } => cursor(id) && register(to),
+                I::SameGroup {
+                    grouping: of,
+                    first,
+                    at,
+                } => grouping(of).is_some_and(|of| range(first, of.keys.len())) && place(at),
                 I::Group {
                     first,
                     grouping: of,
@@ -1091,6 +1141,16 @@ impl Program {
                     let width = |set: &u32| Some(self.sets.get(*set as usize)?.width);
                     let own = width(set).filter(|own| width(from) == Some(*own));
                     own.is_some_and(|own| range(first, own as usize))
+                }
+                I::SetSeek {
+                    set,
+                    first,
+                    keys,
+                    at,
+                } => {
+                    let set = self.sets.get(*set as usize);
+                    set.is_some_and(|set| *keys < set.width && range(first, set.width as usize))
+                        && place(at)
                 }
                 I::SetItem { set, last, to, at } => {
                     let set = self.sets.get(*set as usize);
@@ -1319,6 +1379,10 @@ impl Instruction {
             | I::Item { at, .. }
             | I::SortNext { at, .. }
             | I::Seen { at, .. }
+            | I::Repeats { at, .. }
+            | I::Collect { at, .. }
+            | I::SetSeek { at, .. }
+            | I::SameGroup { at, .. }
             | I::UnlessKept { at, .. }
             | I::NextGroup { at, .. }
             | I::SetNext { at, .. }
@@ -1525,6 +1589,34 @@ mod tests {
                 first: 0,
                 at: 0,
             },
+            I::Repeats {
+                set: 0,
+                first: 1,
+                at: 0,
+            },
+            I::Collect {
+                set: 0,
+                first: 0,
+                at: 99,
+            },
+            I::SetSeek {
+                set: 0,
+                first: 0,
+                keys: 2,
+                at: 0,
+            },
+            I::CountRows { cursor: 1, to: 0 },
+            I::CountRows { cursor: 0, to: 2 },
+            I::SameGroup {
+                grouping: 0,
+                first: 2,
+                at: 0,
+            },
+            I::SameGroup {
+                grouping: 0,
+                first: 0,
+                at: 99,
+            },
             I::Group {
                 first: 2,
                 grouping: 0,
@@ -1650,6 +1742,7 @@ mod tests {
             I::FindRow {
                 cursor: 1,
                 value: 0,
+                later: true,
             },
             I::Seek {
                 cursor: 0,
@@ -1666,7 +1759,11 @@ mod tests {
                 equal: false,
                 at: 0,
             },
-            I::Find { cursor: 0, key: 2 },
+            I::Find {
+                cursor: 0,
+                key: 2,
+                later: true,
+            },
             I::Adapt {
                 value: 2,
                 affinity: Affinity::Text,

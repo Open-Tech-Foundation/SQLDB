@@ -6,8 +6,12 @@
     clippy::arithmetic_side_effects
 )]
 
-use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value};
-use otf_sqldb_storage::{Cursor, Error, MemoryStorage, Reader, Result, Role, Source, Storage};
+use std::time::Duration;
+
+use otf_sqldb_format::{Collation, KeyPart, PageNumber, Value, write_record};
+use otf_sqldb_storage::{
+    Cursor, Database, Error, MemoryStorage, Options, Reader, Result, Role, Source, Storage,
+};
 
 mod common;
 use common::*;
@@ -345,4 +349,92 @@ fn the_lock_byte_page() {
     assert_eq!(reader.pages(), 20_000);
     fails(reader.page(number(16385)), 16385, "kept free for locks");
     assert!(reader.page(number(16384)).is_ok() && reader.page(number(16386)).is_ok());
+}
+
+#[test]
+fn whole_pages_are_counted_and_passed() {
+    let database = Database::open(MemoryStorage::new(), Options::default()).unwrap();
+    let mut transaction = database.write(Duration::ZERO).unwrap();
+    let (table, index) = (
+        transaction.create_table().unwrap(),
+        transaction.create_index().unwrap(),
+    );
+    let empty = transaction.create_table().unwrap();
+    for number in 1..=3000 {
+        let row = write_record(&[Value::Integer(number), Value::Blob(&[7; 40])]);
+        transaction.put_row(table, number, &row).unwrap();
+        transaction.put_entry(index, &key(number), &row).unwrap();
+    }
+    transaction.commit().unwrap();
+    let reader = database.read();
+    let count = |cursor: &mut Cursor<'_, _>| {
+        let (mut entries, mut steps) = (0, 0);
+        while cursor.is_on_entry() {
+            entries += cursor.pass_page().unwrap();
+            steps += 1;
+        }
+        assert_eq!(cursor.pass_page().unwrap(), 0);
+        (entries, steps)
+    };
+    for (root, on_table) in [(table, true), (index, false)] {
+        let mut cursor = if on_table {
+            Cursor::on_table(&reader, root)
+        } else {
+            Cursor::on_index(&reader, root)
+        };
+        cursor.first().unwrap();
+        let (entries, steps) = count(&mut cursor);
+        assert_eq!(entries, 3000);
+        assert!(steps < 200, "{steps}");
+        // From within a page, only what is left of it.
+        cursor.first().unwrap();
+        cursor.forward().unwrap();
+        cursor.forward().unwrap();
+        assert_eq!(count(&mut cursor).0, 2998);
+        if on_table {
+            // It is on another row then, with another number.
+            cursor.first().unwrap();
+            assert_eq!(cursor.rowid().unwrap(), Some(1));
+            let passed = i64::try_from(cursor.pass_page().unwrap()).unwrap();
+            assert_eq!(cursor.rowid().unwrap(), Some(passed + 1));
+        }
+    }
+    let mut cursor = Cursor::on_table(&reader, empty);
+    cursor.first().unwrap();
+    assert_eq!(count(&mut cursor), (0, 0));
+}
+
+#[test]
+fn a_record_is_read_if_it_is_not_too_long() {
+    let database = Database::open(MemoryStorage::new(), Options::default()).unwrap();
+    let mut transaction = database.write(Duration::ZERO).unwrap();
+    let table = transaction.create_table().unwrap();
+    let long = vec![9; 20_000];
+    for (number, bytes) in [(1, &long[..10]), (2, &long[..])] {
+        let row = write_record(&[Value::Blob(bytes)]);
+        transaction.put_row(table, number, &row).unwrap();
+    }
+    transaction.commit().unwrap();
+    let reader = database.read();
+    let mut cursor = Cursor::on_table(&reader, table);
+    let mut into = vec![1, 2, 3];
+    assert_eq!(cursor.read_record(&mut into, 100).unwrap(), None);
+    assert!(into.is_empty());
+    cursor.first().unwrap();
+    assert_eq!(cursor.rowid().unwrap(), Some(1));
+    assert_eq!(cursor.read_record(&mut into, 100).unwrap(), Some(12));
+    assert_eq!(into, *cursor.record().unwrap().unwrap());
+    cursor.forward().unwrap();
+    // The number of the row is not that of the one before.
+    assert_eq!(cursor.rowid().unwrap(), Some(2));
+    let size = cursor.record().unwrap().unwrap().len();
+    assert_eq!(
+        cursor.read_record(&mut into, size - 1).unwrap(),
+        Some(u32::try_from(size).unwrap())
+    );
+    assert!(into.is_empty());
+    cursor.read_record(&mut into, size).unwrap();
+    assert_eq!(into, *cursor.record().unwrap().unwrap());
+    cursor.backward().unwrap();
+    assert_eq!(cursor.rowid().unwrap(), Some(1));
 }

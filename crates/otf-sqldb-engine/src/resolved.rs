@@ -482,6 +482,9 @@ pub struct TableExprs {
     pub generated: Vec<Option<ExprId>>,
     /// For each index, if the statement can write to the table.
     pub indexes: Option<Vec<IndexExprs>>,
+    /// The same if it looks for rows of the table, without those that make no sense.
+    /// Empty if no index has an expression.
+    pub lookups: Vec<Option<IndexExprs>>,
     /// For its values, if the statement can insert or update.
     pub values: Option<ValueExprs>,
 }

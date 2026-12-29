@@ -71,6 +71,17 @@ impl Aggregate {
         matches!(self.function, Function::Least | Function::Greatest)
     }
 
+    /// Whether it needs one value of a row, or none, and nothing else about it.
+    fn is_plain(&self) -> bool {
+        let simple = matches!(
+            self.function,
+            Function::Count | Function::Sum | Function::Total | Function::Average
+        );
+        self.arguments <= 1
+            && self.sorting.by.is_empty()
+            && (self.chooses() || (simple && !self.distinct))
+    }
+
     /// How many values it takes of a row.
     pub(crate) fn width(&self) -> usize {
         (self.arguments as usize).saturating_add(self.sorting.by.len())
@@ -146,7 +157,11 @@ impl Sum {
 
     fn step(&mut self, value: &OwnedValue) {
         // A text that is a number counts as one.
-        let value = value.clone().adapted(Affinity::Numeric);
+        let value = match value {
+            OwnedValue::Integer(value) => OwnedValue::Integer(*value),
+            OwnedValue::Real(value) => OwnedValue::Real(*value),
+            other => other.clone().adapted(Affinity::Numeric),
+        };
         self.count = self.count.saturating_add(1);
         if let OwnedValue::Integer(value) = value {
             if !self.approximate {
@@ -365,6 +380,56 @@ impl Groups {
         self.held
     }
 
+    /// Goes to the group of a row if there is only one group, and the row is of that.
+    /// Without keys any is.
+    pub(crate) fn stays<'v>(&mut self, key: impl Iterator<Item = &'v OwnedValue>) -> bool {
+        let mut places = self.places.iter();
+        let (Some((own, place)), None) = (places.next(), places.next()) else {
+            return false;
+        };
+        let same = own.is(key);
+        if same {
+            self.current = *place;
+            self.keep = false;
+        }
+        same
+    }
+
+    /// Whether there is any.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    /// The same as [`step`](Self::step) for a function that needs no more than this
+    /// value, which is not JSON. Returns whether it is such a function.
+    pub(crate) fn step_plain(
+        &mut self,
+        of: &Grouping,
+        place: usize,
+        value: Option<&OwnedValue>,
+        longest: usize,
+    ) -> Result<bool> {
+        let state = self.groups.get_mut(self.current);
+        let state = state.and_then(|group| group.states.get_mut(place));
+        let (Some(aggregate), Some(state)) = (of.aggregates.get(place), state) else {
+            return Ok(false);
+        };
+        if !aggregate.is_plain() {
+            return Ok(false);
+        }
+        let before = state.size();
+        let best = state.step(aggregate, value.map_or(&[], std::slice::from_ref), longest)?;
+        if aggregate.chooses() {
+            self.keep = best;
+            if best {
+                state.json = false;
+            }
+        }
+        let held = self.held.saturating_sub(before);
+        self.held = held.saturating_add(state.size());
+        Ok(true)
+    }
+
     /// Finds or makes the group of a row.
     pub(crate) fn enter(
         &mut self,
@@ -494,6 +559,7 @@ impl Groups {
             return Ok(None);
         };
         let group = std::mem::replace(group, empty);
+        let last = self.places.is_empty();
         let width = of.kept as usize;
         let marks: Vec<bool> = (group.states.iter().zip(&of.aggregates))
             .map(|(state, aggregate)| match aggregate.function {
@@ -510,6 +576,11 @@ impl Groups {
         self.held = self.held.saturating_sub(size(&group.kept));
         values.extend(group.kept.into_iter().take(width));
         mark(&mut values, marks.into_iter());
+        if last {
+            // Others may come, if the rows are in the order of the groups.
+            self.groups.clear();
+            self.held = 0;
+        }
         Ok(Some(values))
     }
 }

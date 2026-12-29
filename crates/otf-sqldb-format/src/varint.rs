@@ -4,7 +4,16 @@
 /// The number at the start of `bytes`, and how many bytes it takes. `None` when
 /// the bytes end first.
 #[must_use]
+#[inline]
 pub fn read(bytes: &[u8]) -> Option<(u64, usize)> {
+    match bytes {
+        // Most are this short.
+        [byte @ ..0x80, ..] => Some(((*byte).into(), 1)),
+        _ => read_long(bytes),
+    }
+}
+
+fn read_long(bytes: &[u8]) -> Option<(u64, usize)> {
     let mut value = 0_u64;
     for (&byte, length) in bytes.iter().zip(1..=9) {
         if length == 9 {

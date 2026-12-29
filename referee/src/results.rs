@@ -154,6 +154,10 @@ struct Writer {
     columns: Vec<String>,
     /// The indexes that `INDEXED BY` can name.
     indexes: Vec<String>,
+    /// Expressions that an index has.
+    indexed: Vec<String>,
+    /// Conditions of indexes that have only some rows.
+    filters: Vec<String>,
     /// A few values that it uses more than others, so that conditions meet rows.
     common: Vec<String>,
     /// An order in which no two rows are equal.
@@ -400,8 +404,10 @@ impl Writer {
     fn index(&mut self, number: u64, strict: bool) -> String {
         let mut parts = Vec::new();
         for _ in 0..=self.rng.below(3) {
-            let part = if self.rng.percent(6) {
-                self.expression(1).replace('?', "1")
+            let part = if self.rng.percent(15) {
+                let part = self.expression(1).replace('?', "1");
+                self.indexed.push(part.clone());
+                part
             } else {
                 self.column()
             };
@@ -415,8 +421,16 @@ impl Writer {
         }
         // Mostly fails, and then there is none.
         let unique = if self.rng.percent(15) { "UNIQUE " } else { "" };
-        let filter = if self.rng.percent(8) {
-            format!(" WHERE {}", self.expression(1).replace('?', "1"))
+        let filter = if self.rng.percent(20) {
+            let filter = match self.rng.below(6) {
+                0 => self.expression(1),
+                1 => format!("{} IS NOT NULL", self.column()),
+                2 => format!("{} OR {}", self.condition(), self.condition()),
+                _ => self.conditions(),
+            };
+            let filter = filter.replace('?', "1");
+            self.filters.push(filter.clone());
+            format!(" WHERE {filter}")
         } else {
             self.indexes.push(format!("i{number}"));
             String::new()
@@ -428,12 +442,29 @@ impl Writer {
     /// Conditions that an index may answer.
     fn conditions(&mut self) -> String {
         let count = 1 + self.rng.below(3);
-        let all: Vec<_> = (0..count).map(|_| self.condition()).collect();
+        let mut all: Vec<_> = (0..count).map(|_| self.condition()).collect();
+        if !self.filters.is_empty() && self.rng.percent(25) {
+            let filter = self.rng.index(self.filters.len());
+            all.push(format!("({})", self.filters[filter]));
+        }
+        if self.rng.percent(20) {
+            let (one, two) = (self.condition(), self.condition());
+            let more = match self.rng.below(3) {
+                0 => format!(" OR {} AND {}", self.condition(), self.condition()),
+                1 => format!(" OR {}", self.condition()),
+                _ => String::new(),
+            };
+            all.push(format!("({one} OR {two}{more})"));
+        }
         all.join(" AND ")
     }
 
     fn condition(&mut self) -> String {
         let mut column = self.column();
+        if !self.indexed.is_empty() && self.rng.percent(15) {
+            let expr = self.rng.index(self.indexed.len());
+            column = format!("({})", self.indexed[expr]);
+        }
         if self.rng.percent(12) {
             column += self.one(&[" COLLATE nocase", " COLLATE rtrim", " COLLATE binary"]);
         }
@@ -892,6 +923,28 @@ impl Table {
         Ok((rows, searched))
     }
 
+    /// How we find the rows of a query, and how SQLite does.
+    ///
+    /// # Errors
+    ///
+    /// When either refuses it.
+    pub fn plans(&self, sql: &str) -> Result<(Vec<String>, Vec<String>), String> {
+        let text = |error: otf_sqldb_engine::Error| error.to_string();
+        let parsed = parse(sql, 0, &Options::default()).map_err(|error| error.to_string())?;
+        let parsed = parsed.ok_or("no statement")?;
+        let limits = QueryLimits::default();
+        let resolved = resolve(&parsed, sql, &self.schema, &AllowAll, &limits).map_err(text)?;
+        let program = compile_with(&resolved, &limits, Planner::default()).map_err(text)?;
+        let theirs = (|| {
+            let sql = format!("EXPLAIN QUERY PLAN {sql}");
+            let mut statement = self.connection.prepare(&sql)?;
+            let lines = statement.query_map([], |row| row.get(3))?;
+            lines.collect::<rusqlite::Result<_>>()
+        })();
+        let theirs = theirs.map_err(|error| error.to_string())?;
+        Ok((program.plan().to_vec(), theirs))
+    }
+
     pub(crate) fn their_rows(&self, sql: &str) -> rusqlite::Result<Vec<Row>> {
         self.ran.store(0, Ordering::Relaxed);
         let mut statement = self.connection.prepare(sql)?;
@@ -924,8 +977,30 @@ impl Table {
             summary.given_up += 1;
             return Ok(());
         }
-        for lookups in [true, false] {
-            let ours = self.our_rows(sql, Planner { lookups });
+        // The last has each of what the planner can do by chance.
+        let bits = sql.bytes().fold(7_u32, |bits, byte| {
+            bits.wrapping_mul(31).wrapping_add(byte.into())
+        });
+        let bit = |place: u32| bits >> (place + 8) & 1 == 1;
+        let some = Planner {
+            lookups: true,
+            covering: bit(0),
+            grouping: bit(1),
+            counting: bit(2),
+            expressions: bit(3),
+            either: bit(4),
+            automatic: bit(5),
+        };
+        for (lookups, planner) in [
+            (true, Planner::FULL),
+            (false, Planner::PLAIN),
+            (false, some),
+        ] {
+            // Of the equal values of a group the mix may show another than SQLite.
+            if planner == some && defined == Defined::Order && sql.contains("GROUP BY") {
+                continue;
+            }
+            let ours = self.our_rows(sql, planner);
             if let Err(error) = &ours
                 && matches!(error.kind, ErrorKind::Unsupported(_))
             {
@@ -1041,6 +1116,8 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
     let mut writer = Writer {
         rng: Rng::new(seed),
         columns: Vec::new(),
+        indexed: Vec::new(),
+        filters: Vec::new(),
         indexes: Vec::new(),
         common: Vec::new(),
         unique: String::new(),

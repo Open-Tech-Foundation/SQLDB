@@ -61,6 +61,10 @@ run = "mkdir -p target/bench && python3 -I bench/group_commit.py target/bench"
 [tasks."bench:storage"]
 run = "bench/storage.sh"
 
+# Queries whose speed depends on the planner, beside SQLite, with both plans.
+[tasks."bench:planner"]
+run = "bench/planner.sh"
+
 # The referee: SQLite and the tools that compare other engines with it, in a
 # workspace of its own (docs/TESTING.md). Exit code 1 is a difference found.
 [tasks."referee:lint"]

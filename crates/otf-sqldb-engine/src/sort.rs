@@ -109,6 +109,14 @@ impl PartialEq for RowKey {
 
 impl Eq for RowKey {}
 
+impl RowKey {
+    /// Whether the row starts with these values.
+    pub(crate) fn is<'v>(&self, values: impl Iterator<Item = &'v OwnedValue>) -> bool {
+        let mut pairs = self.row.iter().zip(values).zip(&*self.orders);
+        pairs.all(|((own, value), order)| order.compare(own, value).is_eq())
+    }
+}
+
 /// How much work it is to find a key among so many.
 pub(crate) fn search(key: &[OwnedValue], among: usize) -> usize {
     let rounds = (among.max(1).ilog2() as usize).saturating_add(1);

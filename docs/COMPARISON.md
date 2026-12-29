@@ -19,7 +19,7 @@ was run or read on 2026-12-24; both others move on.
 
 | | SQLite | SQLDB | Turso |
 |---|---|---|---|
-| **SQL Logic Test**, 5,939,879 records | 100 % | 99.9998 % | 99.931 % |
+| **SQL Logic Test**, 5,939,879 records | 100 % | 99.9999 % | 99.931 % |
 | … of which wrong answers | 0 | 0 | 34 |
 | … of which refused | 0 | 10 | 4,062 |
 | **Power cuts**, one at each write | nothing lost | nothing lost in 73,539 | nothing lost in about 19,900 |

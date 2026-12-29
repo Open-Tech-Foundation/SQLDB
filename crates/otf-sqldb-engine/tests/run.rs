@@ -468,7 +468,7 @@ fn a_condition_leads_to_its_rows() {
     ] {
         let sql = format!("SELECT id FROM t WHERE {condition}");
         assert_eq!(
-            program(&database.1, &sql).unwrap().plan(),
+            plan_without_covering(&database.1, &sql),
             [plan],
             "{condition}"
         );
@@ -481,6 +481,171 @@ fn a_condition_leads_to_its_rows() {
     }
 }
 
+/// The plan if an index alone is never enough.
+fn plan_without_covering(schema: &Schema, sql: &str) -> Vec<String> {
+    let covering = false;
+    let planner = Planner {
+        covering,
+        ..Planner::FULL
+    };
+    plan_with(schema, sql, planner)
+}
+
+fn plan_with(schema: &Schema, sql: &str, planner: Planner) -> Vec<String> {
+    let limits = QueryLimits::default();
+    let parsed = parse(sql, 0, &Options::default()).unwrap().unwrap();
+    let resolved = resolve(&parsed, sql, schema, &AllowAll, &limits).unwrap();
+    let program = compile_with(&resolved, &limits, planner).unwrap();
+    program.plan().to_vec()
+}
+
+#[test]
+fn an_index_with_all_that_is_needed_is_read_alone() {
+    let database = indexed(20);
+    for (sql, plan, rows) in [
+        (
+            "SELECT id FROM t WHERE a = 5",
+            "SEARCH t USING COVERING INDEX a (a=?)",
+            &["5"][..],
+        ),
+        // Row 3 has the wrong number in that index, and the table is not asked.
+        (
+            "SELECT id FROM t WHERE c = '3'",
+            "SEARCH t USING COVERING INDEX gone (c=?)",
+            &["-3"],
+        ),
+        (
+            "SELECT b, c, rowid FROM t WHERE b = 1",
+            "SEARCH t USING COVERING INDEX b (b=?)",
+            &["1 3 3", "1 2 2"],
+        ),
+        // This needs the row.
+        (
+            "SELECT b FROM t WHERE a = 5",
+            "SEARCH t USING INDEX a (a=?)",
+            &["2"],
+        ),
+        // What is not in the condition counts too.
+        (
+            "SELECT id FROM t WHERE a = 5 ORDER BY b",
+            "SEARCH t USING INDEX a (a=?)",
+            &["5"],
+        ),
+        (
+            "SELECT count(d) FROM t",
+            "SCAN t USING COVERING INDEX nulls",
+            &["0"],
+        ),
+        (
+            "SELECT count(*) FROM t",
+            "SCAN t USING COVERING INDEX a",
+            &["20"],
+        ),
+        (
+            "SELECT count(*) + 1 FROM t HAVING count(*) > 20",
+            "SCAN t USING COVERING INDEX a",
+            &[],
+        ),
+        (
+            "SELECT count(*) FROM t WHERE a > 5",
+            "SEARCH t USING COVERING INDEX a (a>?)",
+            &["15"],
+        ),
+        (
+            "SELECT count(*), b FROM t NOT INDEXED LIMIT 0",
+            "SCAN t",
+            &[],
+        ),
+    ] {
+        let program = program(&database.1, sql).unwrap();
+        assert_eq!(
+            program.plan().first().map(String::as_str),
+            Some(plan),
+            "{sql}"
+        );
+        assert_eq!(all(&database, sql), rows, "{sql}");
+    }
+}
+
+#[test]
+fn groups_and_rows_that_repeat_are_found_by_an_order() {
+    let database = indexed(40);
+    let by_group = "USE TEMP B-TREE FOR GROUP BY";
+    let by_order = "USE TEMP B-TREE FOR ORDER BY";
+    let by_row = "USE TEMP B-TREE FOR DISTINCT";
+    for (sql, plans) in [
+        ("SELECT b, count(*) FROM t GROUP BY b", &[][..]),
+        ("SELECT b, max(a) FROM t GROUP BY b ORDER BY b LIMIT 3", &[]),
+        (
+            "SELECT b, count(*) FROM t GROUP BY b ORDER BY b DESC",
+            &[by_order],
+        ),
+        (
+            "SELECT b, count(*) FROM t GROUP BY b ORDER BY count(*), b",
+            &[by_order],
+        ),
+        (
+            "SELECT b, c FROM t WHERE b = 3 GROUP BY c COLLATE nocase",
+            &[],
+        ),
+        ("SELECT b + 0, count(*) FROM t GROUP BY b + 0", &[by_group]),
+        // Its order is another collation's.
+        (
+            "SELECT c, count(*) FROM t GROUP BY c COLLATE nocase",
+            &[by_group],
+        ),
+        ("SELECT DISTINCT b FROM t", &[]),
+        ("SELECT DISTINCT b, 1 FROM t", &[]),
+        ("SELECT DISTINCT b FROM t ORDER BY b DESC", &[]),
+        ("SELECT DISTINCT b % 2 FROM t", &[by_row]),
+        // Rows with the same `b` can be apart.
+        ("SELECT DISTINCT b FROM t ORDER BY a", &[by_row]),
+        // Many rows can have no `a`, though it is unique.
+        (
+            "SELECT DISTINCT b FROM t ORDER BY a, b",
+            &[by_order, by_row],
+        ),
+        ("SELECT DISTINCT a, b FROM t ORDER BY a", &[by_row]),
+        (
+            "SELECT DISTINCT b, b FROM t ORDER BY d, b",
+            &[by_order, by_row],
+        ),
+        (
+            "SELECT b, count(*) FROM t GROUP BY b ORDER BY b, count(*) DESC",
+            &[],
+        ),
+    ] {
+        let program = program(&database.1, sql).unwrap();
+        let trees = program.plan().iter().filter(|line| line.starts_with("USE"));
+        assert_eq!(trees.collect::<Vec<_>>(), plans, "{sql}");
+        let mut found = all(&database, sql);
+        let mut plain = all_with(&database, sql, Planner::PLAIN);
+        if !sql.contains("ORDER BY") {
+            found.sort();
+            plain.sort();
+        }
+        assert_eq!(found, plain, "{sql}");
+    }
+}
+
+/// The rows of a query with another planner.
+fn all_with(
+    database: &(Reader<MemoryStorage>, Schema),
+    sql: &str,
+    planner: Planner,
+) -> Vec<String> {
+    let limits = QueryLimits::default();
+    let parsed = parse(sql, 0, &Options::default()).unwrap().unwrap();
+    let resolved = resolve(&parsed, sql, &database.1, &AllowAll, &limits).unwrap();
+    let program = compile_with(&resolved, &limits, planner).unwrap();
+    let mut rows = program.run(&database.0, &[], RunLimits::default(), None);
+    let mut found = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        found.push(row.iter().map(text).collect::<Vec<_>>().join(" "));
+    }
+    found
+}
+
 #[test]
 fn what_no_index_can_answer_reads_all_rows() {
     let (_, schema) = indexed(1);
@@ -488,7 +653,7 @@ fn what_no_index_can_answer_reads_all_rows() {
         "a + 0 = 1",
         "+a = 1",
         "a = b",
-        "a = 1 OR b = 2",
+        "a = 1 OR b + 0 = 2",
         "NOT a = 1",
         "a <> 1",
         "a NOT IN (1, 2)",
@@ -501,8 +666,11 @@ fn what_no_index_can_answer_reads_all_rows() {
         "a = (1 LIKE 2 ESCAPE 'long')",
     ] {
         let sql = format!("SELECT 1 FROM t WHERE {condition}");
-        let program = program(&schema, &sql).unwrap();
-        assert_eq!(program.plan(), ["SCAN t"], "{condition}");
+        assert_eq!(
+            plan_without_covering(&schema, &sql),
+            ["SCAN t"],
+            "{condition}"
+        );
     }
 }
 
@@ -526,13 +694,13 @@ fn a_statement_can_choose_the_index() {
         assert_eq!(all(&database, &sql), ["5"], "{from}");
     }
     let error = program(&database.1, "SELECT 1 FROM t INDEXED BY part").unwrap_err();
-    assert!(error.to_string().contains("a partial index"), "{error}");
+    assert_eq!(error.to_string(), "no query solution");
 }
 
 #[test]
 fn an_entry_without_its_row_is_damage() {
     let database = indexed(5);
-    let query = |c: &str| format!("SELECT id FROM t WHERE c = '{c}'");
+    let query = |c: &str| format!("SELECT a FROM t WHERE c = '{c}'");
     assert_eq!(all(&database, &query("2")), ["2"]);
     let error = run(&database, &query("3"), RunLimits::default()).unwrap_err();
     assert!(matches!(error.kind, ErrorKind::Record(_)), "{error}");
@@ -541,7 +709,7 @@ fn an_entry_without_its_row_is_damage() {
     let sql = query("3");
     let parsed = parse(&sql, 0, &Options::default()).unwrap().unwrap();
     let resolved = resolve(&parsed, &sql, &database.1, &AllowAll, &limits).unwrap();
-    let program = compile_with(&resolved, &limits, Planner { lookups: false }).unwrap();
+    let program = compile_with(&resolved, &limits, Planner::PLAIN).unwrap();
     let mut rows = program.run(&database.0, &[], RunLimits::default(), None);
     let row = rows
         .next()
@@ -684,8 +852,8 @@ fn what_is_sorted_or_grouped_counts_as_memory() {
         ..RunLimits::default()
     };
     for sql in [
-        "SELECT DISTINCT rowid FROM t",
-        "SELECT count(*) FROM t GROUP BY rowid",
+        "SELECT DISTINCT -rowid FROM t",
+        "SELECT count(*) FROM t GROUP BY -rowid",
         "SELECT count(DISTINCT rowid) FROM t",
         "SELECT group_concat(rowid, '------------') FROM t",
         "SELECT group_concat(rowid, '' ORDER BY -rowid) FROM t",
@@ -693,6 +861,13 @@ fn what_is_sorted_or_grouped_counts_as_memory() {
         let error = run(&database, sql, little).unwrap_err();
         assert_eq!(error.to_string(), "over the limit: memory", "{sql}");
         run(&database, sql, RunLimits::default()).unwrap();
+    }
+    // What comes in order needs no more than one row.
+    for sql in [
+        "SELECT DISTINCT rowid FROM t",
+        "SELECT count(*) FROM t GROUP BY rowid",
+    ] {
+        assert_eq!(run(&database, sql, little).unwrap().len(), 20_000, "{sql}");
     }
     // Many groups, one after the other in what they need, are few at once.
     let sql = "SELECT count(*), sum(rowid) FROM t GROUP BY rowid % 10";
@@ -722,8 +897,8 @@ fn a_sort_is_stopped_by_its_steps() {
     for sql in [
         "SELECT rowid FROM t ORDER BY -rowid",
         "SELECT group_concat(rowid ORDER BY -rowid) FROM t",
-        "SELECT DISTINCT rowid FROM t",
-        "SELECT 1 FROM t GROUP BY rowid",
+        "SELECT DISTINCT -rowid FROM t",
+        "SELECT 1 FROM t GROUP BY -rowid",
     ] {
         // Reading the rows alone takes less.
         let limits = RunLimits {

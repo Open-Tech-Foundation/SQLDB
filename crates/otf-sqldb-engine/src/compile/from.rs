@@ -14,14 +14,17 @@ use std::sync::Arc;
 
 use otf_sqldb_syntax::Binary;
 
-use super::{Compiler, Label, Loop, Output, RowsOf, SortKey, Use, count, internal, unsupported};
-use crate::access::{self, Known, ROWS, describe};
+use super::{
+    Compiler, CursorId, Label, Loop, Output, RowsOf, SortKey, Use, count, internal, unsupported,
+};
+use crate::access::{self, Access, Equal, Known, Place, ROW, ROWS, describe};
 use crate::error::Result;
 use crate::json::Json;
 use crate::program::{Instruction, Register};
 use crate::resolved::{Expr, ExprId, Item, Join, QueryId, Select, SourceId, SourceKind};
 use crate::sort::SortOrder;
-use crate::table::TableKind;
+use crate::table::{Indexed, Table, TableKind};
+use crate::value::{OwnedValue, PLAIN};
 
 /// How many rows a listing seems to have.
 const LISTED: u64 = 8;
@@ -179,6 +182,11 @@ struct State {
     sorted: bool,
     /// For a query of the source that depends on rows further out, whether it ran.
     loaded: Vec<(SourceId, Register)>,
+    /// For a table that may get an index of its own, whether that was made, and whether
+    /// it could not be.
+    made: Vec<(SourceId, Register)>,
+    /// How often a loop that starts now may run.
+    times: u64,
 }
 
 /// The loops of a query.
@@ -385,6 +393,8 @@ impl<'a> Compiler<'a> {
             unsorted: false,
             sorted: false,
             loaded: Vec::new(),
+            made: Vec::new(),
+            times: 1,
         };
         for source in &sources {
             if let SourceKind::Query(query) = self.resolved.source(*source).kind
@@ -396,6 +406,15 @@ impl<'a> Compiler<'a> {
                     to: loaded,
                 })?;
                 state.loaded.push((*source, loaded));
+            }
+        }
+        if self.planner.automatic && sources.len() > 1 {
+            for source in &sources {
+                if matches!(self.resolved.source(*source).kind, SourceKind::Table(_)) {
+                    let made = self.take(2)?;
+                    self.emit(Instruction::Integer { value: 0, to: made })?;
+                    state.made.push((*source, made));
+                }
             }
         }
         let mut stores: Vec<(OuterId, Right)> = Vec::new();
@@ -491,6 +510,8 @@ impl<'a> Compiler<'a> {
             unsorted: false,
             sorted: false,
             loaded: state.loaded.clone(),
+            made: state.made.clone(),
+            times: 1,
         };
         let mut none = Output::none(done);
         let inner = Task::Group(outer.right, Rc::new([]));
@@ -724,26 +745,31 @@ impl<'a> Compiler<'a> {
         terms: &[ExprId],
         unbound: &BTreeSet<SourceId>,
     ) -> Result<Vec<Node>> {
-        /// With more items only one start is tried.
+        /// With more items only the cheapest start is tried.
         const STARTS: usize = 8;
         let items = &group.items;
         if group.fixed || !self.planner.lookups || items.len() < 2 {
             return Ok(items.clone());
         }
         let starts = if items.len() > STARTS { 1 } else { items.len() };
-        let mut best: Option<(u64, Vec<Node>)> = None;
+        let mut best: Option<(f64, Vec<Node>)> = None;
         for start in 0..starts {
             let mut unbound = unbound.clone();
             let mut left: Vec<_> = items.iter().copied().enumerate().collect();
             let mut order = Vec::with_capacity(items.len());
-            let (mut total, mut rows) = (0_u64, 1_u64);
+            let (mut total, mut rows) = (0.0_f64, 1.0_f64);
+            let mut times = 1_u64;
             while !left.is_empty() {
                 let mut next = None;
                 for (place, (item, node)) in left.iter().enumerate() {
-                    if order.is_empty() && *item != start || !self.ready(tree, *node, &unbound) {
+                    let other = starts > 1 && order.is_empty() && *item != start;
+                    if other || !self.ready(tree, *node, &unbound) {
                         continue;
                     }
-                    let (cost, found) = self.cost(tree, *node, terms, &unbound)?;
+                    let (each, once, found) = self.cost(tree, *node, terms, &unbound, times)?;
+                    // For each row so far, as in large joins no number can hold what
+                    // all come to.
+                    let cost = rounded(each) + rounded(once) / rows;
                     if next.is_none_or(|(_, least, _)| cost < least) {
                         next = Some((place, cost, found));
                     }
@@ -751,8 +777,9 @@ impl<'a> Compiler<'a> {
                 let Some((place, cost, found)) = next else {
                     break;
                 };
-                total = total.saturating_add(rows.saturating_mul(cost));
-                rows = rows.saturating_mul(found);
+                total += cost * rows;
+                rows *= rounded(found);
+                times = times.saturating_mul(found);
                 let (_, node) = left.remove(place);
                 match node {
                     Node::Source(source) => {
@@ -779,15 +806,17 @@ impl<'a> Compiler<'a> {
         Ok(best.map_or_else(|| items.clone(), |(_, order)| order))
     }
 
-    /// What it costs to find the rows of an item, and how many they may be.
+    /// What it costs to find the rows of an item, what that costs once if it is done
+    /// so many `times`, and how many they may be.
     fn cost(
         &self,
         tree: &Tree,
         node: Node,
         terms: &[ExprId],
         unbound: &BTreeSet<SourceId>,
-    ) -> Result<(u64, u64)> {
-        let whole = (ROWS, ROWS);
+        times: u64,
+    ) -> Result<(u64, u64, u64)> {
+        let whole = (ROWS.saturating_mul(ROW), 0, ROWS);
         let mut terms = terms.to_vec();
         let source = match node {
             Node::Source(source) => source,
@@ -808,22 +837,198 @@ impl<'a> Compiler<'a> {
                 let known = Known {
                     unbound,
                     uses: &|query| self.query_uses(query),
+                    used: &self.used,
                 };
                 let access = access::choose(
-                    self.resolved,
-                    source,
-                    table,
+                    &Place::new(self.resolved, source, table, self.planner),
                     &terms,
                     None,
                     self.planner,
                     &known,
+                    times,
                 )?;
-                Ok((access.cost, access.rows))
+                Ok((access.cost, access.once, access.rows))
             }
-            SourceKind::Query(_) => Ok((ROWS / 256, ROWS / 256)),
-            SourceKind::Listed(..) | SourceKind::Json { .. } => Ok((LISTED, LISTED)),
-            _ => Ok((1, 1)),
+            SourceKind::Query(_) => Ok((ROWS / 256 * ROW, 0, ROWS / 256)),
+            SourceKind::Listed(..) | SourceKind::Json { .. } => Ok((LISTED * ROW, 0, LISTED)),
+            _ => Ok((ROW, 0, 1)),
         }
+    }
+
+    /// Starts a loop over rows whose numbers are put in a set first: those that several
+    /// lookups find, or all, by what the statement looks for. If that takes too much
+    /// memory, it reads all of the table instead.
+    fn gathered(
+        &mut self,
+        id: SourceId,
+        cursor: CursorId,
+        table: &'a Table,
+        access: &Access<'a>,
+        list: u32,
+        state: &mut State,
+    ) -> Result<()> {
+        use Instruction as I;
+        let plain = |collation| SortOrder::plain(collation);
+        let keys = access.made.len();
+        let orders = access
+            .made
+            .iter()
+            .map(|(_, collation, _)| plain(*collation));
+        let orders = orders.chain([plain(PLAIN.collation)]).collect();
+        let width = keys.saturating_add(1);
+        let set = self.set(orders, width)?;
+        // The values that are looked for and the last row that was found.
+        let row = self.take(width)?;
+        let number = row.saturating_add(count(keys)?);
+        let (next, done) = (self.label()?, self.label()?);
+        let (top, all, body) = (self.label()?, self.label()?, self.label()?);
+        let full = self.label()?;
+        let whole;
+        if keys == 0 {
+            whole = self.take(1)?;
+            self.emit(I::Integer {
+                value: 0,
+                to: whole,
+            })?;
+            self.emit(I::Forget { set })?;
+            for side in &access.either {
+                let (next, over) = (self.label()?, self.label()?);
+                let index = side.index.and_then(|place| table.indexes.get(place));
+                let inside = match index {
+                    Some(index) => {
+                        let inside = self.by_key((id, cursor), table, index, side, over, false)?;
+                        let mut parts = index.parts.iter();
+                        let place = parts.position(|part| part.value == Indexed::Rowid);
+                        let place = place.ok_or_else(|| internal("the row of an entry"))?;
+                        self.entry(inside.cursor, count(place)?, number)?;
+                        inside
+                    }
+                    None => {
+                        let inside = self.by_row(cursor, side, over)?;
+                        self.emit(I::Rowid { cursor, to: number })?;
+                        inside
+                    }
+                };
+                self.emit(I::Collect {
+                    set,
+                    first: number,
+                    at: full,
+                })?;
+                self.here(next)?;
+                self.leave(&inside, over)?;
+                self.here(over)?;
+            }
+        } else {
+            let mut made = state.made.iter().filter(|(of, _)| *of == id);
+            let made = made.next().ok_or_else(|| internal("an index to make"))?.1;
+            whole = made.saturating_add(1);
+            let (ready, fill) = (self.label()?, self.label()?);
+            self.emit(I::JumpIf {
+                value: made,
+                at: ready,
+            })?;
+            for (value, to) in [(1, made), (0, whole)] {
+                self.emit(I::Integer { value, to })?;
+            }
+            self.emit(I::Forget { set })?;
+            self.emit(I::First {
+                cursor,
+                back: false,
+                at: ready,
+            })?;
+            self.here(fill)?;
+            for ((column, ..), to) in access.made.iter().zip(row..) {
+                self.column((id, *column), None, to)?;
+            }
+            self.emit(I::Rowid { cursor, to: number })?;
+            self.emit(I::Collect {
+                set,
+                first: row,
+                at: full,
+            })?;
+            self.emit(I::Next {
+                cursor,
+                back: false,
+                at: fill,
+            })?;
+            self.here(ready)?;
+            self.emit(I::JumpIf {
+                value: whole,
+                at: all,
+            })?;
+            for ((_, _, equal), to) in access.made.iter().zip(row..) {
+                match equal {
+                    Equal::One {
+                        value,
+                        affinity,
+                        nulls,
+                    } => {
+                        self.value(*value, to)?;
+                        self.adapt(to, *affinity)?;
+                        if !nulls {
+                            self.emit(I::JumpIfNull {
+                                value: to,
+                                at: done,
+                            })?;
+                        }
+                    }
+                    _ => {
+                        let constant = self.constant(OwnedValue::Null)?;
+                        self.emit(I::Constant { constant, to })?;
+                    }
+                }
+            }
+        }
+        // That is before all numbers.
+        let constant = self.constant(OwnedValue::Null)?;
+        self.emit(I::Constant {
+            constant,
+            to: number,
+        })?;
+        self.emit(I::Jump { at: top })?;
+        self.here(full)?;
+        self.emit(I::Forget { set })?;
+        self.emit(I::Integer {
+            value: 1,
+            to: whole,
+        })?;
+        self.here(all)?;
+        self.emit(I::First {
+            cursor,
+            back: false,
+            at: done,
+        })?;
+        self.emit(I::Jump { at: body })?;
+        self.here(top)?;
+        let more = self.label()?;
+        self.emit(I::JumpIf {
+            value: whole,
+            at: more,
+        })?;
+        self.emit(I::SetSeek {
+            set,
+            first: row,
+            keys: count(keys)?,
+            at: done,
+        })?;
+        self.emit(I::FindRow {
+            cursor,
+            value: number,
+            later: true,
+        })?;
+        self.emit(I::Jump { at: body })?;
+        self.here(more)?;
+        self.emit(I::Next {
+            cursor,
+            back: false,
+            at: body,
+        })?;
+        self.emit(I::Jump { at: done })?;
+        self.here(body)?;
+        self.emit(I::Clear { list })?;
+        state.closes.push(Close::Again { top, next, done });
+        state.fail = next;
+        Ok(())
     }
 
     /// Whether what a table function is given is known by now.
@@ -857,31 +1062,40 @@ impl<'a> Compiler<'a> {
                 let known = Known {
                     unbound: &state.unbound,
                     uses: &|query| self.query_uses(query),
+                    used: &self.used,
                 };
+                let place = Place::new(resolved, id, table, self.planner);
                 let order = if unsorted && !wanted.is_empty() {
-                    access::wanted(resolved, id, table, wanted, &known)
+                    access::wanted(&place, wanted, out.together, &known)
                 } else {
                     None
                 };
                 let access = access::choose(
-                    resolved,
-                    id,
-                    table,
+                    &place,
                     terms,
                     order.as_deref(),
                     self.planner,
                     &known,
+                    if state.made.iter().any(|(of, _)| *of == id) {
+                        state.times
+                    } else {
+                        1
+                    },
                 )?;
-                self.program.plan.push(describe(table, &access));
+                state.times = state.times.saturating_mul(access.rows);
+                self.program.plan.extend(describe(table, &access));
                 state.sorted = unsorted && access.sorted;
                 if unsorted && !access.sorted {
                     self.sorter(out)?;
                 }
                 let (cursor, list) = self.open_table(id)?;
                 let index = access.index.and_then(|place| table.indexes.get(place));
+                if !access.either.is_empty() || !access.made.is_empty() {
+                    return self.gathered(id, cursor, table, &access, list, state);
+                }
                 let (next, done) = (self.label()?, self.label()?);
                 let inside = match index {
-                    Some(index) => self.by_key(cursor, table, index, &access, done)?,
+                    Some(index) => self.by_key((id, cursor), table, index, &access, done, true)?,
                     None => self.by_row(cursor, &access, done)?,
                 };
                 self.emit(Instruction::Clear { list })?;
@@ -1036,10 +1250,25 @@ impl<'a> Compiler<'a> {
                 self.emit(Instruction::Clear { list })?;
                 continue;
             }
-            let (table, list) = match self.rows_of(*source, None)?.2 {
-                RowsOf::Table(stored) => (Some((stored.cursor, stored.table)), stored.list),
-                RowsOf::Registers { list, .. } => (None, *list),
+            let (table, index, list) = match self.rows_of(*source, None)?.2 {
+                RowsOf::Table(stored) => {
+                    let index = stored
+                        .index
+                        .as_ref()
+                        .map(|index| (index.cursor, index.root));
+                    (Some((stored.cursor, stored.table)), index, stored.list)
+                }
+                RowsOf::Registers { list, .. } => (None, None, *list),
             };
+            if let Some((cursor, root)) = index {
+                let keyed = true;
+                self.emit(Instruction::Open {
+                    cursor,
+                    root,
+                    keyed,
+                })?;
+                self.emit(Instruction::NullRow { cursor })?;
+            }
             if let Some((cursor, table)) = table {
                 // The loops around it may never have come to where it is opened.
                 self.open_cursor(cursor, table)?;
@@ -1126,4 +1355,9 @@ impl<'a> Compiler<'a> {
         }
         Ok(())
     }
+}
+
+/// A cost, for calculations that need no exact one.
+fn rounded(cost: u64) -> f64 {
+    u32::try_from(cost).unwrap_or(u32::MAX).into()
 }

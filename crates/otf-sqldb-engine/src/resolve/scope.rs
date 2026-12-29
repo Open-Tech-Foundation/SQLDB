@@ -729,6 +729,7 @@ impl<'a> Resolver<'a> {
                 self.check(context, Action::ReadColumn { table, column })?;
             }
             if let Some(place) = place
+                && !context.still
                 && let Some(table) = names.as_ref().and_then(SourceNames::table)
                 && let Some(table) = self.schema.table(&table.name)
             {

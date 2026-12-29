@@ -17,7 +17,7 @@ use crate::resolved::{
     Expr, ExprId, FiredId, IndexExprs, Resolved, SourceId, TableExprs, ValueExprs,
 };
 use crate::schema::Trigger;
-use crate::table::{Definition, Indexed, Table, folded};
+use crate::table::{Definition, Index, IndexPart, Indexed, Table, folded};
 
 /// Something of the schema that is still to be resolved.
 #[derive(Clone, Copy)]
@@ -32,6 +32,8 @@ pub(super) enum Job<'a> {
     },
     /// The indexes of a table.
     Indexes(&'a Arc<Table>),
+    /// The expressions of its indexes, to see which can find rows.
+    Lookups(&'a Arc<Table>),
     /// Its defaults and checks.
     Values(&'a Arc<Table>),
 }
@@ -49,6 +51,7 @@ impl<'a> Resolver<'a> {
     /// Notes that a statement writes to a table, and whether it gives values.
     pub(super) fn writes_to(&self, table: &'a Arc<Table>, values: bool) -> Result<()> {
         self.add_job((folded(&table.name), 0, true), Job::Indexes(table));
+        self.searches(table);
         if values {
             self.add_job((folded(&table.name), 1, true), Job::Values(table));
             for column in 0..table.columns.len() {
@@ -69,6 +72,16 @@ impl<'a> Resolver<'a> {
                 quiet,
             };
             self.add_job(key, job);
+        }
+    }
+
+    /// Notes that rows of a table are looked for.
+    pub(super) fn searches(&self, table: &'a Arc<Table>) {
+        let is_expr = |part: &IndexPart| matches!(part.value, Indexed::Expr(_));
+        let mut indexes = table.indexes.iter();
+        if indexes.any(|index| index.filter.is_some() || index.parts.iter().any(is_expr)) {
+            let key = (folded(&table.name), usize::MAX, true);
+            self.add_job(key, Job::Lookups(table));
         }
     }
 
@@ -101,6 +114,7 @@ impl<'a> Resolver<'a> {
             or: None,
             quiet: false,
             strict: false,
+            still: false,
             rule: Rule::Free,
         }
     }
@@ -140,6 +154,7 @@ impl<'a> Resolver<'a> {
             row,
             generated: vec![None; table.columns.len()],
             indexes: None,
+            lookups: Vec::new(),
             values: None,
         });
         state.tables.insert(name, known);
@@ -178,6 +193,16 @@ impl<'a> Resolver<'a> {
                 Ok(())
             }
             Job::Indexes(table) => self.indexes(table).await,
+            Job::Lookups(table) => {
+                let known = self.known(table)?;
+                let mut lookups = Vec::with_capacity(table.indexes.len());
+                for index in &table.indexes {
+                    // One that makes no sense is of no use, and no reason to fail.
+                    lookups.push(self.lookup(known, table, index).await.ok());
+                }
+                self.change(known, |table| table.lookups = lookups);
+                Ok(())
+            }
             Job::Values(table) => {
                 let known = self.known(table)?;
                 let context = self.own(table, None, Rule::Default);
@@ -199,6 +224,37 @@ impl<'a> Resolver<'a> {
                 Ok(())
             }
         }
+    }
+
+    async fn lookup(
+        &self,
+        known: Known,
+        table: &'a Arc<Table>,
+        index: &'a Index,
+    ) -> Result<IndexExprs> {
+        let own = Context {
+            still: true,
+            ..self.own(table, Some(known.scope), Rule::Index)
+        };
+        let of = |rule| match &index.definition {
+            Some(definition) => Context {
+                tree: definition.tree(),
+                sql: &definition.sql,
+                rule,
+                ..own
+            },
+            None => own,
+        };
+        let mut parts = Vec::with_capacity(index.parts.len());
+        for part in &index.parts {
+            parts.push(match part.value {
+                Indexed::Column(column) => self.push(Expr::Column(known.row, column))?,
+                Indexed::Rowid => self.push(Expr::Rowid(known.row))?,
+                Indexed::Expr(expr) => self.scalar(of(Rule::Index), expr).await?,
+            });
+        }
+        let filter = self.maybe(of(Rule::Filter), index.filter).await?;
+        Ok(IndexExprs { parts, filter })
     }
 
     async fn indexes(&self, table: &'a Arc<Table>) -> Result<()> {

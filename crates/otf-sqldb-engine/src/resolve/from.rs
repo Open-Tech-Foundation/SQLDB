@@ -719,6 +719,7 @@ impl<'a> Resolver<'a> {
                 indexed,
             };
             self.meet(table);
+            self.searches(table);
             let own = super::Meaning::Table(folded(&table.name));
             self.note_name(context, &name.name, own);
             return self.push_source(source, SourceNames::Table(Arc::clone(table)));

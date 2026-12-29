@@ -92,7 +92,9 @@ and every case in RESEARCH §1.1 is an ordinary error.
 - [ ] Writing to views, generated columns
 - [ ] `VACUUM`, `ANALYZE`
 - [x] The rest of JSON
-- [ ] The full planner, each rewrite with a switch for tests
+- [x] Planner: covering, partial and expression indexes, `OR` over several, an index
+  made for a join, groups in the order of an index, each with a switch for tests
+- [ ] The rest of the planner: `sqlite_stat1`, flattening, `LIKE` prefixes, unused joins
 
 *Done when:* the Drizzle, Prisma and Kysely suites pass, and at least 99% of the
 applicable SQL Logic Test queries match.

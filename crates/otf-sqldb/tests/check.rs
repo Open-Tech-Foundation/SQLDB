@@ -355,6 +355,20 @@ fn keys_without_a_parent() {
 }
 
 #[test]
+fn keys_are_checked_in_the_rows_and_not_in_an_index() {
+    let place = changed(
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE t (id INTEGER PRIMARY KEY, a, b REFERENCES gone);
+         CREATE INDEX i ON t (a);
+         INSERT INTO t VALUES (1, NULL, 5), (2, 6, NULL)",
+        |changes| redefine(changes, "i", "CREATE INDEX i ON t (b)"),
+    );
+    let db = open(&place);
+    let found = rows(&mut db.connect(), "PRAGMA foreign_key_check");
+    assert_eq!(found, "t 1 gone 0");
+}
+
+#[test]
 fn a_damaged_file_is_no_error() {
     let script = "CREATE TABLE t (a); CREATE INDEX i ON t (a); CREATE TABLE u (a NOT NULL);
         INSERT INTO t VALUES (1), (2); INSERT INTO u VALUES (1)";

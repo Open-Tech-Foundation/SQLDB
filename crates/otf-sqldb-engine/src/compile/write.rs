@@ -1144,6 +1144,7 @@ impl<'a> Compiler<'a> {
                 places: target.places.clone(),
                 values: vec![None; target.places.len()],
                 list,
+                index: None,
             };
             env.stored.insert(*source, RowsOf::Table(stored));
         }
@@ -1162,9 +1163,17 @@ impl<'a> Compiler<'a> {
         let key = self.row_key(target, row)?;
         self.emit(match (key, at) {
             (Some(key), Some(at)) => I::LocateKey { cursor, key, at },
-            (Some(key), None) => I::Find { cursor, key },
+            (Some(key), None) => I::Find {
+                cursor,
+                key,
+                later: false,
+            },
             (None, Some(at)) => I::Locate { cursor, value, at },
-            (None, None) => I::FindRow { cursor, value },
+            (None, None) => I::FindRow {
+                cursor,
+                value,
+                later: false,
+            },
         })
     }
 

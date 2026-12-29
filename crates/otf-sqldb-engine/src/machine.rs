@@ -158,6 +158,8 @@ struct Scan {
     loaded: bool,
     /// Whether it stands for a row of `NULL`s.
     null: bool,
+    /// How to get to the row it is to be on, if it did not go there yet.
+    later: Option<Instruction>,
 }
 
 /// Rows kept to be gone through several times.
@@ -695,6 +697,7 @@ impl<B: Base> Rows<'_, B> {
         let scan = self.scan(cursor)?;
         scan.loaded = false;
         scan.null = false;
+        scan.later = None;
         self.on(cursor, act)
     }
 
@@ -936,6 +939,7 @@ impl<B: Base> Rows<'_, B> {
                     places: Places::default(),
                     loaded: false,
                     null: false,
+                    later: None,
                 });
                 Ok(())
             }
@@ -978,6 +982,7 @@ impl<B: Base> Rows<'_, B> {
                 if self.scan(cursor)?.null {
                     return self.give(to, OwnedValue::Null);
                 }
+                self.arrive(cursor)?;
                 self.load(cursor)?;
                 let scan = self.scan(cursor)?;
                 let value = scan.places.value(&scan.record, place as usize);
@@ -995,6 +1000,7 @@ impl<B: Base> Rows<'_, B> {
                 if self.scan(cursor)?.null {
                     return self.give(to, OwnedValue::Null);
                 }
+                self.arrive(cursor)?;
                 let number = self.on(cursor, |cursor| cursor.rowid())?;
                 let number = number.ok_or_else(|| internal("a row without a number"))?;
                 self.give(to, OwnedValue::Integer(number))
@@ -1025,8 +1031,11 @@ impl<B: Base> Rows<'_, B> {
             | I::SortAdd { .. }
             | I::SortEnd { .. }
             | I::SortNext { .. }
-            | I::Seen { .. } => self.order(instruction),
+            | I::Seen { .. }
+            | I::Repeats { .. } => self.order(instruction),
+            I::CountRows { cursor, to } => self.count_rows(cursor, to),
             I::Group { .. }
+            | I::SameGroup { .. }
             | I::Step { .. }
             | I::UnlessKept { .. }
             | I::Keep { .. }
@@ -1037,6 +1046,8 @@ impl<B: Base> Rows<'_, B> {
             | I::SetMove { .. }
             | I::SetNext { .. }
             | I::SetItem { .. }
+            | I::Collect { .. }
+            | I::SetSeek { .. }
             | I::Member { .. } => self.set_of_rows(instruction),
             I::ForgetGroups { grouping } => {
                 let place = self.groups.get_mut(grouping as usize);
@@ -1065,7 +1076,9 @@ impl<B: Base> Rows<'_, B> {
             | I::Unmark { .. }
             | I::IfMarked { .. } => self.store(instruction),
             I::NullRow { cursor } => {
-                self.scan(cursor)?.null = true;
+                let scan = self.scan(cursor)?;
+                scan.null = true;
+                scan.later = None;
                 Ok(())
             }
             I::IfNullRow { cursor, at } => {
@@ -1138,7 +1151,14 @@ impl<B: Base> Rows<'_, B> {
                 self.jump_if(past, at);
                 Ok(())
             }
-            I::FindRow { cursor, value } => {
+            I::FindRow {
+                cursor,
+                value,
+                later,
+            } => {
+                if later {
+                    return self.postpone(cursor, instruction);
+                }
                 let OwnedValue::Integer(number) = *self.get(value)? else {
                     return Err(lost());
                 };
@@ -1182,7 +1202,10 @@ impl<B: Base> Rows<'_, B> {
                 self.jump_if(past || (equal && order.is_eq()), at);
                 Ok(())
             }
-            I::Find { cursor, key } => {
+            I::Find { cursor, key, later } => {
+                if later {
+                    return self.postpone(cursor, instruction);
+                }
                 if self.seek(cursor, key, false)? {
                     Ok(())
                 } else {
@@ -1280,12 +1303,22 @@ impl<B: Base> Rows<'_, B> {
         | I::SortEnd { sorter }
         | I::SortNext { sorter, .. }) = instruction
         else {
-            let I::Seen { set, first, at } = instruction else {
+            let (I::Seen { set, first, at } | I::Repeats { set, first, at }) = instruction else {
                 return Err(internal("a way to order rows"));
             };
             let orders = program.sets.get(set as usize);
             let of = orders.ok_or_else(|| internal("a set"))?;
             let orders = Arc::clone(&of.orders);
+            if matches!(instruction, I::Repeats { .. }) {
+                let last = self.sets.get(set as usize).and_then(Seen::first);
+                if last.is_some_and(|last| last.is(self.values(first))) {
+                    self.at = at;
+                    return Ok(());
+                }
+                let old = self.sets.get_mut(set as usize).map(std::mem::take);
+                let old = old.iter().flatten().map(|key| size(&key.row)).sum();
+                self.holds(old, 0)?;
+            }
             let row = self.row(first, of.width as usize)?;
             let count = self.sets.get(set as usize).map_or(0, Seen::len);
             self.spend(search(&row, count))?;
@@ -1347,6 +1380,8 @@ impl<B: Base> Rows<'_, B> {
         | I::SetMove { set, .. }
         | I::SetNext { set, .. }
         | I::SetItem { set, .. }
+        | I::Collect { set, .. }
+        | I::SetSeek { set, .. }
         | I::Member { set, .. }) = instruction
         else {
             return Err(internal("a step with a set"));
@@ -1365,6 +1400,8 @@ impl<B: Base> Rows<'_, B> {
             I::SetAdd { first, .. }
             | I::SetRemove { first, .. }
             | I::SetMove { first, .. }
+            | I::Collect { first, .. }
+            | I::SetSeek { first, .. }
             | I::Member { first, .. } => self.row(first, width)?,
             I::SetItem { last, .. } => self.row(last, width)?,
             _ => Kept::default(),
@@ -1383,6 +1420,35 @@ impl<B: Base> Rows<'_, B> {
                 let taken = size(&row);
                 let old = own.replace(key(row)).map_or(0, |old| size(&old.row));
                 self.holds(old, taken)
+            }
+            I::Collect { at, .. } => {
+                let taken = size(&row);
+                // Something is left for the rest of the statement.
+                let held = self.memory.saturating_add(self.noted);
+                if held.saturating_add(taken) > self.limits.memory / 2 {
+                    self.at = at;
+                    return Ok(());
+                }
+                let old = own.replace(key(row)).map_or(0, |old| size(&old.row));
+                self.holds(old, taken)
+            }
+            I::SetSeek {
+                first, keys, at, ..
+            } => {
+                let to = first.saturating_add(keys);
+                let keys = keys as usize;
+                let last = (Bound::Excluded(key(row.clone())), Bound::Unbounded);
+                let next = own.range(last).next().filter(|next| {
+                    let mut pairs = next.row.iter().zip(&row).zip(&*of.orders).take(keys);
+                    pairs.all(|((one, two), order)| order.compare(one, two).is_eq())
+                });
+                match next.and_then(|next| next.row.get(keys)).cloned() {
+                    Some(value) => self.give(to, value),
+                    None => {
+                        self.at = at;
+                        Ok(())
+                    }
+                }
             }
             I::SetRemove { .. } => match own.take(&key(row)) {
                 Some(old) => self.holds(size(&old.row), 0),
@@ -1630,6 +1696,7 @@ impl<B: Base> Rows<'_, B> {
     fn group(&mut self, instruction: Instruction) -> Result<()> {
         use Instruction as I;
         let (I::Group { grouping, .. }
+        | I::SameGroup { grouping, .. }
         | I::Step { grouping, .. }
         | I::UnlessKept { grouping, .. }
         | I::Keep { grouping, .. }
@@ -1645,6 +1712,11 @@ impl<B: Base> Rows<'_, B> {
         let mut own = std::mem::take(place.ok_or_else(|| internal("groups"))?);
         let before = own.held();
         match instruction {
+            I::SameGroup { first, at, .. } => {
+                let same = own.is_empty() || own.stays(self.values(first));
+                self.jump_if(same, at);
+            }
+            I::Group { first, .. } if own.stays(self.values(first)) => {}
             I::Group { first, .. } => {
                 let row = self.row(first, of.keys.len())?;
                 own.enter(of, row, |bytes| self.spend(bytes))?;
@@ -1653,6 +1725,20 @@ impl<B: Base> Rows<'_, B> {
                 aggregate, first, ..
             } => {
                 let aggregate = aggregate as usize;
+                let slot = self.registers.get(first as usize);
+                let slot = slot.filter(|_| {
+                    of.aggregates
+                        .get(aggregate)
+                        .is_some_and(|of| of.arguments > 0)
+                });
+                if !slot.is_some_and(|slot| slot.json) {
+                    let value = slot.map(|slot| &slot.value);
+                    let bytes = value.map_or(0, OwnedValue::size);
+                    if own.step_plain(of, aggregate, value, longest)? {
+                        self.finish_group(grouping, own, before)?;
+                        return self.spend(bytes);
+                    }
+                }
                 let width = of.aggregates.get(aggregate).map_or(0, |of| of.width());
                 let row = self.marked_row(first, width)?;
                 if !own.step(of, aggregate, &row, longest, |bytes| self.spend(bytes))? {
@@ -1674,11 +1760,37 @@ impl<B: Base> Rows<'_, B> {
             }
             _ => return Err(internal("a step with groups")),
         }
+        self.finish_group(grouping, own, before)
+    }
+
+    /// Puts groups back that were taken out, and held so much before.
+    fn finish_group(&mut self, grouping: u32, own: Groups, before: usize) -> Result<()> {
         let after = own.held();
         if let Some(place) = self.groups.get_mut(grouping as usize) {
             *place = own;
         }
         self.holds(before, after)
+    }
+
+    /// Counts the entries of a tree by its pages.
+    fn count_rows(&mut self, cursor: u32, to: Register) -> Result<()> {
+        self.go(cursor, |cursor| cursor.first())?;
+        let mut count = 0_u64;
+        loop {
+            let more = self.on(cursor, |cursor| cursor.pass_page())?;
+            if more == 0 {
+                let count = i64::try_from(count).unwrap_or(i64::MAX);
+                return self.give(to, OwnedValue::Integer(count));
+            }
+            count = count.saturating_add(more);
+            self.spend(usize::try_from(more).unwrap_or(usize::MAX))?;
+        }
+    }
+
+    /// The values from a register on.
+    fn values(&self, first: Register) -> impl Iterator<Item = &OwnedValue> {
+        let slots = self.registers.get(first as usize..).unwrap_or_default();
+        slots.iter().map(|slot| &slot.value)
     }
 
     fn integer(&self, register: Register) -> Result<i64> {
@@ -1696,6 +1808,7 @@ impl<B: Base> Rows<'_, B> {
         let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
         scan.loaded = false;
         scan.null = false;
+        scan.later = None;
         scan.on(self.base.source(), |cursor| {
             if after {
                 cursor.seek_after(&key)?;
@@ -1750,28 +1863,45 @@ impl<B: Base> Rows<'_, B> {
         }
     }
 
+    /// Notes how to get to a row, for when it is needed.
+    fn postpone(&mut self, cursor: u32, way: Instruction) -> Result<()> {
+        let scan = self.scan(cursor)?;
+        scan.loaded = false;
+        scan.null = false;
+        scan.later = Some(way);
+        Ok(())
+    }
+
+    /// Goes to the row that a cursor is to be on, if it did not yet.
+    fn arrive(&mut self, cursor: u32) -> Result<()> {
+        use Instruction as I;
+        let later = false;
+        match self.scan(cursor)?.later.take() {
+            Some(I::FindRow { cursor, value, .. }) => self.look_up(I::FindRow {
+                cursor,
+                value,
+                later,
+            }),
+            Some(I::Find { cursor, key, .. }) => self.look_up(I::Find { cursor, key, later }),
+            _ => Ok(()),
+        }
+    }
+
     /// Reads the record of the current row, once.
     fn load(&mut self, cursor: u32) -> Result<()> {
         let most = self.limits.length;
         if self.scan(cursor)?.loaded {
             return Ok(());
         }
-        let size = self.on(cursor, |cursor| cursor.record_size())? as usize;
-        if size > most {
-            return Err(ErrorKind::Limit("the bytes of a row").into());
-        }
         let scan = self.scans.get_mut(cursor as usize).and_then(Option::as_mut);
         let scan = scan.ok_or_else(|| internal("a cursor that is not open"))?;
         let mut record = std::mem::take(&mut scan.record);
-        record.clear();
-        let found = scan.on(self.base.source(), |cursor| {
-            Ok(cursor.record()?.is_some_and(|bytes| {
-                record.extend_from_slice(&bytes);
-                true
-            }))
+        let size = scan.on(self.base.source(), |cursor| {
+            cursor.read_record(&mut record, most)
         })?;
-        if !found {
-            return Err(internal("no row"));
+        let size = size.ok_or_else(|| internal("no row"))? as usize;
+        if size > most {
+            return Err(ErrorKind::Limit("the bytes of a row").into());
         }
         scan.record = record;
         let started = scan.places.start(&scan.record);

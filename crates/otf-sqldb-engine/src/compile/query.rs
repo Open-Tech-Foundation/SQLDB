@@ -5,11 +5,14 @@ use std::rc::Rc;
 use otf_sqldb_syntax::{Binary, Compound};
 
 use super::{Compiler, Label, Output, Routine, Sink, SortKey, Use, count, internal, unsupported};
+use crate::access;
 use crate::affinity::Affinity;
 use crate::aggregate::{Aggregate, Function, Grouping};
 use crate::error::Result;
 use crate::program::{Instruction, Register, SetOf};
-use crate::resolved::{Expr, ExprId, Key, Part, Query, QueryId, Select, SourceId};
+use crate::resolved::{
+    Expr, ExprId, Item, Key, Part, Query, QueryId, Select, SourceId, SourceKind,
+};
 use crate::sort::{SortOrder, Sorting};
 use crate::value::PLAIN;
 
@@ -228,7 +231,8 @@ impl<'a> Compiler<'a> {
         // Whether an index can give the order is known only once the table is opened.
         let keys = |(key, _): &(SortKey, _)| matches!(key, SortKey::Expr(_));
         let single = match &query.parts[..] {
-            [(_, Part::Select(select))] => !select.grouped && out.order_by.iter().all(keys),
+            [(_, Part::Select(select))] if select.grouped => self.in_order(select, &out)?,
+            [(_, Part::Select(_))] => out.order_by.iter().all(keys),
             _ => false,
         };
         if !single {
@@ -487,10 +491,19 @@ impl<'a> Compiler<'a> {
             }
         }
         if let Some(set) = out.set {
-            self.emit(Instruction::Seen {
-                set,
-                first: out.first,
-                at: next,
+            let first = out.first;
+            self.emit(if out.adjacent {
+                Instruction::Repeats {
+                    set,
+                    first,
+                    at: next,
+                }
+            } else {
+                Instruction::Seen {
+                    set,
+                    first,
+                    at: next,
+                }
             })?;
         }
         if early {
@@ -637,10 +650,19 @@ impl<'a> Compiler<'a> {
             return Err(unsupported("window functions, for now"));
         }
         out.set = None;
+        out.adjacent = false;
+        out.together = false;
+        let mut distinct = Vec::new();
         if select.distinct {
             let orders = select.columns.iter();
             let orders = orders.map(|column| Ok(SortOrder::plain(self.own_collation(*column)?)));
             let orders = orders.collect::<Result<Vec<_>>>()?;
+            let own = select.columns.iter().copied().zip(orders.iter().copied());
+            // What is the same in all rows makes no difference.
+            distinct.extend(own.filter(|(expr, _)| {
+                let expr = self.resolved.expr(*expr);
+                !matches!(expr, Expr::Literal(_) | Expr::Parameter(_))
+            }));
             let set = self.set(orders, select.columns.len())?;
             self.emit(Instruction::Forget { set })?;
             out.set = Some(set);
@@ -657,15 +679,121 @@ impl<'a> Compiler<'a> {
                     wanted.push((*expr, *order));
                 }
             }
+            if !self.planner.grouping {
+                distinct.clear();
+            } else if out.order_by.is_empty() {
+                wanted.clone_from(&distinct);
+                out.together = true;
+            }
             let done = self.label()?;
             let opened = self.open(select, &wanted, out, done)?;
-            self.plan_distinct(select);
+            let alike = |(one, own): &(ExprId, SortOrder), (two, order): &(ExprId, SortOrder)| {
+                self.same_column(*one, *two) && own.collation == order.collation
+            };
+            // Equal rows follow each other if the order is by just these columns.
+            out.adjacent = opened.sorted
+                && !distinct.is_empty()
+                && wanted.len() <= distinct.len()
+                && (distinct.iter()).all(|own| wanted.iter().any(|key| alike(own, key)))
+                && (wanted.iter()).all(|key| distinct.iter().any(|own| alike(own, key)));
+            if !out.adjacent {
+                self.plan_distinct(select);
+            }
             self.row(&select.columns, out, opened.next)?;
             self.end(opened)?;
             self.here(done)?;
         }
         self.env = outside;
         Ok(())
+    }
+
+    /// Whether two expressions are the same column.
+    fn same_column(&self, one: ExprId, two: ExprId) -> bool {
+        let (one, two) = (self.resolved.expr(one), self.resolved.expr(two));
+        matches!(one, Expr::Column(..) | Expr::Rowid(_)) && one == two
+    }
+
+    /// Whether the groups of a query come in the order it wants, as they are sorted by
+    /// their keys.
+    fn in_order(&self, select: &Select, out: &Output) -> Result<bool> {
+        if !self.planner.grouping {
+            return Ok(false);
+        }
+        // Behind all the keys nothing can matter, as no two groups have the same.
+        for ((key, order), group) in out.order_by.iter().zip(&select.group_by) {
+            let expr = match key {
+                SortKey::Expr(expr) => Some(*expr),
+                SortKey::Column(column) => select.columns.get(*column).copied(),
+            };
+            let plain = SortOrder::plain(self.own_collation(*group)?);
+            if *order != plain || !expr.is_some_and(|expr| self.same_column(expr, *group)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `count(*)` of all rows of a table, which needs none of them. Returns whether the
+    /// query is just that.
+    fn count_all(&mut self, select: &'a Select, out: &mut Output) -> Result<bool> {
+        let resolved = self.resolved;
+        let whole = |expr: &ExprId| match resolved.expr(*expr) {
+            Expr::Aggregate(call) => {
+                call.function.name == "count" && call.arguments.is_empty() && call.filter.is_none()
+            }
+            _ => false,
+        };
+        let [join] = &select.from[..] else {
+            return Ok(false);
+        };
+        let Item::Source(id) = join.item else {
+            return Ok(false);
+        };
+        let source = resolved.source(id);
+        let SourceKind::Table(table) = &source.kind else {
+            return Ok(false);
+        };
+        let sources = std::collections::BTreeSet::from([id]);
+        let fits = self.planner.counting
+            && !matches!(table.kind, crate::table::TableKind::Virtual { .. })
+            && source.indexed.is_none()
+            && select.group_by.is_empty()
+            && select.filter.is_none()
+            && join.on.is_empty()
+            && !select.aggregates.is_empty()
+            && select.aggregates.iter().all(whole)
+            && self.columns_of_groups(select, &sources, out).is_empty();
+        if !fits {
+            return Ok(false);
+        }
+        let index = access::smallest(table).and_then(|place| table.indexes.get(place));
+        let cursor = self.program.cursors;
+        self.program.cursors = cursor.saturating_add(1);
+        let mut plan = format!("SCAN {}", table.name);
+        match index.and_then(|index| Some((index, index.root?))) {
+            Some((index, root)) => {
+                plan += &format!(" USING COVERING INDEX {}", index.name);
+                let keyed = true;
+                self.emit(Instruction::Open {
+                    cursor,
+                    root,
+                    keyed,
+                })?;
+            }
+            None => self.open_cursor(cursor, table)?,
+        }
+        self.program.plan.push(plan);
+        self.plan_distinct(select);
+        let to = self.take(1)?;
+        self.emit(Instruction::CountRows { cursor, to })?;
+        self.nest();
+        let calls = select.aggregates.iter();
+        self.env_mut()?.ready.extend(calls.map(|call| (*call, to)));
+        let end = self.label()?;
+        self.filter(select.having, end)?;
+        self.row(&select.columns, out, end)?;
+        self.here(end)?;
+        Ok(true)
     }
 
     fn plan_distinct(&mut self, select: &Select) {
@@ -691,6 +819,9 @@ impl<'a> Compiler<'a> {
 
     /// `GROUP BY`, or aggregates without it.
     fn grouped(&mut self, select: &'a Select, out: &mut Output) -> Result<()> {
+        if self.count_all(select, out)? {
+            return Ok(());
+        }
         let resolved = self.resolved;
         let grouping = count(self.program.groupings.len())?;
         let keys = select.group_by.iter();
@@ -750,8 +881,13 @@ impl<'a> Compiler<'a> {
             }
             _ => None,
         };
-        let key = self.take(keys.len())?;
         let by_group = !keys.is_empty();
+        let mut wanted: Vec<_> = wanted.into_iter().collect();
+        if by_group && self.planner.grouping {
+            let exprs = select.group_by.iter().copied();
+            wanted = exprs.zip(keys.iter().copied()).collect();
+        }
+        let key = self.take(keys.len())?;
         self.program.groupings.push(Grouping {
             keys: keys.into(),
             aggregates,
@@ -760,13 +896,17 @@ impl<'a> Compiler<'a> {
         self.emit(Instruction::ForgetGroups { grouping })?;
         let done = self.label()?;
         let mut none = Output::none(done);
-        let opened = self.open(select, wanted.as_slice(), &mut none, done)?;
-        let first_only = opened.sorted && wanted.is_some();
+        // If the groups are sorted again, or need no order, any that keeps them is good.
+        none.together = by_group && (out.order_by.is_empty() || out.sorter.is_some());
+        let opened = self.open(select, &wanted, &mut none, done)?;
+        let sorted = opened.sorted && !wanted.is_empty();
+        // Then a group is over when another starts.
+        let (first_only, one_by_one) = (sorted && !by_group, sorted && by_group);
         let kept = self.columns_of_groups(select, &opened.sources, out);
         if let Some(own) = self.program.groupings.get_mut(grouping as usize) {
             own.kept = count(kept.len())?;
         }
-        if by_group {
+        if by_group && !one_by_one {
             self.program
                 .plan
                 .push("USE TEMP B-TREE FOR GROUP BY".to_owned());
@@ -775,11 +915,24 @@ impl<'a> Compiler<'a> {
         for (expr, to) in select.group_by.iter().zip(key..) {
             self.value(*expr, to)?;
         }
+        let before = self.next;
+        if one_by_one {
+            let same = self.label()?;
+            self.emit(Instruction::SameGroup {
+                grouping,
+                first: key,
+                at: same,
+            })?;
+            let env = self.env;
+            self.groups(select, grouping, &kept, out)?;
+            self.env = env;
+            self.next = before;
+            self.here(same)?;
+        }
         self.emit(Instruction::Group {
             first: key,
             grouping,
         })?;
-        let before = self.next;
         let mut seen = None;
         for (call, aggregate) in calls.iter().zip(0..) {
             let skip = self.label()?;
@@ -837,13 +990,24 @@ impl<'a> Compiler<'a> {
                 grouping,
             })?;
         }
-        // Then a row for each group.
-        let first = self.take(calls.len().saturating_add(kept.len()))?;
+        self.groups(select, grouping, &kept, out)
+    }
+
+    /// Gives a row for each group there is.
+    fn groups(
+        &mut self,
+        select: &'a Select,
+        grouping: u32,
+        kept: &[(SourceId, Option<usize>)],
+        out: &Output,
+    ) -> Result<()> {
+        let calls = select.aggregates.len();
+        let first = self.take(calls.saturating_add(kept.len()))?;
         self.nest();
         let env = self.env_mut()?;
         env.ready
             .extend(select.aggregates.iter().copied().zip(first..));
-        let after = first.saturating_add(count(calls.len())?);
+        let after = first.saturating_add(count(calls)?);
         env.columns.extend(kept.iter().copied().zip(after..));
         let (top, row, end) = (self.label()?, self.label()?, self.label()?);
         self.here(top)?;

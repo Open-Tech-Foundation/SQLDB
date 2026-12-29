@@ -311,6 +311,8 @@ struct Context<'a> {
     /// Whether it is new to the schema, where old definitions may have strings in
     /// double quotes.
     strict: bool,
+    /// Whether it is only looked at, so that what it uses need not be there.
+    still: bool,
     rule: Rule,
 }
 
@@ -327,6 +329,7 @@ impl<'a> Context<'a> {
             or: None,
             quiet: false,
             strict: false,
+            still: false,
             rule: Rule::Free,
         }
     }

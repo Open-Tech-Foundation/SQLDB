@@ -70,6 +70,10 @@ versioning: [SemVer](https://semver.org/).
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
   followed. `Program::plan` says what was chosen.
+- The planner reads an index alone if that has all that is needed, uses indexes on
+  expressions and with a `WHERE`, one for each side of an `OR`, and makes one for a
+  join without. `GROUP BY` and `DISTINCT` can use the order of an index, and
+  `count(*)` of a table counts pages. `tsr bench:planner` measures it.
 - `ORDER BY`, `DISTINCT`, `GROUP BY`, `HAVING`, and the aggregates `count`, `sum`,
   `total`, `avg`, `min`, `max` and `group_concat`, with `DISTINCT`, `FILTER` and
   `ORDER BY` inside. An index gives the order where it can; sorting stays within the

@@ -43,6 +43,8 @@ pub struct Cursor<'r, S> {
     direction: Direction,
     /// Pages loaded since the last seek or change of direction.
     loads: u32,
+    /// The number of the current row, once it was read.
+    row: Option<i64>,
 }
 
 /// A [`Cursor`] without its database, so that this can be changed meanwhile. The
@@ -54,6 +56,7 @@ pub struct Resting {
     path: Vec<Level>,
     direction: Direction,
     loads: u32,
+    row: Option<i64>,
 }
 
 impl Resting {
@@ -65,6 +68,7 @@ impl Resting {
             path,
             direction,
             loads,
+            row,
         } = self;
         Cursor {
             source,
@@ -73,6 +77,7 @@ impl Resting {
             path,
             direction,
             loads,
+            row,
         }
     }
 }
@@ -82,6 +87,8 @@ pub(crate) struct Level {
     pub(crate) number: PageNumber,
     pub(crate) bytes: PageRef,
     pub(crate) index: usize,
+    /// How many cells the page had when it was loaded, if it is a leaf.
+    leaf: Option<usize>,
 }
 
 impl Level {
@@ -132,6 +139,7 @@ impl<'r, S: Source> Cursor<'r, S> {
             path: Vec::new(),
             direction: Direction::Forward,
             loads: 0,
+            row: None,
         }
     }
 
@@ -144,6 +152,7 @@ impl<'r, S: Source> Cursor<'r, S> {
             path,
             direction,
             loads,
+            row,
             ..
         } = self;
         Resting {
@@ -152,6 +161,7 @@ impl<'r, S: Source> Cursor<'r, S> {
             path,
             direction,
             loads,
+            row,
         }
     }
 
@@ -275,6 +285,9 @@ impl<'r, S: Source> Cursor<'r, S> {
     ///
     /// When the page is damaged.
     pub fn rowid(&self) -> Result<Option<i64>> {
+        if self.row.is_some() {
+            return Ok(self.row);
+        }
         let Some(level) = self.path.last() else {
             return Ok(None);
         };
@@ -311,7 +324,47 @@ impl<'r, S: Source> Cursor<'r, S> {
             .transpose()
     }
 
+    /// Puts the bytes of the current record in place of what is in `into`, and gives
+    /// their number. If that is above `most` it does not read them. `None` on no entry.
+    ///
+    /// # Errors
+    ///
+    /// As [`record`](Self::record).
+    pub fn read_record(&self, into: &mut Vec<u8>, most: usize) -> Result<Option<u32>> {
+        into.clear();
+        let Some(level) = self.path.last() else {
+            return Ok(None);
+        };
+        let Some(payload) = payload(level.cell()?) else {
+            return Ok(None);
+        };
+        if payload.size as usize <= most {
+            into.extend_from_slice(&self.whole(level.number, payload)?);
+        }
+        Ok(Some(payload.size))
+    }
+
+    /// Moves forward past all entries of the current page that follow each other, and
+    /// says how many these are. 0 on no entry.
+    ///
+    /// # Errors
+    ///
+    /// As [`first`](Self::first).
+    pub fn pass_page(&mut self) -> Result<u64> {
+        let Some(level) = self.path.last() else {
+            return Ok(0);
+        };
+        let leaf = level.leaf.map(|count| count.saturating_sub(level.index));
+        self.row = None;
+        self.moving(|cursor| match leaf {
+            Some(_) => cursor.climb(),
+            None => cursor.advance(),
+        })?;
+        Ok(leaf.map_or(1, |count| count as u64))
+    }
+
     fn restart(&mut self, direction: Direction) {
+        self.row = None;
         self.path.clear();
         self.direction = direction;
         self.loads = 0;
@@ -336,10 +389,11 @@ impl<'r, S: Source> Cursor<'r, S> {
             return Err(corrupt("a tree that uses a page twice"));
         }
         self.loads = self.loads.saturating_add(1);
-        let level = Level {
+        let mut level = Level {
             number,
             bytes: self.source.page(number)?,
             index: 0,
+            leaf: None,
         };
         let page = level.page()?;
         level
@@ -359,6 +413,7 @@ impl<'r, S: Source> Cursor<'r, S> {
         if page.is_empty() && !may_be_empty {
             return Err(corrupt("a page without entries inside a tree"));
         }
+        level.leaf = page.right().is_none().then(|| page.len());
         self.path.push(level);
         Ok(())
     }
@@ -393,10 +448,15 @@ impl<'r, S: Source> Cursor<'r, S> {
             self.loads = 0;
         }
         let before = self.rowid()?;
+        self.row = None;
         let found = self.moving(|cursor| cursor.advance())?;
+        if self.tree == Tree::Index {
+            return Ok(found);
+        }
+        self.row = self.rowid()?;
         // Binary searches rely on the order, so a file that breaks it would
         // give different answers to the same question.
-        if let (true, Some(before), Some(after)) = (found, before, self.rowid()?) {
+        if let (true, Some(before), Some(after)) = (found, before, self.row) {
             let ordered = match direction {
                 Direction::Forward => before < after,
                 Direction::Backward => before > after,
@@ -407,6 +467,7 @@ impl<'r, S: Source> Cursor<'r, S> {
                     .last()
                     .map(|level| level.corrupt("rows out of order"));
                 self.path.clear();
+                self.row = None;
                 return error.map_or(Ok(false), Err);
             }
         }
@@ -418,9 +479,7 @@ impl<'r, S: Source> Cursor<'r, S> {
         let Some(level) = self.path.last_mut() else {
             return Ok(());
         };
-        let page = level.page()?;
-        let (count, leaf) = (page.len(), page.right().is_none());
-        if !leaf {
+        let Some(count) = level.leaf else {
             // On an entry between two children: the nearest is below.
             if self.direction == Direction::Forward {
                 level.index = level.index.saturating_add(1);
@@ -429,7 +488,7 @@ impl<'r, S: Source> Cursor<'r, S> {
                 Some(child) => self.descend(child),
                 None => Ok(()),
             };
-        }
+        };
         match self.direction {
             Direction::Forward => {
                 level.index = level.index.saturating_add(1);

@@ -207,6 +207,7 @@ impl Places {
     /// # Errors
     ///
     /// When the record is damaged up to there.
+    #[inline]
     pub fn value<'a>(&mut self, payload: &'a [u8], place: usize) -> Result<Option<Value<'a>>> {
         while self.found.len() <= place && self.next < self.end {
             let types = payload.get(self.next..self.end).ok_or(CUT)?;

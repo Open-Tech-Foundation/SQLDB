@@ -286,15 +286,25 @@ read, and shown as it was written.
 - *Costs* come from `sqlite_stat1`, read and written in SQLite's format.
 - *So far* (`access.rs`): a table by row number or in one index, chosen by fixed
   guesses of how many rows a condition leaves. What tables before it in a join and
-  queries around it say counts as known. Not yet partial indexes, those on
-  expressions, or covering ones.
+  queries around it say counts as known. If an index has all that is needed, the
+  table is not read; otherwise its row is fetched when something else is first needed.
+- *An index on an expression* serves the same expression, written in the same way. *One
+  with a `WHERE`* serves if each part of that is among the conditions, or follows from
+  one: `x IS NOT NULL` from any comparison with `x`, an `OR` from one of its sides.
+- *`OR`:* each side finds row numbers in an index of its own, and a set of them is then
+  read in order. Only for tables with row numbers, and only if every side has a way.
+- *An index for a join that lacks one* is a set of keys and row numbers, made when the
+  first row is looked for. Either set may take half the memory limit. If that is not
+  enough, the table is read from end to end instead, so no query fails for it.
 - *Join order so far* (`compile/from.rs`): each table is tried as the first, and then
   the cheapest next one is taken. `CROSS JOIN` and outer joins keep their order.
 - *Conditions* are asked as early as they can be: before an outer join if they are only
   about its left side, and what is in its `ON` never leaves out a row of that side.
 - *Order:* an index that gives the order of `ORDER BY`, from either end, or the row
-  of a lone `min` or `max`, counts as cheaper by what sorting costs. `GROUP BY` and
-  `DISTINCT` do not use an index's order yet.
+  of a lone `min` or `max`, counts as cheaper by what sorting costs. If rows come in
+  the order of `GROUP BY` or `DISTINCT`, only the current group is kept.
+- *`count(*)` of a whole table* adds up the entries of the pages of its smallest index.
+- *Checks* of rows read the table itself and use no index, as that may be damaged.
 - *The whole condition is still asked of each row found*, so a lookup can only leave
   rows out by mistake, never add any. An index is used only where its order is that
   of the comparison: the same collation, and values that the comparison would not

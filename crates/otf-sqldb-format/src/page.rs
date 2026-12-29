@@ -91,6 +91,7 @@ impl<'a> Page<'a> {
     /// # Errors
     ///
     /// When the header is not that of a B-tree page.
+    #[inline]
     pub fn parse(number: PageNumber, usable: &'a [u8]) -> Result<Self> {
         if !(480..=65536).contains(&usable.len()) {
             return Err(Error::Corrupt("impossible size of a page"));
@@ -139,6 +140,7 @@ impl<'a> Page<'a> {
 
     /// How many cells it has.
     #[must_use]
+    #[inline]
     pub fn len(&self) -> usize {
         usize::from(self.cells)
     }
@@ -161,6 +163,7 @@ impl<'a> Page<'a> {
     /// # Errors
     ///
     /// When there is no such cell, or it breaks the format.
+    #[inline]
     pub fn cell(&self, index: usize) -> Result<Cell<'a>> {
         self.cell_at(self.pointer(index)?).map(|(cell, _)| cell)
     }
@@ -291,10 +294,12 @@ impl<'a> Page<'a> {
         Ok(new <= room && index <= self.len())
     }
 
+    #[inline]
     fn header_size(&self) -> usize {
         if self.right.is_some() { 12 } else { 8 }
     }
 
+    #[inline]
     fn pointers_end(&self) -> usize {
         self.start
             .saturating_add(self.header_size())
@@ -302,6 +307,7 @@ impl<'a> Page<'a> {
     }
 
     /// Where a cell starts.
+    #[inline]
     fn pointer(&self, index: usize) -> Result<usize> {
         if index >= self.len() {
             return Err(Error::Corrupt("no such cell"));
@@ -318,6 +324,7 @@ impl<'a> Page<'a> {
     }
 
     /// The cell at an offset, and the size of its content.
+    #[inline]
     fn cell_at(&self, at: usize) -> Result<(Cell<'a>, usize)> {
         let short = Error::Corrupt("a cell past the end of its page");
         let whole = self.bytes.get(at..).ok_or(short)?;
@@ -359,6 +366,7 @@ impl<'a> Page<'a> {
     }
 
     /// Takes a payload of `size` bytes off `rest`, with its overflow page.
+    #[inline]
     fn payload(&self, size: u64, rest: &mut &'a [u8]) -> Result<Payload<'a>> {
         let short = Error::Corrupt("a cell past the end of its page");
         if size > MAX_PAYLOAD {
