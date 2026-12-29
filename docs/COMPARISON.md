@@ -40,7 +40,7 @@ Each is used on a new database, and the measure is what SQLite gives. ✅ is the
 rows and errors, and — is an error. `tsr compare` runs them and writes these tables.
 
 <!-- features: written by `tsr compare` -->
-Of 53 features, SQLDB has 45 and Turso 43.
+Of 53 features, SQLDB has 47 and Turso 43.
 
 | Tables | SQLDB | Turso |
 |---|---|---|
@@ -80,8 +80,8 @@ Of 53 features, SQLDB has 45 and Turso 43.
 | Row values | ✅ | ✅ |
 | Common table expressions | ✅ | ✅ |
 | Recursive queries | ✅ | ✅ |
-| Window functions | — | ✅ |
-| Window functions: `lag`, `lead`, `ntile` and frames | — | ✅ |
+| Window functions | ✅ | ✅ |
+| Window functions: `lag`, `lead`, `ntile` and frames | ✅ | ✅ |
 | An unknown collation is an error | ✅ | ✅ |
 | Text that is not UTF-8 is kept | ✅ | ⚠️ another answer |
 

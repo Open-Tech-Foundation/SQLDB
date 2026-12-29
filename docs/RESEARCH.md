@@ -153,6 +153,40 @@ UPDATE c SET id = 1 WHERE id = 1;  -- FOREIGN KEY constraint failed
 It needs the index with the generated column, a row that refers to itself, and another
 that refers to it. SQLDB accepts it.
 
+### 1.12 A sum over a frame that an infinity has left
+
+SQLite 3.46.1 and 3.55.0 take a value that leaves the frame out of the sum again, and
+infinity less infinity is no number. Asked to exclude nothing, they add each frame up
+anew, and the same query has another result:
+
+```sql
+CREATE TABLE t(i INTEGER PRIMARY KEY, x);
+INSERT INTO t VALUES (1, -9e999), (2, 2.0), (3, 3.0);
+SELECT sum(x) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) FROM t;
+-- -Inf, NULL, NULL
+SELECT sum(x) OVER (ORDER BY i ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING
+  EXCLUDE NO OTHERS) FROM t;
+-- -Inf, 5.0, 3.0
+```
+
+SQLDB has the second result for both.
+
+### 1.13 A frame that starts further on, with a `FILTER`
+
+SQLite 3.55.0 leaves out rows that are in the frame. 3.46.1 does not:
+
+```sql
+CREATE TABLE t(i INTEGER PRIMARY KEY, x);
+INSERT INTO t VALUES (1, 0), (2, 2), (3, 3), (4, 4);
+SELECT group_concat(x) FILTER (WHERE x) OVER (ORDER BY i
+  ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING) FROM t;
+-- 3,4 and 3,4 and 4 and NULL, but the first should be 2,3,4
+```
+
+It keeps as many rows out of the aggregate as the frame is ahead (`regSkipStep`), but
+does not count those that the filter refuses, so the next one is lost in their place.
+SQLDB gives the right rows.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using

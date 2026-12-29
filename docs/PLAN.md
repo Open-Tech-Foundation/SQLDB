@@ -88,7 +88,7 @@ and every case in RESEARCH §1.1 is an ordinary error.
 
 ## M4: Complete SQL
 
-- [ ] Window functions
+- [x] Window functions
 - [x] Generated columns: in new tables, `ADD COLUMN`, and rows that have them
 - [x] Writing to views
 - [ ] `VACUUM`, `ANALYZE`

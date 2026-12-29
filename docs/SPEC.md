@@ -172,6 +172,11 @@ exactly.
 | In a query with `GROUP BY`, the value of a `json_each` row is a text to `json_group_array` | JSON, as without `GROUP BY` |
 | The hidden columns `json` and `root`, and `rowid`, of `json_each` and `json_tree` can be read | They are not there |
 | The definition of a table made from a query is stored over several lines if it is long | Always on one line, with every name in quotes |
+| The distance of a frame that is not constant, such as `ROWS abs(1) PRECEDING`, is an error only if there are rows | Always an error |
+| JSON from a window function is a text to `json_array` if the query has another window before it | JSON |
+| `nth_value` with a place that is no positive integer is an error only for a row whose frame has something left after `EXCLUDE` | Always an error |
+| A sum over a frame that an infinity has left is `NULL` from then on, unless the window has an `EXCLUDE` | The sum of what is in the frame |
+| `json_type` of JSON that has just been made can depend on what is remembered of it, for a hexadecimal number of 64 bits or more | As for the same text |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
 nothing is accepted and then ignored, with one exception: `PRAGMA foreign_keys = …`

@@ -31,7 +31,7 @@ fn chosen_queries_give_the_same() {
 fn random_queries_give_the_same() {
     let directory = directory("results-random");
     let (mut rows, mut searched) = (0, 0);
-    for seed in 1_000_000..1_000_050 {
+    for seed in 1_000_000..1_000_065 {
         let summary = round(&directory, seed).unwrap();
         assert_eq!(summary.findings, [], "seed {seed}");
         rows += summary.rows;

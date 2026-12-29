@@ -198,7 +198,7 @@ pub enum Fixed {
 }
 
 /// Which rows around the current one the function sees.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)]
 pub struct Frame {
     pub unit: FrameUnit,

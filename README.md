@@ -19,7 +19,8 @@
 
 > [!WARNING]
 > **In development, and not for real data yet.** Tables, queries, transactions,
-> foreign keys, triggers and `ALTER TABLE` work; window functions do not. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
+> foreign keys, triggers, window functions and `ALTER TABLE` work; `VACUUM` and
+> `ANALYZE` do not. Progress is in the [plan](https://github.com/Open-Tech-Foundation/SQLDB/blob/main/docs/PLAN.md).
 
 ## Why SQLDB
 

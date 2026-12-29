@@ -32,6 +32,7 @@ mod sort;
 mod table;
 mod time;
 mod value;
+mod window;
 
 pub use access::Planner;
 pub use affinity::Affinity;

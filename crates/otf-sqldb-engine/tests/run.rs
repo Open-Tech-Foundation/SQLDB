@@ -369,22 +369,34 @@ fn a_program_has_a_largest_size() {
 }
 
 #[test]
-fn what_is_missing_is_named() {
-    let (_, schema) = numbers(1);
-    for (sql, what) in [
-        ("SELECT row_number() OVER () FROM t", "window functions"),
-        (
-            "SELECT (SELECT sum(a) OVER () FROM t) FROM t",
-            "window functions",
-        ),
-    ] {
-        let error = program(&schema, sql).unwrap_err();
-        assert!(
-            matches!(error.kind, ErrorKind::Unsupported(_)),
-            "{sql}: {error}"
-        );
-        assert!(error.to_string().contains(what), "{sql}: {error}");
-    }
+fn windows_count_as_memory_and_work() {
+    let database = numbers(2000);
+    let free = RunLimits::default();
+    let sql = "SELECT sum(a) OVER (ORDER BY a ROWS 3 PRECEDING) FROM t";
+    assert_eq!(run(&database, sql, free).unwrap().len(), 2000);
+    let memory = RunLimits {
+        memory: 10_000,
+        ..free
+    };
+    let error = run(&database, sql, memory).unwrap_err().to_string();
+    assert!(error.contains("over the limit: "), "{error}");
+
+    // With a second window the rows are there twice for a while.
+    let least = |sql: &str| {
+        let (mut low, mut high) = (0, 16 << 20);
+        while high - low > 1000 {
+            let memory = (low + high) / 2;
+            match run(&database, sql, RunLimits { memory, ..free }) {
+                Ok(_) => high = memory,
+                Err(_) => low = memory,
+            }
+        }
+        high
+    };
+    let one = least("SELECT row_number() OVER (ORDER BY a), a, a + 1 FROM t");
+    let two =
+        least("SELECT row_number() OVER (ORDER BY a), row_number() OVER (ORDER BY -a) FROM t");
+    assert!(two > one + one / 2, "{one}, {two}");
 }
 
 #[test]

@@ -114,7 +114,7 @@ struct Sum {
 const LARGE: i64 = 1 << 52;
 
 #[allow(clippy::cast_precision_loss)]
-fn real_of(integer: i64) -> f64 {
+pub(crate) fn real_of(integer: i64) -> f64 {
     integer as f64
 }
 
@@ -155,13 +155,56 @@ impl Sum {
         }
     }
 
-    fn step(&mut self, value: &OwnedValue) {
-        // A text that is a number counts as one.
-        let value = match value {
+    /// A text that is a number counts as one.
+    fn number(value: &OwnedValue) -> OwnedValue {
+        match value {
             OwnedValue::Integer(value) => OwnedValue::Integer(*value),
             OwnedValue::Real(value) => OwnedValue::Real(*value),
             other => other.clone().adapted(Affinity::Numeric),
-        };
+        }
+    }
+
+    /// Takes a value back out. Returns false if only a new sum can do that.
+    fn back(&mut self, value: &OwnedValue) -> bool {
+        let value = Self::number(value);
+        if !self.real.is_finite() || !value.as_real().is_finite() {
+            return false;
+        }
+        self.count = self.count.saturating_sub(1);
+        if let OwnedValue::Integer(value) = value {
+            if !self.approximate {
+                if let Some(sum) = self.integer.checked_sub(value) {
+                    self.integer = sum;
+                    return true;
+                }
+                self.overflow = true;
+                self.approximate();
+            }
+            if let Some(negated) = value.checked_neg() {
+                self.add_integer(negated);
+            } else {
+                self.add_integer(i64::MAX);
+                self.add_integer(1);
+            }
+            if self.overflow {
+                self.integer = self.integer.wrapping_sub(value);
+                // It fits again if the integer, which has lost all but its last bits,
+                // is near.
+                let off = self.real + self.error - real_of(self.integer);
+                if (off / 18_446_744_073_709_551_616.0).abs() < 0.5 {
+                    self.approximate = false;
+                    self.overflow = false;
+                }
+            }
+        } else {
+            self.approximate();
+            self.add_real(-value.as_real());
+        }
+        true
+    }
+
+    fn step(&mut self, value: &OwnedValue) {
+        let value = Self::number(value);
         self.count = self.count.saturating_add(1);
         if let OwnedValue::Integer(value) = value {
             if !self.approximate {
@@ -173,6 +216,9 @@ impl Sum {
                 self.approximate();
             }
             self.add_integer(value);
+            if self.overflow {
+                self.integer = self.integer.wrapping_add(value);
+            }
         } else {
             self.approximate();
             self.overflow = false;
@@ -205,7 +251,7 @@ impl Sum {
 
 /// What a function knows of the rows so far.
 #[derive(Debug, Default)]
-struct State {
+pub(crate) struct State {
     /// Also the count.
     sum: Sum,
     /// The least or the greatest.
@@ -235,6 +281,56 @@ fn piece(function: Function, row: &[OwnedValue], width: usize) -> Result<Option<
 }
 
 impl State {
+    /// Takes the arguments of a row in, and which of them are JSON.
+    pub(crate) fn see(
+        &mut self,
+        of: &Aggregate,
+        values: &[OwnedValue],
+        longest: usize,
+    ) -> Result<()> {
+        let width = of.arguments as usize;
+        if matches!(
+            of.function,
+            Function::JsonArray { .. } | Function::JsonObject { .. }
+        ) {
+            if let Some(piece) = piece(of.function, values, width)? {
+                self.step(of, &[OwnedValue::Text(piece.into())], longest)?;
+            }
+            return Ok(());
+        }
+        self.step(of, values.get(..width).unwrap_or_default(), longest)?;
+        Ok(())
+    }
+
+    /// Takes a row back out. Returns false if it cannot, and must start anew.
+    pub(crate) fn forget(&mut self, of: &Aggregate, value: Option<&OwnedValue>) -> bool {
+        match (of.function, value) {
+            (
+                Function::Count | Function::Sum | Function::Total | Function::Average,
+                Some(value),
+            ) if *value == OwnedValue::Null => true,
+            (Function::Count, _) => {
+                self.sum.count = self.sum.count.saturating_sub(1);
+                true
+            }
+            (Function::Sum | Function::Total | Function::Average, Some(value)) => {
+                self.sum.back(value)
+            }
+            _ => false,
+        }
+    }
+
+    /// The result for the rows so far.
+    pub(crate) fn peek(&self, of: &Aggregate, longest: usize) -> Result<OwnedValue> {
+        let state = Self {
+            sum: self.sum,
+            best: self.best.clone(),
+            text: self.text.clone(),
+            ..Self::default()
+        };
+        state.finish(of, longest, &mut |_| Ok(()))
+    }
+
     /// Appends to its text, with something between it and what is there.
     fn append(&mut self, value: &[u8], between: &[u8], longest: usize) -> Result<()> {
         let too_long = || ErrorKind::Limit("the bytes of a value").into();
@@ -317,7 +413,7 @@ impl State {
         Ok(false)
     }
 
-    fn size(&self) -> usize {
+    pub(crate) fn size(&self) -> usize {
         self.held.saturating_add(self.waiting.held())
     }
 

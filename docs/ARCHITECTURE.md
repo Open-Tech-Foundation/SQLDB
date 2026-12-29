@@ -338,6 +338,18 @@ merged step by step, so that a sort can be stopped, and equal rows keep their or
 With `LIMIT`, no more rows are kept than it and `OFFSET` need. Groups are kept by key
 in a tree, with what each aggregate knows so far. All of it counts as memory.
 
+**Windows** (`compile/window.rs`, `window.rs`). The rows of the query are collected
+with all that its window functions need, after `GROUP BY` and before `DISTINCT` and
+`ORDER BY`. Functions with the same partitions, order and frame are calculated
+together. The windows are gone through one by one, each sorting the rows anew, and the
+first in the query comes last, since its order is that of the rows if nothing else is
+asked for. That one is calculated row by row, so `LIMIT` ends it early.
+
+- A frame that moves on is not added up anew: what enters is added and what leaves is
+  taken out. Where that would not be exact, as after an infinity, and with `EXCLUDE`,
+  it starts again.
+- A sliding `min` or `max` keeps only the values that can still become the result.
+
 **Writing** (`compile/write.rs`, `machine/change.rs`). `UPDATE` and `DELETE` find all
 their rows first, with the planner, and only then change them, so they never meet a row
 they changed. If a query in the statement reads a table that changes, the new values

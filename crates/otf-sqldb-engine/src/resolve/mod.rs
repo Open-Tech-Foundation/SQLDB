@@ -34,7 +34,7 @@ mod expr;
 mod from;
 mod keys;
 mod notes;
-mod query;
+pub(crate) mod query;
 mod schema;
 mod scope;
 mod write;

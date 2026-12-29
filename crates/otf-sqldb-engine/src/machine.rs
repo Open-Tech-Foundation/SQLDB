@@ -21,6 +21,7 @@ use crate::sort::{Row as Kept, RowKey, Seen, Sorter, is_json, mark, search, size
 use crate::table::Table;
 use crate::time::{self, Clock};
 use crate::value::{OwnedValue, arithmetic, joined};
+use crate::window::Windows;
 
 mod change;
 
@@ -211,6 +212,7 @@ struct Frame<'a> {
     sorters: Vec<Sorter>,
     sets: Vec<Seen>,
     groups: Vec<Groups>,
+    windows: Vec<Windows>,
     stores: Vec<Store>,
     memory: usize,
     changed: u64,
@@ -248,6 +250,7 @@ pub struct Rows<'a, B> {
     sorters: Vec<Sorter>,
     sets: Vec<Seen>,
     groups: Vec<Groups>,
+    windows: Vec<Windows>,
     stores: Vec<Store>,
     memory: usize,
     /// Rows inserted, updated or deleted.
@@ -365,6 +368,7 @@ impl Program {
             sorters: self.sorters.iter().map(|_| Sorter::default()).collect(),
             sets: vec![Seen::new(); self.sets.len()],
             groups: self.groupings.iter().map(|_| Groups::default()).collect(),
+            windows: self.windowings.iter().map(|_| Windows::default()).collect(),
             stores: self.stores.iter().map(|_| Store::default()).collect(),
             memory: 0,
             changed: 0,
@@ -445,7 +449,7 @@ fn compare_rows(
     Some(matches!(operator, Binary::LessEqual | Binary::GreaterEqual))
 }
 
-fn internal(what: &str) -> Error {
+pub(crate) fn internal(what: &str) -> Error {
     ErrorKind::Internal(what.to_owned()).into()
 }
 
@@ -505,6 +509,7 @@ impl<B: Base> Rows<'_, B> {
             self.sorters.clear();
             self.sets.clear();
             self.groups.clear();
+            self.windows.clear();
             self.stores.clear();
             return Ok(None);
         }
@@ -746,6 +751,14 @@ impl<B: Base> Rows<'_, B> {
                     .map(|_| Groups::default())
                     .collect(),
             ),
+            windows: std::mem::replace(
+                &mut self.windows,
+                program
+                    .windowings
+                    .iter()
+                    .map(|_| Windows::default())
+                    .collect(),
+            ),
             stores: std::mem::replace(
                 &mut self.stores,
                 program.stores.iter().map(|_| Store::default()).collect(),
@@ -782,6 +795,7 @@ impl<B: Base> Rows<'_, B> {
         self.sorters = frame.sorters;
         self.sets = frame.sets;
         self.groups = frame.groups;
+        self.windows = frame.windows;
         self.stores = frame.stores;
         self.memory = frame.memory;
         self.changed = frame.changed;
@@ -1049,6 +1063,10 @@ impl<B: Base> Rows<'_, B> {
             | I::Collect { .. }
             | I::SetSeek { .. }
             | I::Member { .. } => self.set_of_rows(instruction),
+            I::ForgetWindows { .. }
+            | I::WindowAdd { .. }
+            | I::WindowEnd { .. }
+            | I::WindowNext { .. } => self.window(instruction),
             I::ForgetGroups { grouping } => {
                 let place = self.groups.get_mut(grouping as usize);
                 let old = std::mem::take(place.ok_or_else(|| internal("groups"))?);
@@ -1767,6 +1785,55 @@ impl<B: Base> Rows<'_, B> {
     fn finish_group(&mut self, grouping: u32, own: Groups, before: usize) -> Result<()> {
         let after = own.held();
         if let Some(place) = self.groups.get_mut(grouping as usize) {
+            *place = own;
+        }
+        self.holds(before, after)
+    }
+
+    /// The instructions about windows.
+    fn window(&mut self, instruction: Instruction) -> Result<()> {
+        use Instruction as I;
+        let (I::ForgetWindows { windowing }
+        | I::WindowAdd { windowing, .. }
+        | I::WindowEnd { windowing }
+        | I::WindowNext { windowing, .. }) = instruction
+        else {
+            return Err(internal("a step with windows"));
+        };
+        let program = self.program;
+        let longest = self.limits.length;
+        let of = program.windowings.get(windowing as usize);
+        let of = of.ok_or_else(|| internal("windows"))?;
+        let width = of.width as usize;
+        let place = self.windows.get_mut(windowing as usize);
+        let mut own = std::mem::take(place.ok_or_else(|| internal("windows"))?);
+        let before = own.held();
+        match instruction {
+            I::ForgetWindows { .. } => own = Windows::default(),
+            I::WindowAdd { first, .. } => {
+                let row = self.marked_row(first, width)?;
+                own.add(of, row.into(), &mut |bytes| self.spend(bytes))?;
+            }
+            I::WindowEnd { .. } => {
+                let most = self.limits.memory.saturating_sub(self.noted);
+                let others = self.memory.saturating_sub(before);
+                own.finish(of, longest, &mut |bytes| self.spend(bytes), &mut |held| {
+                    if others.saturating_add(held) > most {
+                        return Err(ErrorKind::Limit("memory").into());
+                    }
+                    Ok(())
+                })?;
+            }
+            I::WindowNext { first, at, .. } => {
+                if let Some(row) = own.next(of, longest, &mut |bytes| self.spend(bytes))? {
+                    self.unpack(first, width, row)?;
+                    self.at = at;
+                }
+            }
+            _ => return Err(internal("a step with windows")),
+        }
+        let after = own.held();
+        if let Some(place) = self.windows.get_mut(windowing as usize) {
             *place = own;
         }
         self.holds(before, after)

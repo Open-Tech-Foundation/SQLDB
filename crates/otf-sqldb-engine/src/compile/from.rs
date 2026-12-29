@@ -368,6 +368,12 @@ impl<'a> Compiler<'a> {
         Rc::clone(found)
     }
 
+    /// All tables and queries that are joined.
+    pub(super) fn joined(&self, from: &'a [Join]) -> BTreeSet<SourceId> {
+        let tree = self.tree(from);
+        tree.sources(tree.groups.len().saturating_sub(1))
+    }
+
     /// Starts to go through the rows that a query is about. What follows is done for
     /// each, until [`Self::close`]. If they do not come in the `wanted` order, a sorter
     /// is made for `out`.

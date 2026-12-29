@@ -143,6 +143,8 @@ versioning: [SemVer](https://semver.org/).
 - `ErrorCode::Stopped` and `Database::is_stopped`: after a failed sync a database stops
   writing until it is opened again, and says so.
 - `tsr fuzz` fails a target when under a fifth of its inputs reach what it tests.
+- Window functions, with every kind of frame, `EXCLUDE`, `FILTER` and named windows.
+  Every aggregate can be one too.
 
 ### Fixed
 - A WAL with pages of another size than the database's is always an error, also when it

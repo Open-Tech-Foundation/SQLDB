@@ -15,6 +15,7 @@ use crate::resolved::{Comparison, Fixed};
 use crate::sort::{SortOrder, Sorting};
 use crate::table::Table;
 use crate::value::OwnedValue;
+use crate::window::Windowing;
 
 /// The number of a register, which holds a value.
 pub(crate) type Register = u32;
@@ -345,6 +346,26 @@ pub(crate) enum Instruction {
     /// jumps if there is one.
     NextGroup {
         grouping: u32,
+        first: Register,
+        at: Place,
+    },
+
+    /// Forgets the rows of a query with windows.
+    ForgetWindows {
+        windowing: u32,
+    },
+    /// Puts one in.
+    WindowAdd {
+        windowing: u32,
+        first: Register,
+    },
+    /// Ends that.
+    WindowEnd {
+        windowing: u32,
+    },
+    /// Takes the next row with its results, and jumps if there is one.
+    WindowNext {
+        windowing: u32,
         first: Register,
         at: Place,
     },
@@ -841,6 +862,7 @@ pub struct Program {
     pub(crate) comparisons: Vec<Vec<Comparison>>,
     /// For [`Instruction::Group`].
     pub(crate) groupings: Vec<Grouping>,
+    pub(crate) windowings: Vec<Windowing>,
     /// For [`Instruction::Fail`] and others.
     pub(crate) failures: Vec<Constraint>,
     /// For [`Instruction::Conform`].
@@ -924,6 +946,7 @@ impl Program {
         };
         let sorting = |sorter: &u32| self.sorters.get(*sorter as usize);
         let grouping = |of: &u32| self.groupings.get(*of as usize);
+        let windowing = |of: &u32| self.windowings.get(*of as usize);
         let stored = |store: &u32| self.stores.get(*store as usize);
         let failure = |failure: &u32| (*failure as usize) < self.failures.len();
         let record = |record: &u32| {
@@ -1131,6 +1154,18 @@ impl Program {
                         |of: &Grouping| of.aggregates.len().saturating_add(of.kept as usize);
                     grouping(of).is_some_and(|of| range(first, width(of))) && place(at)
                 }
+                I::ForgetWindows { windowing: of } | I::WindowEnd { windowing: of } => {
+                    windowing(of).is_some()
+                }
+                I::WindowAdd {
+                    windowing: of,
+                    first,
+                } => windowing(of).is_some_and(|of| range(first, of.width as usize)),
+                I::WindowNext {
+                    windowing: of,
+                    first,
+                    at,
+                } => windowing(of).is_some_and(|of| range(first, of.width as usize)) && place(at),
                 I::Forget { set } => (*set as usize) < self.sets.len(),
                 I::ForgetGroups { grouping: of } => grouping(of).is_some(),
                 I::SetAdd { set, first } | I::SetRemove { set, first } => {
@@ -1385,6 +1420,7 @@ impl Instruction {
             | I::SameGroup { at, .. }
             | I::UnlessKept { at, .. }
             | I::NextGroup { at, .. }
+            | I::WindowNext { at, .. }
             | I::SetNext { at, .. }
             | I::SetItem { at, .. }
             | I::Fetch { at, .. }
@@ -1431,6 +1467,7 @@ mod tests {
                 Lister::named("collation_list").unwrap(),
             ))],
             comparisons: vec![vec![crate::value::PLAIN; 2]],
+            windowings: Vec::new(),
             groupings: vec![Grouping {
                 keys: [SortOrder::plain(Collation::Binary)].into(),
                 aggregates: Vec::new(),
@@ -1629,6 +1666,17 @@ mod tests {
             I::UnlessKept { grouping: 1, at: 0 },
             I::Forget { set: 1 },
             I::ForgetGroups { grouping: 1 },
+            I::ForgetWindows { windowing: 0 },
+            I::WindowEnd { windowing: 0 },
+            I::WindowAdd {
+                windowing: 0,
+                first: 0,
+            },
+            I::WindowNext {
+                windowing: 0,
+                first: 0,
+                at: 0,
+            },
             I::SetAdd { set: 0, first: 1 },
             I::SetRemove { set: 1, first: 0 },
             I::SetMove {

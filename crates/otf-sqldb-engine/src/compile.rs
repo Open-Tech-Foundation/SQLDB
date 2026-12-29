@@ -24,12 +24,13 @@ use crate::resolved::{
     Comparison, Expr, ExprId, Fixed, QueryId, Resolved, SourceId, SourceKind, TableExprs,
     collation, unknown_collation,
 };
-use crate::sort::SortOrder;
+use crate::sort::{SortOrder, Sorting};
 use crate::table::{Generated, Index, IndexPart, Indexed, Origin, Table, same_name};
 use crate::value::{OwnedValue, PLAIN};
 
 mod from;
 mod query;
+mod window;
 mod write;
 
 use query::{Adapted, Called};
@@ -272,6 +273,8 @@ struct Output {
     adjacent: bool,
     /// Whether the rows only have to keep equal ones together, in any order.
     together: bool,
+    /// What the rows are collected as, if window functions need them all.
+    windows: Option<Rc<window::Collected>>,
     sink: Sink,
 }
 
@@ -290,6 +293,7 @@ impl Output {
             set: None,
             adjacent: false,
             together: false,
+            windows: None,
             sink: Sink::Host,
         }
     }
@@ -1654,7 +1658,7 @@ impl<'a> Compiler<'a> {
                 self.plan(steps);
                 Ok(())
             }
-            Expr::Aggregate(_) => {
+            Expr::Aggregate(_) | Expr::Window(..) => {
                 let from = self
                     .envs()
                     .find_map(|(_, env)| env.ready.get(&expr).copied());
@@ -1662,7 +1666,6 @@ impl<'a> Compiler<'a> {
                 self.emit(I::Copy { from, to })
             }
             Expr::Raise(conflict, message) => self.raise(*conflict, *message, to),
-            Expr::Window(..) => Err(internal("an expression out of its place")),
         }
     }
 

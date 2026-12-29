@@ -231,6 +231,7 @@ impl<'a> Compiler<'a> {
         // Whether an index can give the order is known only once the table is opened.
         let keys = |(key, _): &(SortKey, _)| matches!(key, SortKey::Expr(_));
         let single = match &query.parts[..] {
+            [(_, Part::Select(select))] if !select.windows.is_empty() => false,
             [(_, Part::Select(select))] if select.grouped => self.in_order(select, &out)?,
             [(_, Part::Select(_))] => out.order_by.iter().all(keys),
             _ => false,
@@ -426,7 +427,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The collation that an expression is sorted and grouped by.
-    fn own_collation(&self, expr: ExprId) -> Result<otf_sqldb_format::Collation> {
+    pub(super) fn own_collation(&self, expr: ExprId) -> Result<otf_sqldb_format::Collation> {
         self.narrow(expr)?;
         Ok(self.resolved.collation(expr)?.unwrap_or_default())
     }
@@ -470,7 +471,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Finds one row, and then goes on at `next`.
-    fn row(&mut self, values: &[ExprId], out: &Output, next: Label) -> Result<()> {
+    pub(super) fn row(&mut self, values: &[ExprId], out: &Output, next: Label) -> Result<()> {
         let early = out.set.is_none() && out.sorter.is_none();
         if early && let Some(value) = out.offset {
             // It need not be calculated.
@@ -646,9 +647,6 @@ impl<'a> Compiler<'a> {
     }
 
     fn select(&mut self, select: &'a Select, out: &mut Output) -> Result<()> {
-        if !select.windows.is_empty() {
-            return Err(unsupported("window functions, for now"));
-        }
         out.set = None;
         out.adjacent = false;
         out.together = false;
@@ -669,7 +667,9 @@ impl<'a> Compiler<'a> {
         }
         let outside = self.env;
         self.nest();
-        if select.grouped {
+        if !select.windows.is_empty() {
+            self.windowed(select, out)?;
+        } else if select.grouped {
             self.grouped(select, out)?;
         } else {
             let mut wanted = Vec::new();
@@ -796,7 +796,7 @@ impl<'a> Compiler<'a> {
         Ok(true)
     }
 
-    fn plan_distinct(&mut self, select: &Select) {
+    pub(super) fn plan_distinct(&mut self, select: &Select) {
         if select.distinct {
             self.program
                 .plan
@@ -818,8 +818,8 @@ impl<'a> Compiler<'a> {
     }
 
     /// `GROUP BY`, or aggregates without it.
-    fn grouped(&mut self, select: &'a Select, out: &mut Output) -> Result<()> {
-        if self.count_all(select, out)? {
+    pub(super) fn grouped(&mut self, select: &'a Select, out: &mut Output) -> Result<()> {
+        if out.windows.is_none() && self.count_all(select, out)? {
             return Ok(());
         }
         let resolved = self.resolved;
@@ -1019,7 +1019,11 @@ impl<'a> Compiler<'a> {
         self.emit(Instruction::Jump { at: end })?;
         self.here(row)?;
         self.filter(select.having, top)?;
-        self.row(&select.columns, out, top)?;
+        if let Some(windows) = out.windows.clone() {
+            self.collect(&windows)?;
+        } else {
+            self.row(&select.columns, out, top)?;
+        }
         self.emit(Instruction::Jump { at: top })?;
         self.here(end)
     }

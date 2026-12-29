@@ -506,6 +506,7 @@ impl Writer {
             0..=24 => (self.ordered(), Defined::Order),
             25..=34 => (self.distinct(), Defined::Values),
             35..=59 => (self.grouped(), Defined::Values),
+            60..=72 => (self.windowed(), Defined::Values),
             _ => (self.plain(), Defined::Rows),
         }
     }
@@ -658,6 +659,179 @@ impl Writer {
         query
     }
 
+    /// A call of a function over a window. Rows that are equal in its order come in that
+    /// of the table, in both.
+    fn over(&mut self, named: bool) -> String {
+        let value = match self.rng.below(4) {
+            0 => self.expression(1),
+            _ => self.column(),
+        };
+        let mut call = match self.rng.below(16) {
+            0 => "row_number()".to_owned(),
+            1 => "rank()".to_owned(),
+            2 => "dense_rank()".to_owned(),
+            3 => "percent_rank()".to_owned(),
+            4 => "cume_dist()".to_owned(),
+            5 => format!("ntile({})", self.one(&["1", "2", "3", "7", "'2'", "0"])),
+            6 => format!("first_value({value})"),
+            7 => format!("last_value({value})"),
+            8 => {
+                let place = self.one(&["1", "2", "3", "2.0", "0", "1.5", "NULL", "n"]);
+                let place = place.replace('n', self.unique.split(',').next().unwrap_or("1"));
+                format!("nth_value({value}, {place})")
+            }
+            9 | 10 => {
+                let name = self.one(&["lag", "lead"]);
+                let by = self.one(&[
+                    "", ", 2", ", 0", ", -1", ", 1.0", ", 0.5", ", NULL", ", '1'",
+                ]);
+                let other = if !by.is_empty() && self.rng.percent(40) {
+                    format!(", {}", self.column())
+                } else {
+                    String::new()
+                };
+                format!("{name}({value}{by}{other})")
+            }
+            _ => {
+                let names = ["count", "min", "max", "sum", "total", "avg", "group_concat"];
+                let mut call = match self.one(&names) {
+                    "count" if self.rng.percent(40) => "count(*)".to_owned(),
+                    "group_concat" if self.rng.percent(50) => {
+                        let between = self.one(&["'-'", "''", "NULL"]);
+                        format!("group_concat({value}, {between})")
+                    }
+                    name => format!("{name}({value})"),
+                };
+                if self.rng.percent(20) {
+                    call += &format!(" FILTER (WHERE {})", self.expression(1));
+                }
+                call
+            }
+        };
+        let place = self.rng.below(3);
+        call += &match (named, place) {
+            (true, 0) => " OVER w".to_owned(),
+            (true, 1) => format!(" OVER (w{})", self.frame(1)),
+            _ => format!(" OVER ({})", self.window()),
+        };
+        // SQLite then leaves out rows that are in the frame (docs/RESEARCH.md, 1.13).
+        let ahead = call.split("ROWS BETWEEN ").nth(1);
+        let ahead = ahead.and_then(|frame| frame.split(" AND ").next());
+        if ahead.is_some_and(|start| start.ends_with("FOLLOWING"))
+            && let (Some(from), Some(to)) = (call.find(" FILTER ("), call.find(" OVER "))
+        {
+            call.replace_range(from..to, "");
+        }
+        // SQLite looks at such a place only if something is left of the frame.
+        if call.starts_with("nth_value") {
+            for exclude in [" EXCLUDE CURRENT ROW", " EXCLUDE GROUP", " EXCLUDE TIES"] {
+                call = call.replace(exclude, "");
+            }
+        }
+        call
+    }
+
+    fn window(&mut self) -> String {
+        let mut window = String::new();
+        if self.rng.percent(50) {
+            let terms: Vec<_> = (0..=self.rng.below(2))
+                .map(|_| self.column() + self.one(&["", "", " COLLATE nocase"]))
+                .collect();
+            window += &format!("PARTITION BY {}", terms.join(", "));
+        }
+        let mut count = self.rng.below(3);
+        if self.rng.percent(20) {
+            count = 1;
+        }
+        let mut terms: Vec<_> = (0..count).map(|_| self.term(9)).collect();
+        if self.rng.percent(30) {
+            terms.push(self.unique.clone());
+            count = 2;
+        }
+        if !terms.is_empty() {
+            window += &format!(" ORDER BY {}", terms.join(", "));
+        }
+        window + &self.frame(count)
+    }
+
+    /// A frame, for a window with so many terms in its order.
+    fn frame(&mut self, terms: u64) -> String {
+        if self.rng.percent(35) {
+            return String::new();
+        }
+        let unit = self.one(&["ROWS", "RANGE", "GROUPS"]);
+        let far = unit != "RANGE" || terms == 1;
+        let whole = ["0", "1", "2", "3", "'1'", "2.0", "9223372036854775807"];
+        let real = ["0", "1", "0.5", "2", "10", "'1.5'", "1e3"];
+        let mut edges = Vec::new();
+        for start in [true, false] {
+            let by = self.one(if unit == "RANGE" { &real } else { &whole });
+            edges.push(match self.rng.below(if far { 5 } else { 2 }) {
+                0 => "CURRENT ROW".to_owned(),
+                1 if start => "UNBOUNDED PRECEDING".to_owned(),
+                1 => "UNBOUNDED FOLLOWING".to_owned(),
+                2 | 3 => format!("{by} PRECEDING"),
+                _ => format!("{by} FOLLOWING"),
+            });
+        }
+        let exclude = self.one(&[
+            "",
+            "",
+            "",
+            " EXCLUDE CURRENT ROW",
+            " EXCLUDE GROUP",
+            " EXCLUDE TIES",
+        ]);
+        format!(" {unit} BETWEEN {}{exclude}", edges.join(" AND "))
+    }
+
+    fn windowed(&mut self) -> String {
+        let named = self.rng.percent(30);
+        let mut columns: Vec<_> = (0..self.rng.below(3)).map(|_| self.column()).collect();
+        // A table that is its own index can be read from either end, but not in here.
+        let mut from = if self.columns.iter().any(|name| name == "rowid") {
+            "t NOT INDEXED".to_owned()
+        } else {
+            "(SELECT * FROM t NOT INDEXED LIMIT -1 OFFSET 0) AS t".to_owned()
+        };
+        from += &match self.filter() {
+            filter if filter.contains("id") => String::new(),
+            filter => filter,
+        };
+        for _ in 0..=self.rng.below(3) {
+            let call = self.over(named);
+            columns.push(match self.rng.below(6) {
+                // SQLite forgets the collation of a column here if there are more windows.
+                0 => format!("({call}) IS iif(1, {}, 0)", self.column()),
+                1 => format!("coalesce({call}, {})", self.expression(1)),
+                _ => call,
+            });
+        }
+        let distinct = self.one(&["", "", "", "", "DISTINCT "]);
+        let mut query = format!("SELECT {distinct}{} FROM {from}", columns.join(", "));
+        if self.rng.percent(20) {
+            // Over the groups.
+            let key = self.column();
+            let name = self.one(&["count", "min", "max"]);
+            let own = self.column();
+            query = format!(
+                "SELECT {key}, {name}({own}), sum(count(*)) OVER (ORDER BY {key}{}), \
+                 rank() OVER (ORDER BY {name}({own})) FROM {from} GROUP BY ({key})",
+                self.frame(1)
+            );
+        }
+        if named {
+            // Without a frame, so that others can be based on it.
+            let key = self.column();
+            query += &match self.rng.below(3) {
+                0 => format!(" WINDOW w AS (PARTITION BY {key})"),
+                1 => format!(" WINDOW w AS (ORDER BY {key})"),
+                _ => format!(" WINDOW w AS (PARTITION BY {key} ORDER BY {})", self.unique),
+            };
+        }
+        query
+    }
+
     fn plain(&mut self) -> String {
         let columns = std::mem::take(&mut self.columns);
         let mut parts = Vec::new();
@@ -786,6 +960,14 @@ pub(crate) fn theirs(value: ValueRef<'_>) -> String {
 }
 
 /// Alike for values that some collation takes for equal.
+/// Whether an error comes from one of several conditions. Which of them are looked at
+/// for a row that another one rules out is up to the plan.
+fn is_by_plan(sql: &str, why: &str) -> bool {
+    let filter = sql.split_once(" WHERE ").map(|(_, filter)| filter);
+    why.contains("invalid Unicode escape")
+        && filter.is_some_and(|filter| filter.contains(" AND ") && filter.contains("unistr"))
+}
+
 fn folded(value: &str) -> String {
     if let Some(real) = value.strip_suffix(" real") {
         let real: f64 = real.parse().unwrap_or(f64::NAN);
@@ -977,6 +1159,15 @@ impl Table {
             summary.given_up += 1;
             return Ok(());
         }
+        // A fault or a limit of SQLite, whatever we say.
+        if let Err(error) = &theirs
+            && ["internal query planner error", "at most 64 tables"]
+                .iter()
+                .any(|why| error.to_string().contains(why))
+        {
+            summary.contradicted += 1;
+            return Ok(());
+        }
         // The last has each of what the planner can do by chance.
         let bits = sql.bytes().fold(7_u32, |bits, byte| {
             bits.wrapping_mul(31).wrapping_add(byte.into())
@@ -1017,8 +1208,27 @@ impl Table {
             let ours = match (ours, &theirs) {
                 (Ok(ours), Ok(_)) => ours,
                 (Err(_), Err(_)) => return Ok(()),
-                (Err(ours), Ok(_)) => return Err(format!("we say: {ours}")),
-                (Ok(_), Err(theirs)) => return Err(format!("SQLite says: {theirs}")),
+                (Err(ours), Ok(_)) => {
+                    let why = ours.to_string();
+                    // What is `NULL` in SQLite because of an infinity that left the frame
+                    // can be a sum that is too large.
+                    let infinite = why.contains("integer overflow")
+                        && sql.contains(" OVER ")
+                        && self.has_infinity(sql);
+                    if infinite || is_by_plan(sql, &why) {
+                        summary.contradicted += 1;
+                        return Ok(());
+                    }
+                    return Err(format!("we say: {why}"));
+                }
+                (Ok(_), Err(theirs)) => {
+                    let why = theirs.to_string();
+                    if is_by_plan(sql, &why) {
+                        summary.contradicted += 1;
+                        return Ok(());
+                    }
+                    return Err(format!("SQLite says: {why}"));
+                }
             };
             if lookups {
                 summary.answered += 1;
@@ -1036,14 +1246,77 @@ impl Table {
             let scan = sql.replacen(" FROM t", " FROM t NOT INDEXED", 1);
             if !sql.contains("INDEXED")
                 && let Ok(theirs) = self.their_rows(&scan)
-                && self.same(&scan, defined, ours.0, &theirs).is_ok()
+                && self.same(&scan, defined, ours.0.clone(), &theirs).is_ok()
             {
                 summary.contradicted += 1;
                 return Ok(());
             }
+            // It may still know how a number was written in the JSON it has just made, and
+            // `json_type` then differs from that of the same text.
+            if sql.contains("json_type(json") && sql.contains("0xffffffffffffffff") {
+                summary.contradicted += 1;
+                return Ok(());
+            }
+            // The names of a view's columns can have a random number in them.
+            let made_up = |value: &String| {
+                let end = value
+                    .rsplit_once(':')
+                    .map(|(_, end)| end.trim_end_matches('\''));
+                end.is_some_and(|end| {
+                    end.len() > 3 && end.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            };
+            if sql.contains("pragma_table_") && theirs.iter().flatten().any(made_up) {
+                summary.contradicted += 1;
+                return Ok(());
+            }
+            // It takes a value that leaves a frame out of the sum again, which an infinity
+            // does not survive. With this it adds each frame up anew. Neither need be what we
+            // have: we add up anew only then, and what follows is rounded in another way.
+            if sql.contains(" OVER ") {
+                let mut anew = sql.to_owned();
+                for end in ["PRECEDING", "FOLLOWING", "CURRENT ROW"] {
+                    let whole = format!("{end} EXCLUDE NO OTHERS)");
+                    anew = anew.replace(&format!("{end})"), &whole);
+                }
+                // That has another already.
+                anew = anew.replace(
+                    "EXCLUDE CURRENT ROW EXCLUDE NO OTHERS",
+                    "EXCLUDE CURRENT ROW",
+                );
+                let other = match self.their_rows(&anew) {
+                    Ok(again) => self.same(sql, defined, theirs.clone(), &again).is_err(),
+                    Err(error) => error.to_string().contains("integer overflow"),
+                };
+                if other && self.has_infinity(sql) {
+                    summary.contradicted += 1;
+                    return Ok(());
+                }
+            }
             return Err(format!("by {how}: {what}"));
         }
         Ok(())
+    }
+
+    /// Whether a value in the table or the query counts as an infinity.
+    fn has_infinity(&self, sql: &str) -> bool {
+        let sql = sql.to_ascii_lowercase();
+        // Numbers joined as text can be one too: `1.0e+17` and `99`.
+        if ["9e999", "1e400", "inf", "||"]
+            .iter()
+            .any(|one| sql.contains(one))
+        {
+            return true;
+        }
+        let table = self.schema.table("t");
+        table.is_some_and(|table| {
+            table.columns.iter().any(|column| {
+                let name = column.name.replace('"', "\"\"");
+                let sql = format!("SELECT abs(total(\"{name}\")) FROM t GROUP BY \"{name}\"");
+                let rows = self.their_rows(&format!("{sql} ORDER BY 1 DESC LIMIT 1"));
+                rows.is_ok_and(|rows| rows.concat().concat().to_ascii_lowercase().contains("inf"))
+            })
+        })
     }
 
     /// Whether two results are the same, but for an order that nothing defines.

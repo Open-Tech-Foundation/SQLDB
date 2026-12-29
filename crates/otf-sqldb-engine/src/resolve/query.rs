@@ -1027,7 +1027,7 @@ fn uses(tree: &syntax::Tree, from: syntax::FromId, name: &str) -> bool {
 }
 
 /// Whether two expressions are written the same, but for a `COLLATE` around them.
-pub(super) fn same(out: &Resolved, left: ExprId, right: ExprId) -> bool {
+pub(crate) fn same(out: &Resolved, left: ExprId, right: ExprId) -> bool {
     let inner = |mut expr| {
         while let Expr::Collate(value, _) = out.expr(expr) {
             expr = *value;

@@ -172,6 +172,19 @@ for number, query in enumerate(
     )
 ):
     seed("run", f"joined-{number}", query.encode())
+for number, query in enumerate(
+    (
+        "SELECT row_number() OVER w, rank() OVER w, ntile(3) OVER w, lag(a, 2, b) OVER w FROM t"
+        " WINDOW w AS (PARTITION BY b ORDER BY a DESC)",
+        "SELECT sum(a) OVER (ORDER BY id ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING EXCLUDE TIES),"
+        " nth_value(b, 2) OVER (ORDER BY a GROUPS 1 PRECEDING) FROM t",
+        "SELECT max(a) OVER (ORDER BY a RANGE BETWEEN 1.5 PRECEDING AND 2 FOLLOWING),"
+        " percent_rank() OVER (ORDER BY b NULLS LAST) FROM t ORDER BY 1 LIMIT 4",
+        "SELECT b, count(*), sum(count(*)) FILTER (WHERE b) OVER (ORDER BY b) FROM t GROUP BY b",
+        "SELECT id FROM t WHERE a IN (SELECT first_value(a) OVER (PARTITION BY t.b) FROM t AS u)",
+    )
+):
+    seed("run", f"windows-{number}", query.encode())
 
 # A function by its number in `call.rs`, and arguments: `t` is a text.
 for number, (function, *arguments) in enumerate([
