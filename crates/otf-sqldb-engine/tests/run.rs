@@ -377,7 +377,6 @@ fn what_is_missing_is_named() {
             "SELECT (SELECT sum(a) OVER () FROM t) FROM t",
             "window functions",
         ),
-        ("DELETE FROM t", "writing to generated columns"),
     ] {
         let error = program(&schema, sql).unwrap_err();
         assert!(

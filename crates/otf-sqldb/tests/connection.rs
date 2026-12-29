@@ -152,13 +152,11 @@ fn what_is_asked_wrongly() {
         "REINDEX",
         "PRAGMA journal_mode",
         "PRAGMA journal_mode = DELETE",
-        "ALTER TABLE t ADD u AS (1)",
         "CREATE TEMP TABLE u (a)",
         "CREATE TABLE temp.u (a)",
         "CREATE TEMP VIEW u AS SELECT 1",
         "CREATE VIRTUAL TABLE u USING fts5(a)",
         "CREATE TEMP TRIGGER r AFTER INSERT ON t BEGIN SELECT 1; END",
-        "CREATE TABLE u (a, b AS (a))",
     ] {
         assert_eq!(code(&mut conn, sql), ErrorCode::Unsupported, "{sql}");
     }

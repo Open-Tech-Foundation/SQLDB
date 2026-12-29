@@ -1069,15 +1069,7 @@ impl<'a> Compiler<'a> {
         self.program.cursors = cursor.saturating_add(1);
         let list = count(self.program.lists.len())?;
         self.program.lists.push(Vec::new());
-        let mut values = Vec::with_capacity(places.len());
-        for (column, place) in places.iter().enumerate() {
-            let calculated = place.is_none() && table.rowid_column != Some(column);
-            values.push(if calculated {
-                Some(self.take(2)?)
-            } else {
-                None
-            });
-        }
+        let values = self.calculated(table, &places)?;
         let mut tables = resolved.tables().iter();
         let stored = Stored {
             cursor,
@@ -1091,6 +1083,21 @@ impl<'a> Compiler<'a> {
         self.env_mut()?.stored.insert(id, RowsOf::Table(stored));
         self.open_cursor(cursor, table)?;
         Ok((cursor, list))
+    }
+
+    /// Registers for the columns that are not stored.
+    fn calculated(
+        &mut self,
+        table: &Table,
+        places: &[Option<u32>],
+    ) -> Result<Vec<Option<Register>>> {
+        let places = places.iter().enumerate();
+        places
+            .map(|(column, place)| {
+                let calculated = place.is_none() && table.rowid_column != Some(column);
+                calculated.then(|| self.take(2)).transpose()
+            })
+            .collect()
     }
 
     /// Does nothing if it is open.

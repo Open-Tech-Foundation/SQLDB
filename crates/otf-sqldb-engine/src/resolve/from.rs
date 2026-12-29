@@ -718,7 +718,7 @@ impl<'a> Resolver<'a> {
                 kind: SourceKind::Table(Arc::clone(table)),
                 indexed,
             };
-            self.meet(table);
+            self.meet(&table.name);
             self.searches(table);
             let own = super::Meaning::Table(folded(&table.name));
             self.note_name(context, &name.name, own);
@@ -744,6 +744,9 @@ impl<'a> Resolver<'a> {
             return Err(self.fail_name(context, &name.name, kind));
         };
         self.check(context, Action::ReadTable(&view.name))?;
+        let met = self.met();
+        self.meet(&view.name);
+        let changing = self.met() != met;
         if let Some(IndexedBy::Index(index)) = indexed {
             return Err(missing("index", index));
         }
@@ -766,6 +769,10 @@ impl<'a> Resolver<'a> {
             }
         };
         let answer = self.query(inside, view.create.select, None).await?;
+        if changing {
+            // What it shows can be another after each row.
+            self.with_query(answer.0, |query| query.correlated = true);
+        }
         self.of_view(inside, view, answer)
     }
 

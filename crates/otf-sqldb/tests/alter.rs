@@ -242,7 +242,6 @@ fn names_that_cannot_be_given_or_found() {
         ("ALTER TABLE t ADD oid", "rowid alias"),
         ("ALTER TABLE t ADD x PRIMARY KEY", "PRIMARY KEY"),
         ("ALTER TABLE t ADD x UNIQUE", "UNIQUE"),
-        ("ALTER TABLE t ADD x AS (b)", "adding a generated column"),
         ("ALTER TABLE t ADD x CHECK (y > 1)", "no such column: y"),
         (
             "ALTER TABLE t ADD x CHECK (x <> \"y\")",

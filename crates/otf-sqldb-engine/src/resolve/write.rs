@@ -150,7 +150,12 @@ impl<'a> Resolver<'a> {
                 scope: Some(scope),
                 ..context
             };
-            self.state.borrow_mut().changing = self.table_of(write.target);
+            let name = match what {
+                Writing::Insert(insert) => &insert.table,
+                Writing::Update(update) => &update.table,
+                Writing::Delete(delete) => &delete.table,
+            };
+            self.state.borrow_mut().changing = self.known_as(name);
             let shown = self.returning(context, scope, returning).await;
             self.state.borrow_mut().changing = None;
             let (columns, shown) = shown?;
@@ -165,12 +170,12 @@ impl<'a> Resolver<'a> {
         Ok((id, names))
     }
 
-    /// The name of the table that a source is.
-    fn table_of(&self, source: SourceId) -> Option<Box<str>> {
-        match &self.state.borrow().out.source(source).kind {
-            SourceKind::Table(table) => Some(table.name.clone()),
-            _ => None,
-        }
+    /// What the schema calls the table or view with this name.
+    fn known_as(&self, name: &ObjectName) -> Option<Box<str>> {
+        let text = &name.name.text;
+        let table = self.schema.table(text).map(|table| &table.name);
+        let name = table.or_else(|| self.schema.view(text).map(|view| &view.name));
+        name.cloned()
     }
 
     fn names_of(&self, source: SourceId) -> SourceNames {
@@ -747,6 +752,14 @@ impl<'a> Resolver<'a> {
         }
         let mut triggers = Vec::new();
         self.fire(&goal, &event, None, &mut triggers)?;
+        if let Some(table) = goal.table
+            && (!delete.returning.is_empty() || !triggers.is_empty())
+        {
+            // They see all of a row that goes.
+            for column in 0..table.columns.len() {
+                self.needs(table, column, true);
+            }
+        }
         Ok(Write {
             target: goal.source,
             conflict: None,

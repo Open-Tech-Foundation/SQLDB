@@ -89,7 +89,8 @@ and every case in RESEARCH §1.1 is an ordinary error.
 ## M4: Complete SQL
 
 - [ ] Window functions
-- [ ] Writing to views, generated columns
+- [x] Generated columns: in new tables, `ADD COLUMN`, and rows that have them
+- [x] Writing to views
 - [ ] `VACUUM`, `ANALYZE`
 - [x] The rest of JSON
 - [x] Planner: covering, partial and expression indexes, `OR` over several, an index

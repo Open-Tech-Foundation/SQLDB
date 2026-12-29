@@ -715,7 +715,6 @@ fn what_makes_no_sense_is_refused() {
         ("q AFTER INSERT ON v", ErrorCode::Invalid),
         ("q INSERT ON v", ErrorCode::Invalid),
         ("q INSTEAD OF INSERT ON t", ErrorCode::Invalid),
-        ("q INSTEAD OF INSERT ON v", ErrorCode::Unsupported),
         ("q AFTER INSERT ON sqlite_schema", ErrorCode::Invalid),
         ("sqlite_q AFTER INSERT ON t", ErrorCode::Invalid),
         ("temp.q AFTER INSERT ON t", ErrorCode::Unsupported),

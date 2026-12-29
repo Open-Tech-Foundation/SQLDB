@@ -628,15 +628,15 @@ impl<'a> Resolver<'a> {
         Ok(id)
     }
 
-    /// Notes that a table is read.
-    fn meet(&self, table: &Table) {
+    /// Notes that a table or a view is read.
+    fn meet(&self, name: &str) {
         let mut state = self.state.borrow_mut();
-        if state.changing.as_ref() == Some(&table.name) {
+        if state.changing.as_deref() == Some(name) {
             state.met = state.met.saturating_add(1);
         }
     }
 
-    /// How often `RETURNING` has read the table that changes.
+    /// How often `RETURNING` has read the table or view that changes.
     fn met(&self) -> usize {
         self.state.borrow().met
     }

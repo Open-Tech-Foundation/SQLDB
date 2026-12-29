@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use otf_sqldb_syntax::{Action, Conflict, Options, parse};
+use otf_sqldb_syntax::{Action, Conflict, Options, Parsed, parse};
 
 use crate::affinity::Affinity;
 use crate::error::{Error, ErrorKind, Result};
@@ -440,9 +440,7 @@ impl Lists<'_> {
 
     /// The names and types of a view's columns.
     fn view_columns(&mut self, view: &View) -> Result<Vec<(Box<str>, Box<str>)>> {
-        let sql = format!("SELECT * FROM \"{}\"", view.name.replace('"', "\"\""));
-        let parsed = parse(&sql, 0, &Options::default())?;
-        let parsed = parsed.ok_or_else(|| ErrorKind::Internal("a view".into()))?;
+        let (parsed, sql) = query_of(view)?;
         let (resolved, names) =
             resolve_view(&parsed, &sql, self.schema, self.limits, &mut self.left)?;
         let query = view_query(&resolved);
@@ -638,4 +636,12 @@ fn view_type(resolved: &Resolved, query: &Query, place: usize) -> Box<str> {
         Some(Affinity::Real) => "REAL",
     }
     .into()
+}
+
+/// A query for all that a view shows, and its text.
+pub(crate) fn query_of(view: &View) -> Result<(Parsed, String)> {
+    let sql = format!("SELECT * FROM \"{}\"", view.name.replace('"', "\"\""));
+    let parsed = parse(&sql, 0, &Options::default())?;
+    let parsed = parsed.ok_or_else(|| ErrorKind::Internal("a view".into()))?;
+    Ok((parsed, sql))
 }

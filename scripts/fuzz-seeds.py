@@ -219,6 +219,13 @@ for number, script in enumerate([
     "INSERT INTO p(a) VALUES (7), (8) RETURNING *, rowid, (SELECT count(*) FROM p);"
     "UPDATE p SET id = id + 9 RETURNING b, id IN (SELECT p FROM c);"
     "DELETE FROM p RETURNING a, (SELECT max(a) FROM p); DELETE FROM w RETURNING *",
+    "CREATE TABLE n(a, g1 INT AS (a + 1) UNIQUE, g2 TEXT AS (g1 || a) STORED NOT NULL,"
+    " CHECK (g2 > '')); INSERT INTO n(a) VALUES (1), (2); UPDATE n SET a = a + 5 RETURNING *;"
+    " ALTER TABLE n ADD COLUMN g3 AS (g1 * 2); UPDATE OR REPLACE n SET a = 1; DELETE FROM n",
+    "CREATE VIEW v AS SELECT id, a FROM p; CREATE TRIGGER i INSTEAD OF INSERT ON v BEGIN"
+    " INSERT INTO p(a) VALUES (new.a); END; CREATE TRIGGER u INSTEAD OF UPDATE OF a ON v BEGIN"
+    " UPDATE p SET a = new.a WHERE id = old.id; END; INSERT INTO v VALUES (1, 2) RETURNING *;"
+    " UPDATE v SET a = a + 1 RETURNING (SELECT count(*) FROM v)",
     "PRAGMA recursive_triggers = ON; CREATE TRIGGER r AFTER INSERT ON p WHEN new.id < 9 BEGIN"
     " INSERT INTO p(id) VALUES (new.id + 1); UPDATE c SET p = new.id; SELECT changes(); END;"
     "INSERT INTO p(id) VALUES (4) RETURNING *; REPLACE INTO p(id, a) VALUES (5, 1); DROP TRIGGER r",

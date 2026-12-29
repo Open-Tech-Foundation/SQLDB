@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use otf_sqldb_format::Collation;
-use otf_sqldb_syntax::{Action as Do, Binary, Conflict};
+use otf_sqldb_syntax::{Action as Do, Binary, Child, Conflict, Expr as Written};
 
 use super::{Purpose, Resolver, Rule};
 use crate::affinity::Affinity;
@@ -122,6 +122,10 @@ impl<'a> Resolver<'a> {
             if !seen.insert((folded(&table.name), change.clone())) {
                 continue;
             }
+            let change = match change {
+                Change::Update(columns) => Change::Update(self.with_generated(table, columns)?),
+                change => change,
+            };
             for (place, key) in table.foreign_keys.iter().enumerate() {
                 let touched = match &change {
                     Change::Insert => true,
@@ -199,6 +203,48 @@ impl<'a> Resolver<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Adds the generated columns that change with others.
+    fn with_generated(
+        &self,
+        table: &Table,
+        mut columns: BTreeSet<usize>,
+    ) -> Result<BTreeSet<usize>> {
+        let tree = table.definition.tree();
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); table.columns.len()];
+        for (place, column) in table.columns.iter().enumerate() {
+            let Some(generated) = &column.generated else {
+                continue;
+            };
+            let mut left = vec![generated.value.expr];
+            while let Some(expr) = left.pop() {
+                self.spend(1)?;
+                let expr = tree.expr(expr);
+                if let Written::Column { column, .. } = expr
+                    && let Some(users) = table
+                        .column(&column.text)
+                        .and_then(|used| users.get_mut(used))
+                {
+                    users.push(place);
+                }
+                // There are no queries in them.
+                expr.children(&mut |child| {
+                    if let Child::Expr(expr) = child {
+                        left.push(expr);
+                    }
+                });
+            }
+        }
+        let mut left: Vec<usize> = columns.iter().copied().collect();
+        while let Some(column) = left.pop() {
+            for user in users.get(column).into_iter().flatten() {
+                if columns.insert(*user) {
+                    left.push(*user);
+                }
+            }
+        }
+        Ok(columns)
     }
 
     /// Asks the host whether a foreign key may change rows of its table.

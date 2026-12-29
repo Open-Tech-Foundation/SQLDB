@@ -277,6 +277,43 @@ fn is_set_aside(sql: &str, ours: &Done, theirs: &Done) -> bool {
     if (senseless(ours) || senseless(theirs)) && !same {
         return true;
     }
+    // SQLite refuses this as well where no row refers to the key.
+    let by_key = |error: &Failed| {
+        let message = &error.message;
+        message.starts_with("cannot UPDATE generated column")
+            || message.starts_with("a foreign key cannot change the generated column")
+    };
+    if theirs.as_ref().is_err_and(by_key) && !sql.contains(" SET g")
+        || ours.as_ref().is_err_and(by_key)
+    {
+        return true;
+    }
+    // SQLite takes this and does nothing.
+    // Or reads a trigger with such a statement only once rows can set it off.
+    let no_trigger = |error: &Failed| {
+        error.message.contains("because it is a view")
+            && (error.message.contains("in the trigger")
+                || (theirs.is_ok() && sql.contains(" RETURNING ")))
+    };
+    if ours.as_ref().is_err_and(no_trigger) {
+        return true;
+    }
+    // SQLite reads a trigger only where rows can set it off: not one for rows that a
+    // conflict replaces or updates if nothing given can conflict.
+    let in_trigger = |error: &Failed| {
+        error
+            .message
+            .starts_with("cannot INSERT into generated column")
+            && error.message.contains("in the trigger")
+    };
+    if ours.as_ref().is_err_and(in_trigger) {
+        return true;
+    }
+    // SQLite makes such a table, and refuses rows for it.
+    let loops = |error: &Failed| error.message.contains("generated column loop");
+    if ours.as_ref().is_err_and(loops) {
+        return true;
+    }
     // SQLite undoes the whole transaction for this, though nothing is lost.
     let full = |error: &Failed| error.message.starts_with("database or disk is full");
     if theirs.as_ref().is_err_and(full) && ours.is_err() {
@@ -296,10 +333,18 @@ fn is_set_aside(sql: &str, ours: &Done, theirs: &Done) -> bool {
             .ends_with("is in the primary key, which cannot be NULL");
         let used = error.message.starts_with("cannot drop column ")
             && error.message.contains(" as it is used in the trigger ");
-        altered && (is_kept || used || error.message.ends_with("is yet to be checked"))
+        let broken = error.message.contains(" does not work as it is: cannot ")
+            && error.message.contains(" generated column ");
+        altered && (is_kept || used || broken || error.message.ends_with("is yet to be checked"))
     };
     let refuses = |error: &Failed| error.message == "constraint failed";
     if ours.as_ref().is_err_and(stricter) && theirs.as_ref().err().is_none_or(refuses) {
+        return true;
+    }
+    // What an index asks for is calculated before we look whether the row number is
+    // taken. There, this is an error of `abs()`.
+    let overflows = |error: &Failed| error.message == "integer overflow";
+    if ours.as_ref().is_err_and(overflows) && theirs.as_ref().is_err_and(|own| own.constraint) {
         return true;
     }
     let busy = |error: &Failed| {
@@ -307,6 +352,12 @@ fn is_set_aside(sql: &str, ours: &Done, theirs: &Done) -> bool {
             || error.message == "database disk image is malformed"
     };
     theirs.as_ref().is_err_and(busy) || (ours != theirs && ours.as_ref().is_err_and(wrong_type))
+}
+
+/// Whether SQLite says only this much of a column that is added.
+fn is_vague(ours: &Failed, theirs: &Failed) -> bool {
+    (theirs.message == "NOT NULL constraint failed" && ours.message.starts_with(&theirs.message))
+        || (theirs.message == "constraint failed" && ours.message.starts_with("a value of "))
 }
 
 /// Whether they name the same check that starts with a name in quotes. SQLite then says
@@ -398,6 +449,16 @@ fn opened(path: &Path) -> Result<Connection, String> {
     Ok(connection)
 }
 
+/// Whether SQLite calculates with what is put into a view before it has the type that
+/// it is shown with (`SPEC.md` §2.4).
+fn is_untyped(sql: &str) -> bool {
+    let shown = sql.split_once(" RETURNING ").map_or("", |(_, shown)| shown);
+    let calculated = |sign| shown.contains(sign);
+    sql.starts_with("INSERT")
+        && sql.contains(" INTO w(")
+        && ["(", "||", " + ", "-"].into_iter().any(calculated)
+}
+
 /// Triggers of random statements can take turns for very long.
 const MOST_STEPS: Option<u64> = Some(3_000_000);
 
@@ -465,7 +526,7 @@ fn compare(
                     || ((our.changed, our.in_all) == (their.changed, their.in_all)
                         && our.rows == their.rows)
             }
-            (Err(our), Err(their)) => our.constraint == their.constraint,
+            (Err(our), Err(their)) => our.constraint == their.constraint || is_vague(our, their),
             _ => false,
         };
         // A broken key that SQLite did not see. Only a deferred one may wait.
@@ -487,9 +548,15 @@ fn compare(
             && sql.starts_with("CREATE TRIGGER")
             && sql.contains(" UPDATE OF ");
         let early = |sql: &String| sql.starts_with("CREATE TRIGGER") && !sql.contains(" AFTER ");
+        // `RESEARCH.md` §1.11: or if it looks for them in an index with a generated column.
+        let is_indexed = |sql: &String| sql.contains("INDEX ") && sql.contains("g");
         let miscounted = matches!((&our, &their), (Ok(_), Err(their)) if their.message.starts_with("FOREIGN KEY"))
-            && made.iter().chain(statements).any(early)
-            && our_lines(&mut own, "PRAGMA foreign_key_check").is_ok_and(|rows| rows.0.is_empty());
+            && made
+                .iter()
+                .chain(statements)
+                .any(|sql| early(sql) || is_indexed(sql))
+            // One that makes no sense says nothing of the others.
+            && our_lines(&mut own, "PRAGMA foreign_key_check").map_or(true, |rows| rows.0.is_empty());
         let unseen = matches!((&our, &their), (Err(our), Ok(_)) if our.message.starts_with("FOREIGN KEY"))
             && has_orphans(&connection)
             && !made.iter().any(|sql| sql.contains("DEFERRABLE"));
@@ -545,7 +612,7 @@ fn compare(
                 }
                 summary.returned += our.rows.len().saturating_sub(1) as u64;
                 if let Some(what) = first_difference(&our.rows, &their.rows) {
-                    if guesses(&connection)? {
+                    if guesses(&connection)? || is_untyped(sql) {
                         summary.set_aside += 1;
                         return Ok(None);
                     }
@@ -557,7 +624,7 @@ fn compare(
                 // Foreign keys are independent of all else that can be wrong, so
                 // either may be found first.
                 let foreign = |error: &Failed| error.message.starts_with("FOREIGN KEY");
-                if foreign(our) || foreign(their) {
+                if foreign(our) || foreign(their) || is_vague(our, their) {
                 } else if our.constraint != their.constraint
                     || (our.constraint
                         && our.message != their.message
@@ -583,7 +650,14 @@ fn compare(
             let _ = (ours(&mut own, none), theirs(&connection, none));
         }
         let known = tables(&connection).map_err(text)?;
-        let rows = our_rows(&mut own, &known).map_err(text)?;
+        let rows = match our_rows(&mut own, &known) {
+            // We do not read what cannot be calculated either.
+            Err(error) if error.to_string().contains("generated column loop") => {
+                summary.set_aside += 1;
+                return Ok(None);
+            }
+            rows => rows.map_err(text)?,
+        };
         let their = their_rows(&connection).map_err(text)?;
         if let Some(what) = first_difference(&rows, &their) {
             // Triggers can see in which order a foreign key acts on rows.
@@ -660,9 +734,15 @@ const VALUES: &[&str] = &[
     "1e19",
 ];
 
+/// Generated columns are known by their names. Another that is given fails in both.
+fn is_generated(column: &str) -> bool {
+    let rest = column.strip_prefix('g');
+    rest.is_some_and(|rest| rest.parse::<u8>().is_ok())
+}
+
 struct Writer {
     rng: Rng,
-    /// Tables with their columns, all that can be given.
+    /// Tables with their columns. Those that `is_generated` cannot be given.
     tables: Vec<(String, Vec<String>)>,
     /// What a foreign key can refer to, each with the types of the columns.
     keys: Vec<(Vec<String>, String)>,
@@ -772,6 +852,19 @@ impl Writer {
             own_keys.push((types[..2].to_vec(), format!("{name}(a, b)")));
             own_keys.push((types[..2].to_vec(), name.to_owned()));
         }
+        if self.rng.percent(35) {
+            for name in ["g1", "g2"].iter().take(1 + self.rng.index(2)) {
+                let kind = if strict {
+                    self.one(&["ANY", "TEXT", "INT", "REAL"])
+                } else {
+                    self.one(&["", "INT", "TEXT", "REAL", "NUMERIC"])
+                };
+                let part = self.generated(name, kind, &names);
+                let place = self.rng.index(types.len());
+                parts.insert(place, part);
+                names.push((*name).to_owned());
+            }
+        }
         if self.rng.percent(20) {
             parts.push(format!("UNIQUE (b, a){}", self.conflict(35)));
             own_keys.push((
@@ -877,13 +970,77 @@ impl Writer {
         made
     }
 
+    /// The definition of a generated column.
+    fn generated(&mut self, name: &str, kind: &str, columns: &[String]) -> String {
+        let mut others = columns.to_vec();
+        if self.rng.percent(5) {
+            // Perhaps one that comes later, or itself.
+            others.push(self.one(&["g1", "g2"]).to_owned());
+        }
+        let one = others[self.rng.index(others.len())].clone();
+        let two = others[self.rng.index(others.len())].clone();
+        let value = match self.rng.below(8) {
+            0 => format!("coalesce({one}, {two})"),
+            1 => format!("{one} || {two}"),
+            2 => format!("{one} + {two}"),
+            3 | 4 => one,
+            5 => format!("CASE WHEN {one} < {two} THEN {one} END"),
+            6 => format!("length({one})"),
+            _ => self.expression(&[one]),
+        };
+        let mut part = format!("{name} {kind}{} AS ({value})", self.collation());
+        part += self.one(&["", " STORED", " STORED", " VIRTUAL"]);
+        if self.rng.percent(15) {
+            part += &format!(" NOT NULL{}", self.conflict(35));
+        }
+        if self.rng.percent(15) {
+            part += &format!(" CHECK ({})", self.condition(&[name.to_owned()]));
+        }
+        part
+    }
+
     /// A trigger, with what its rows can say in a table that logs them.
     fn trigger(&mut self) -> String {
+        let place = self.rng.index(self.tables.len());
+        self.trigger_on(place)
+    }
+
+    /// A view of one table, that can be written to once it has triggers.
+    fn view(&mut self) -> String {
         let (table, columns) = self.tables[self.rng.index(self.tables.len())].clone();
+        let shown: Vec<_> = (0..2 + self.rng.below(3))
+            .map(|place| {
+                let value = if self.rng.percent(60) {
+                    columns[self.rng.index(columns.len())].clone()
+                } else {
+                    self.expression(&columns)
+                };
+                format!("{value} AS v{place}")
+            })
+            .collect();
+        let names = (0..shown.len()).map(|place| format!("v{place}")).collect();
+        self.tables.push(("w".to_owned(), names));
+        let distinct = self.one(&["", "", "", "DISTINCT "]);
+        let filter = if self.rng.percent(30) {
+            format!(" WHERE {}", self.condition(&columns))
+        } else {
+            String::new()
+        };
+        let limit = self.one(&["", "", "", " LIMIT 4"]);
+        let shown = shown.join(", ");
+        format!("CREATE VIEW w AS SELECT {distinct}{shown} FROM {table} NOT INDEXED{filter}{limit}")
+    }
+
+    fn trigger_on(&mut self, place: usize) -> String {
+        let (table, columns) = self.tables[place].clone();
         // What it does is seen, so the order of rows is too.
         self.related = true;
         let name = format!("r{}", self.rng.below(5));
-        let time = self.one(&["BEFORE ", "AFTER ", "AFTER ", ""]);
+        let time = if (table == "w") == self.rng.percent(98) {
+            "INSTEAD OF "
+        } else {
+            self.one(&["BEFORE ", "AFTER ", "AFTER ", ""])
+        };
         let (event, rows) = match self.rng.below(4) {
             0 | 1 => ("INSERT".to_owned(), &["new"][..]),
             2 => ("DELETE".to_owned(), &["old"][..]),
@@ -929,6 +1086,13 @@ impl Writer {
         let (one, two) = (self.seen(seen), self.seen(seen));
         // SQLite may go through an index here, and nothing can be said against it. So no
         // condition that one is good for.
+        let given = columns.iter().find(|name| !is_generated(name));
+        let given = given.unwrap_or(&column).clone();
+        let set = if is_generated(&column) {
+            &given
+        } else {
+            &column
+        };
         let filter = format!("WHERE +{column} = {two}");
         let or = self.or();
         match self.rng.below(16) {
@@ -945,7 +1109,7 @@ impl Writer {
                     values.join(", ")
                 )
             }
-            8..=10 => format!("UPDATE{or} {table} SET {column} = {one} {filter}"),
+            8..=10 => format!("UPDATE{or} {table} SET {set} = {one} {filter}"),
             11 | 12 => format!("DELETE FROM {table} {filter}"),
             13 => {
                 let how = self.one(&["ABORT", "FAIL", "ROLLBACK"]);
@@ -959,7 +1123,13 @@ impl Writer {
     /// The columns that this can be given for, mostly all.
     fn some(&mut self, columns: &[String]) -> Vec<String> {
         let mut some: Vec<_> = columns.to_vec();
-        some.retain(|name| self.rng.percent(if name == "id" { 40 } else { 88 }));
+        some.retain(|name| {
+            self.rng.percent(match name.as_str() {
+                "id" => 40,
+                name if is_generated(name) => 1,
+                _ => 88,
+            })
+        });
         if some.is_empty() {
             some.push(columns[0].clone());
         }
@@ -998,7 +1168,10 @@ impl Writer {
             }
             let set: Vec<_> = (0..1 + self.rng.index(2))
                 .map(|_| {
-                    let column = &columns[self.rng.index(columns.len())];
+                    let mut column = &columns[self.rng.index(columns.len())];
+                    if is_generated(column) {
+                        column = &columns[0];
+                    }
                     let other = &columns[self.rng.index(columns.len())];
                     let value = match self.rng.below(6) {
                         0..=2 => format!("excluded.{other}"),
@@ -1088,6 +1261,12 @@ impl Writer {
         }
         let or = self.or();
         let all = columns.clone();
+        if self.rng.percent(97) {
+            columns.retain(|column| !is_generated(column));
+        }
+        if columns.is_empty() {
+            columns.clone_from(&all);
+        }
         let first = self.rng.index(columns.len());
         columns.rotate_left(first);
         columns.truncate(1 + self.rng.index(2));
@@ -1172,6 +1351,15 @@ impl Writer {
                     new.clone_into(&mut self.tables[place].1[at]);
                 }
                 format!("ALTER TABLE {table} RENAME COLUMN {column} TO {new}")
+            }
+            5 if self.rng.percent(50) => {
+                let new = self.one(&["g1", "g3", "g4"]);
+                let kind = self.one(&["", "", "INT", "TEXT", "REAL", "ANY"]);
+                let made = self.generated(new, kind, &columns);
+                if done && !made.contains("STORED") && !columns.iter().any(|own| own == new) {
+                    self.tables[place].1.push(new.to_owned());
+                }
+                format!("ALTER TABLE {table} ADD COLUMN {made}")
             }
             5 | 6 => {
                 let kind = self.one(&["", "", "INT", "TEXT", "REAL", "ANY"]);
@@ -1321,8 +1509,18 @@ pub fn round(directory: &Path, seed: u64) -> Result<Summary, String> {
     if writer.rng.percent(50) {
         writer.triggers = true;
         made.push("CREATE TABLE log(n INTEGER PRIMARY KEY, what, x, y)".to_owned());
-        for _ in 0..1 + writer.rng.below(4) {
-            let trigger = writer.trigger();
+        let view = writer.rng.percent(35);
+        if view {
+            let view = writer.view();
+            writer.made.push(view.clone());
+            made.push(view);
+        }
+        for number in 0..1 + writer.rng.below(4) {
+            let trigger = if view && number < 2 {
+                writer.trigger_on(writer.tables.len() - 1)
+            } else {
+                writer.trigger()
+            };
             writer.made.push(trigger.clone());
             made.push(trigger);
         }

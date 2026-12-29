@@ -128,9 +128,13 @@ exactly.
 | Some values that `UPDATE` overwrites, or that have a `FROM` beside them, can be a row value or an aggregate | An error |
 | A view's row number can be given a value, which is lost | An error |
 | `RETURNING` on a view that no trigger lets you write to is accepted, and does nothing | An error |
+| `RETURNING` of an `INSERT` into a view can show a value as `1.0` and calculate with it as `1`, or find that it is not `IN` a list that has it | It calculates with what it shows |
+| `INSTEAD OF UPDATE OF` a column that the view does not have is accepted, and never runs | An error |
 | The alias of a view that is written to is unknown in `WHERE` | Known |
 | A trigger for `UPDATE OF` a column that is not there is accepted, and never runs | An error |
-| From a table with a stored generated column that needs its own value, which no row can be put into, rows can be deleted and that column read | An error naming the column |
+| A table with a stored generated column that needs its own value can be made. No row can be put into it, but that column can be read | An error naming the column |
+| `ADD COLUMN` of a generated column with `REFERENCES` leaves rows without their parent | An error if the column is not `NULL` in some row |
+| Where a foreign key would change a generated column, no key of the parent can be changed or deleted | An error if a row refers to that key |
 | A foreign key that a trigger keeps from acting, or whose row a `BEFORE` trigger changes, can fail though no key is broken, as SQLite counts them | It fails if a row is left without its parent |
 | A row that a trigger does not let go is overwritten by `REPLACE`, if the conflict is about the key of a `WITHOUT ROWID` table | An error, as for any other key |
 | A trigger may not delete from a table while `UPDATE OR REPLACE` replaces a row of it | It may |
@@ -206,7 +210,7 @@ the end of the text and ignores the rest. Values bound to parameters may hold on
 | Area | Must | Later |
 |---|---|---|
 | Tables | `CREATE`/`DROP TABLE`, `IF [NOT] EXISTS`, `AS SELECT`, `STRICT`, `WITHOUT ROWID`, `AUTOINCREMENT`, `TEMP` | |
-| `ALTER TABLE` | `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN … SET/DROP NOT NULL`, `ADD … CHECK`, `DROP CONSTRAINT` | Adding a generated column |
+| `ALTER TABLE` | `RENAME TO`, `RENAME COLUMN`, `ADD COLUMN`, `DROP COLUMN`, `ALTER COLUMN … SET/DROP NOT NULL`, `ADD … CHECK`, `DROP CONSTRAINT` | |
 | Constraints | `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, `DEFAULT`, `COLLATE`, `ON CONFLICT`; foreign keys with every action, composite and deferred | |
 | Columns | Generated, stored and virtual | |
 | Indexes | Unique, multi-column, `DESC`, partial, on expressions; `REINDEX` | |

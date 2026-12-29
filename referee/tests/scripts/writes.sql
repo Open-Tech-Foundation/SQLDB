@@ -762,3 +762,30 @@ ALTER TABLE p RENAME COLUMN c TO d;
 ALTER TABLE p RENAME COLUMN a TO "g g";
 INSERT INTO log(x) VALUES (1);
 SELECT * FROM p;
+
+-- A view gives an update the types of its columns, and an insert only reals.
+CREATE TABLE t(id INTEGER PRIMARY KEY, a REAL, b TEXT, c NUMERIC, d);
+INSERT INTO t VALUES (1, 1, 1, 1, 1), (2, 2, 'x', '2', NULL);
+CREATE TABLE log(n INTEGER PRIMARY KEY, what);
+CREATE VIEW v AS SELECT *, c + 1 AS e FROM t;
+CREATE TRIGGER i INSTEAD OF INSERT ON v BEGIN INSERT INTO log(what) VALUES (quote(new.id) || quote(new.a) || quote(new.b) || quote(new.c) || quote(new.d) || quote(new.e)); INSERT INTO t VALUES (new.id, new.a, new.b, new.c, new.d); END;
+CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN INSERT INTO log(what) VALUES (quote(old.a) || quote(new.id) || quote(new.a) || quote(new.b) || quote(new.c) || quote(new.d) || quote(new.e)); UPDATE t SET a = new.a, d = new.d WHERE id = old.id; END;
+CREATE TRIGGER d INSTEAD OF DELETE ON v WHEN old.c < '3' BEGIN DELETE FROM t WHERE id = old.id; END;
+--
+INSERT INTO v VALUES (NULL, 3, 3, '3', '3', '3'), ('9', '4', 4, 4.0, 4, 4) RETURNING *;
+UPDATE v SET id = '7', a = 5, b = 5, c = '5', d = '5', e = '5' WHERE e > 2 RETURNING *;
+UPDATE v SET (d, a) = (SELECT count(*), 8 FROM v) RETURNING d, (SELECT count(*) FROM v WHERE a = 8);
+DELETE FROM v WHERE a = 8 RETURNING id, (SELECT count(*) FROM v);
+DROP VIEW v;
+
+-- A whole number that a view has in a column for reals is a real to its triggers.
+CREATE TABLE t(a REAL, b);
+INSERT INTO t VALUES (1, 1);
+CREATE TABLE log(n INTEGER PRIMARY KEY, what);
+CREATE VIEW v AS SELECT a, b FROM t UNION ALL SELECT 5, 2;
+CREATE TRIGGER d INSTEAD OF DELETE ON v BEGIN INSERT INTO log(what) VALUES (quote(old.a)); END;
+CREATE TRIGGER u INSTEAD OF UPDATE ON v BEGIN INSERT INTO log(what) VALUES (quote(old.a) || quote(new.a)); END;
+--
+DELETE FROM v RETURNING a, b;
+UPDATE v SET b = 3 RETURNING *;
+UPDATE v SET b = a RETURNING *;

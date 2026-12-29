@@ -40,7 +40,7 @@ Each is used on a new database, and the measure is what SQLite gives. ✅ is the
 rows and errors, and — is an error. `tsr compare` runs them and writes these tables.
 
 <!-- features: written by `tsr compare` -->
-Of 53 features, SQLDB has 43 and Turso 43.
+Of 53 features, SQLDB has 45 and Turso 43.
 
 | Tables | SQLDB | Turso |
 |---|---|---|
@@ -50,14 +50,14 @@ Of 53 features, SQLDB has 43 and Turso 43.
 | `STRICT` tables | ✅ | ✅ |
 | `WITHOUT ROWID` tables | ✅ | 🧪 behind a flag |
 | Temporary tables | — | ✅ |
-| Generated columns | — | 🧪 behind a flag |
+| Generated columns | ✅ | 🧪 behind a flag |
 | Foreign keys with actions | ✅ | ✅ |
 | Deferred foreign keys | ✅ | ✅ |
 | `ALTER TABLE`: rename, add and drop columns | ✅ | ✅ |
 | Views | ✅ | ✅ |
 | Indexes: unique, partial, on expressions | ✅ | ✅ |
 | Triggers | ✅ | ✅ |
-| Triggers on views (`INSTEAD OF`) | — | — |
+| Triggers on views (`INSTEAD OF`) | ✅ | — |
 
 | Writing | SQLDB | Turso |
 |---|---|---|

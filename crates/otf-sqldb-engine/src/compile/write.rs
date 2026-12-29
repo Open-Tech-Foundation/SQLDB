@@ -19,7 +19,7 @@ use otf_sqldb_syntax::{Action, Binary, Conflict, TriggerTime};
 
 use super::{
     Compiler, Env, Inspection, Label, Output, Routine, RowsOf, Stored, Use, count, default,
-    internal, key_order, layout, unsupported,
+    internal, key_order, layout,
 };
 use crate::affinity::Affinity;
 use crate::error::{Constraint, ConstraintKind, Result, Undoes};
@@ -181,6 +181,9 @@ struct Target<'a> {
     /// Without row numbers, the place among the indexes of the key that the rows are
     /// found by, and its columns.
     key: Option<(usize, Vec<usize>)>,
+    /// The generated columns with what each is made of, in an order in which each comes
+    /// after those that it needs.
+    generated: Vec<(usize, ExprId, BTreeSet<usize>)>,
 }
 
 impl Target<'_> {
@@ -422,10 +425,7 @@ impl<'a> Compiler<'a> {
             let SourceKind::Fired(of) = &resolved.source(*source).kind else {
                 return Err(internal("the row of a trigger"));
             };
-            let SourceKind::Table(table) = &resolved.source(*of).kind else {
-                return Err(unsupported("triggers of views, for now"));
-            };
-            let rowid = self.take(table.columns.len().saturating_add(1))?;
+            let rowid = self.take(self.columns_of(*of)?.saturating_add(1))?;
             let list = count(self.program.lists.len())?;
             self.program.lists.push(Vec::new());
             let first = rowid.saturating_add(1);
@@ -499,7 +499,7 @@ impl<'a> Compiler<'a> {
     /// Runs the triggers of a kind, with the rows they are about.
     fn fire(
         &mut self,
-        target: &Target<'a>,
+        width: usize,
         fired: &[FiredId],
         time: TriggerTime,
         rows: [Option<New>; 2],
@@ -513,7 +513,6 @@ impl<'a> Compiler<'a> {
             let first = match given {
                 Some(first) => first,
                 None => {
-                    let width = target.table.columns.len();
                     let there = rows.iter().flatten().count();
                     let first = self.take(width.saturating_add(1).saturating_mul(there))?;
                     let mut to = first;
@@ -546,10 +545,10 @@ impl<'a> Compiler<'a> {
     fn write(&mut self, id: WriteId) -> Result<()> {
         let resolved = self.resolved;
         let write = resolved.write(id);
-        let SourceKind::Table(table) = &resolved.source(write.target).kind else {
-            return Err(unsupported("writing to views, for now"));
-        };
         self.program.writes = true;
+        let SourceKind::Table(table) = &resolved.source(write.target).kind else {
+            return self.write_view(id, write);
+        };
         let target = self.target(table)?;
         let scans = self.scans;
         let select = scans.rows.get(id.0 as usize);
@@ -652,7 +651,13 @@ impl<'a> Compiler<'a> {
             _ => Some(self.old_row(target, row, how.next)?),
         };
         let rows = [old, None];
-        self.fire(target, how.fired, TriggerTime::Before, rows, how.next)?;
+        self.fire(
+            target.table.columns.len(),
+            how.fired,
+            TriggerTime::Before,
+            rows,
+            how.next,
+        )?;
         let found = self.remove(target, row)?;
         self.emit(I::JumpUnless {
             value: found,
@@ -662,7 +667,13 @@ impl<'a> Compiler<'a> {
         if let Some(old) = old {
             self.show(old)?;
         }
-        self.fire(target, how.fired, TriggerTime::After, rows, how.next)
+        self.fire(
+            target.table.columns.len(),
+            how.fired,
+            TriggerTime::After,
+            rows,
+            how.next,
+        )
     }
 
     /// Keeps what `RETURNING` shows of a row, which was just written or removed. What
@@ -945,13 +956,6 @@ impl<'a> Compiler<'a> {
         let own = tables.find(|own| own.table.name == table.name);
         let own = own.ok_or_else(|| internal("the definition of a table"))?;
         let table: &'a Table = &own.table;
-        if table
-            .columns
-            .iter()
-            .any(|column| column.generated.is_some())
-        {
-            return Err(unsupported("writing to generated columns, for now"));
-        }
         for part in table.indexes.iter().flat_map(|index| &index.parts) {
             if let Some(name) = &part.collation
                 && collation(name).is_none()
@@ -976,7 +980,41 @@ impl<'a> Compiler<'a> {
                 .ok_or_else(|| internal("a table that is not stored"))?,
             places: layout(table)?,
             key,
+            generated: self.generated_of(own)?,
         })
+    }
+
+    fn generated_of(&self, own: &TableExprs) -> Result<Vec<(usize, ExprId, BTreeSet<usize>)>> {
+        let mut left = Vec::new();
+        for (column, expr) in own.generated.iter().enumerate() {
+            let Some(expr) = *expr else { continue };
+            let mut uses = BTreeSet::new();
+            self.resolved.walk(vec![expr], Vec::new(), &mut |_, expr| {
+                if let crate::resolved::Expr::Column(source, used) = expr
+                    && *source == own.row
+                {
+                    uses.insert(*used);
+                }
+                true
+            });
+            left.push((column, expr, uses));
+        }
+        let mut waiting: BTreeSet<usize> = left.iter().map(|(column, ..)| *column).collect();
+        let mut ordered = Vec::with_capacity(left.len());
+        while !left.is_empty() {
+            let (ready, rest): (Vec<_>, Vec<_>) = left
+                .into_iter()
+                .partition(|(_, _, uses)| waiting.is_disjoint(uses));
+            if ready.is_empty() {
+                return Err(internal("generated columns that need each other"));
+            }
+            for (column, ..) in &ready {
+                waiting.remove(column);
+            }
+            ordered.extend(ready);
+            left = rest;
+        }
+        Ok(ordered)
     }
 
     /// Whether a query of a statement reads a table that it changes, itself or through
@@ -1142,10 +1180,11 @@ impl<'a> Compiler<'a> {
                 table: target.table,
                 own: Some(target.own),
                 places: target.places.clone(),
-                values: vec![None; target.places.len()],
+                values: self.calculated(target.table, &target.places)?,
                 list,
                 index: None,
             };
+            self.emit(I::Clear { list })?;
             env.stored.insert(*source, RowsOf::Table(stored));
         }
         Ok((cursor, self.new_env(env)))
@@ -1274,6 +1313,7 @@ impl<'a> Compiler<'a> {
         let values = values.ok_or_else(|| internal("the values of a table"))?;
         // Those that take their default for `NULL` are checked last, as in SQLite.
         let (mut first, mut last) = (Vec::new(), Vec::new());
+        let mut replaced = false;
         for (place, column) in table.columns.iter().enumerate() {
             let unchanged = changed.is_some_and(|changed| !changed.contains(&place));
             if !column.not_null || table.rowid_column == Some(place) || unchanged {
@@ -1289,12 +1329,20 @@ impl<'a> Compiler<'a> {
                 self.here(null)?;
                 self.value(default, value)?;
                 self.here(right)?;
+                replaced = true;
                 last.push((column, value, Conflict::Abort));
             } else {
                 // Without a default there is nothing to replace it with.
                 let conflict = conflict.filter(|conflict| *conflict != Conflict::Replace);
-                first.push((column, value, conflict.unwrap_or(Conflict::Abort)));
+                let list = match column.generated {
+                    Some(_) => &mut last,
+                    None => &mut first,
+                };
+                list.push((column, value, conflict.unwrap_or(Conflict::Abort)));
             }
+        }
+        if replaced {
+            self.calculate(target, new, changed)?;
         }
         for (column, value, conflict) in first.into_iter().chain(last) {
             if conflict == Conflict::Ignore {
@@ -1317,7 +1365,7 @@ impl<'a> Compiler<'a> {
             }
             self.emit(I::NotNull { value, failure })?;
         }
-        self.conform(target, new)?;
+        self.conform(target, new, true)?;
         let conflict = how.conflict.unwrap_or(Conflict::Abort);
         for (check, (name, text)) in values.checks.iter().zip(&table.checks) {
             if changed.is_some_and(|changed| !self.is_about(target, *check, changed)) {
@@ -1357,11 +1405,64 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    fn conform(&mut self, target: &Target<'a>, new: New) -> Result<()> {
+    /// Calculates the generated columns of a row whose other values are known. Of an
+    /// update, only the `changed` ones, as the indexes have the others as they are.
+    fn calculate(
+        &mut self,
+        target: &Target<'a>,
+        new: New,
+        changed: Option<&BTreeSet<usize>>,
+    ) -> Result<()> {
+        let is_new = |column: usize| changed.is_none_or(|changed| changed.contains(&column));
+        if target.generated.is_empty() {
+            return Ok(());
+        }
+        // They see the others as they will be stored. SQLite looks at the types then too
+        // if none of them changes.
+        self.conform(target, new, false)?;
+        for (column, expr, _) in &target.generated {
+            if !is_new(*column) {
+                continue;
+            }
+            let own = target.table.columns.get(*column);
+            let own = own.ok_or_else(|| internal("a generated column"))?;
+            let value = new.first.saturating_add(count(*column)?);
+            self.in_env(new.env, |own| own.value(*expr, value))?;
+            // Of a strict table, one that is not stored is refused before `NOT NULL` is
+            // looked at, as in SQLite.
+            let stored = own.generated.as_ref().is_some_and(|how| how.stored);
+            if stored || !target.table.strict() {
+                self.emit(I::Convert {
+                    value,
+                    affinity: own.affinity,
+                })?;
+            } else {
+                self.shaped(target.table, vec![Some(own)], value)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives values the types of their columns, or refuses them. The generated ones are
+    /// left alone until they are there.
+    fn conform(&mut self, target: &Target<'a>, new: New, generated: bool) -> Result<()> {
         let table = target.table;
         let columns = table.columns.iter().enumerate().map(|(place, column)| {
             let numbered = table.rowid_column == Some(place);
-            (!numbered).then(|| ShapeColumn {
+            let known = generated || column.generated.is_none();
+            (known && !numbered).then_some(column)
+        });
+        self.shaped(table, columns.collect(), new.first)
+    }
+
+    fn shaped(
+        &mut self,
+        table: &Table,
+        columns: Vec<Option<&crate::table::Column>>,
+        first: Register,
+    ) -> Result<()> {
+        let columns = columns.into_iter().map(|column| {
+            column.map(|column| ShapeColumn {
                 name: column.name.clone(),
                 type_name: column.type_name.clone(),
                 affinity: column.affinity,
@@ -1376,7 +1477,7 @@ impl<'a> Compiler<'a> {
         self.program.shapes.push(shape);
         self.emit(I::Conform {
             shape: place,
-            first: new.first,
+            first,
         })
     }
 
@@ -1505,13 +1606,25 @@ impl<'a> Compiler<'a> {
                         self.remove(target, row)?;
                     } else {
                         let old = [Some(self.old_row(target, row, free)?), None];
-                        self.fire(target, how.replaced, TriggerTime::Before, old, free)?;
+                        self.fire(
+                            target.table.columns.len(),
+                            how.replaced,
+                            TriggerTime::Before,
+                            old,
+                            free,
+                        )?;
                         let found = self.remove(target, row)?;
                         self.emit(I::JumpUnless {
                             value: found,
                             at: free,
                         })?;
-                        self.fire(target, how.replaced, TriggerTime::After, old, free)?;
+                        self.fire(
+                            target.table.columns.len(),
+                            how.replaced,
+                            TriggerTime::After,
+                            old,
+                            free,
+                        )?;
                     }
                     replaced = true;
                 }
@@ -1733,42 +1846,8 @@ impl<'a> Compiler<'a> {
         let sequence = sequence.map(count).transpose()?;
         // `DEFAULT VALUES` gives nothing.
         let fields = if rows.is_some() { fields } else { &[] };
-        let given = self.take(fields.len())?;
-        let (top, next, done) = (self.label()?, how.next, self.label()?);
-        match rows {
-            None => {}
-            Some((query, true)) => {
-                let called = self.routine(query, Use::Store)?;
-                self.emit(I::Enter { at: called.label })?;
-                let place = self.take(1)?;
-                self.emit(I::Integer {
-                    value: 0,
-                    to: place,
-                })?;
-                self.here(top)?;
-                self.emit(I::Fetch {
-                    store: called.place,
-                    place,
-                    first: given,
-                    at: done,
-                })?;
-            }
-            Some((query, false)) => {
-                let (routine, ended) = (self.take(1)?, self.take(1)?);
-                let start = self.coroutine(query, given, routine, ended)?;
-                self.emit(I::Start { routine, at: start })?;
-                self.emit(I::Integer {
-                    value: 0,
-                    to: ended,
-                })?;
-                self.here(top)?;
-                self.emit(I::Swap { routine })?;
-                self.emit(I::JumpIf {
-                    value: ended,
-                    at: done,
-                })?;
-            }
-        }
+        let next = how.next;
+        let (given, top, done) = self.rows_given(fields.len(), rows)?;
         let find = |field: Field| {
             let place = fields.iter().position(|own| *own == Some(field));
             place.map(|place| count(place).map(|place| given.saturating_add(place)))
@@ -1827,9 +1906,16 @@ impl<'a> Compiler<'a> {
                 self.here(ready)?;
             }
             self.number_row(target, seen)?;
-            self.conform(target, seen)?;
+            self.calculate(target, seen, None)?;
+            self.conform(target, seen, true)?;
             let rows = [None, Some(seen)];
-            self.fire(target, how.fired, TriggerTime::Before, rows, next)?;
+            self.fire(
+                target.table.columns.len(),
+                how.fired,
+                TriggerTime::Before,
+                rows,
+                next,
+            )?;
         }
         if let Some(rowid) = new.rowid {
             let (none, ready) = (self.label()?, self.label()?);
@@ -1853,6 +1939,7 @@ impl<'a> Compiler<'a> {
             }
         }
         self.number_row(target, new)?;
+        self.calculate(target, new, None)?;
         self.check_row(target, new, None, how)?;
         let entries = self.entries(target, new.env, &target.indexes())?;
         let replaced = self.check_unique(target, new, &entries, None, how)?;
@@ -1872,12 +1959,193 @@ impl<'a> Compiler<'a> {
         })?;
         self.show(new)?;
         let written = [None, Some(new)];
-        self.fire(target, how.fired, TriggerTime::After, written, next)?;
+        self.fire(
+            target.table.columns.len(),
+            how.fired,
+            TriggerTime::After,
+            written,
+            next,
+        )?;
         self.here(next)?;
         if rows.is_some() {
             self.emit(I::Jump { at: top })?;
         }
         self.here(done)
+    }
+
+    /// Starts a loop over the rows that an insert gives. Returns where their values are,
+    /// where the loop goes on and where it ends.
+    fn rows_given(
+        &mut self,
+        width: usize,
+        rows: Option<(QueryId, bool)>,
+    ) -> Result<(Register, Label, Label)> {
+        let given = self.take(width)?;
+        let (top, done) = (self.label()?, self.label()?);
+        match rows {
+            None => {}
+            Some((query, true)) => {
+                let called = self.routine(query, Use::Store)?;
+                self.emit(I::Enter { at: called.label })?;
+                let place = self.take(1)?;
+                self.emit(I::Integer {
+                    value: 0,
+                    to: place,
+                })?;
+                self.here(top)?;
+                self.emit(I::Fetch {
+                    store: called.place,
+                    place,
+                    first: given,
+                    at: done,
+                })?;
+            }
+            Some((query, false)) => {
+                let (routine, ended) = (self.take(1)?, self.take(1)?);
+                let start = self.coroutine(query, given, routine, ended)?;
+                self.emit(I::Start { routine, at: start })?;
+                self.emit(I::Integer {
+                    value: 0,
+                    to: ended,
+                })?;
+                self.here(top)?;
+                self.emit(I::Swap { routine })?;
+                self.emit(I::JumpIf {
+                    value: ended,
+                    at: done,
+                })?;
+            }
+        }
+        Ok((given, top, done))
+    }
+
+    /// How many columns a table or a view has.
+    fn columns_of(&self, source: SourceId) -> Result<usize> {
+        match &self.resolved.source(source).kind {
+            SourceKind::Table(table) => Ok(table.columns.len()),
+            SourceKind::Query(query) => Ok(self.resolved.query(*query).columns.len()),
+            _ => Err(internal("what is written to")),
+        }
+    }
+
+    /// Shows whole numbers as reals in the columns of a view that are for reals, as those
+    /// of a table do. That is all the types of a view do to its values.
+    fn reals(&mut self, view: SourceId, first: Register) -> Result<()> {
+        if let SourceKind::Query(query) = &self.resolved.source(view).kind {
+            for (column, value) in self.resolved.query(*query).columns.iter().zip(first..) {
+                if column.affinity == Some(Affinity::Real) {
+                    self.emit(I::Widen { value })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets off the triggers of a view, which do all that is done.
+    fn write_view(&mut self, id: WriteId, write: &'a crate::resolved::Write) -> Result<()> {
+        let (view, resolved) = (write.target, self.resolved);
+        let width = self.columns_of(view)?;
+        let fired = &write.triggers;
+        let row = |first, env| New {
+            rowid: None,
+            first,
+            env,
+        };
+        let set = match &write.kind {
+            WriteKind::Insert { fields, rows, .. } => {
+                let fields = if rows.is_some() { &**fields } else { &[] };
+                let (given, top, done) =
+                    self.rows_given(fields.len(), rows.map(|rows| (rows, true)))?;
+                let next = self.label()?;
+                let first = self.take(width)?;
+                for (column, to) in (0..width).zip(first..) {
+                    let place = fields
+                        .iter()
+                        .position(|own| *own == Some(Field::Column(column)));
+                    match place {
+                        Some(place) => {
+                            let from = given.saturating_add(count(place)?);
+                            self.emit(I::Copy { from, to })?;
+                        }
+                        None => {
+                            let constant = self.constant(OwnedValue::Null)?;
+                            self.emit(I::Constant { constant, to })?;
+                        }
+                    }
+                }
+                self.reals(view, first)?;
+                let new = row(first, self.env);
+                let both = [None, Some(new)];
+                self.fire(width, fired, TriggerTime::InsteadOf, both, next)?;
+                self.show(new)?;
+                self.here(next)?;
+                if rows.is_some() {
+                    self.emit(I::Jump { at: top })?;
+                }
+                return self.here(done);
+            }
+            WriteKind::Update { set, .. } => &**set,
+            WriteKind::Delete { .. } => &[],
+        };
+        // The rows are all found before the first trigger can change what the view
+        // shows, and so is what they are set to.
+        let widths: Vec<_> = set.iter().map(|set| resolved.width(set.value)).collect();
+        let whole = width.saturating_add(widths.iter().sum());
+        let store = count(self.program.stores.len())?;
+        self.program.stores.push(count(whole)?);
+        let old = self.take(whole)?;
+        let values = old.saturating_add(count(width)?);
+        let select = self.scans.rows.get(id.0 as usize);
+        let select = select.ok_or_else(|| internal("a statement that writes"))?;
+        let outside = self.env;
+        self.nest();
+        let done = self.label()?;
+        let opened = self.open(select, &[], &mut Output::none(done), done)?;
+        for (column, to) in (0..width).zip(old..) {
+            self.column((view, column), None, to)?;
+        }
+        self.reals(view, old)?;
+        for (column, from) in (0..width).zip(old..) {
+            self.env_mut()?.columns.insert((view, Some(column)), from);
+        }
+        let mut to = values;
+        for (set, width) in set.iter().zip(&widths) {
+            self.value(set.value, to)?;
+            to = to.saturating_add(count(*width)?);
+        }
+        self.emit(I::Put { store, first: old })?;
+        self.end(opened)?;
+        self.here(done)?;
+        self.env = outside;
+        let top = self.loop_over(store, old)?;
+        let before = row(old, self.env);
+        if matches!(write.kind, WriteKind::Delete { .. }) {
+            let rows = [Some(before), None];
+            self.fire(width, fired, TriggerTime::InsteadOf, rows, top)?;
+            self.show(before)?;
+            return self.over(top);
+        }
+        let new = row(self.take(width)?, self.env);
+        self.copy_row(old, new.first, width)?;
+        let fields = set.iter().flat_map(|set| &set.fields);
+        for (field, from) in fields.zip(values..) {
+            if let Some(Field::Column(column)) = field {
+                let to = new.first.saturating_add(count(*column)?);
+                self.emit(I::Copy { from, to })?;
+            }
+        }
+        // Unlike an insert, this gives values the types that the columns have.
+        if let SourceKind::Query(query) = &resolved.source(view).kind {
+            for (column, value) in resolved.query(*query).columns.iter().zip(new.first..) {
+                if let Some(affinity) = column.affinity {
+                    self.emit(I::Convert { value, affinity })?;
+                }
+            }
+        }
+        let rows = [Some(before), Some(new)];
+        self.fire(width, fired, TriggerTime::InsteadOf, rows, top)?;
+        self.show(new)?;
+        self.over(top)
     }
 
     /// Whether some of the triggers run at this time.
@@ -1930,6 +2198,11 @@ impl<'a> Compiler<'a> {
                 Field::Rowid => table.rowid_column,
             });
         }
+        for (column, _, uses) in &target.generated {
+            if !changed.is_disjoint(uses) {
+                changed.insert(*column);
+            }
+        }
         let numbered = given.iter().any(|(field, _)| *field == Field::Rowid);
         let moves = match &target.key {
             None => numbered,
@@ -1956,6 +2229,7 @@ impl<'a> Compiler<'a> {
                 self.in_env(env, |own| own.column((target.own.row, column), None, to))?;
             }
         }
+        self.calculate(target, new, Some(&changed))?;
         let old = match how.fired {
             [] => None,
             _ => {
@@ -1969,9 +2243,15 @@ impl<'a> Compiler<'a> {
             }
         };
         let env = if self.fires(how.fired, TriggerTime::Before)? {
-            self.conform(target, new)?;
+            self.conform(target, new, true)?;
             let rows = [old, Some(new)];
-            self.fire(target, how.fired, TriggerTime::Before, rows, how.next)?;
+            self.fire(
+                target.table.columns.len(),
+                how.fired,
+                TriggerTime::Before,
+                rows,
+                how.next,
+            )?;
             // They can have changed the row, or removed it.
             let (_, env) = self.opened(target, &[], row, how.next)?;
             for (column, to) in (0..table.columns.len()).zip(new.first..) {
@@ -1980,6 +2260,7 @@ impl<'a> Compiler<'a> {
                     self.in_env(env, |own| own.column((target.own.row, column), None, to))?;
                 }
             }
+            self.calculate(target, new, Some(&changed))?;
             env
         } else {
             env
@@ -2034,7 +2315,13 @@ impl<'a> Compiler<'a> {
         self.emit(I::Changed { inserted: None })?;
         self.show(new)?;
         let rows = [old, Some(new)];
-        self.fire(target, how.fired, TriggerTime::After, rows, how.next)
+        self.fire(
+            target.table.columns.len(),
+            how.fired,
+            TriggerTime::After,
+            rows,
+            how.next,
+        )
     }
 
     fn remove_at(&mut self, target: &Target<'a>, row: Register) -> Result<()> {
@@ -2476,6 +2763,23 @@ impl<'a> Compiler<'a> {
         let values = values.ok_or_else(|| internal("the values of a table"))?;
         let mut given = Vec::with_capacity(link.columns.len());
         for ((column, _), new) in link.columns.iter().zip(key.saturating_add(width)..) {
+            let own = child.table.columns.get(*column);
+            if let Some(own) = own.filter(|own| own.generated.is_some()) {
+                let why = format!(
+                    "a foreign key cannot change the generated column {}.{}",
+                    child.table.name, own.name
+                );
+                let constant = self.constant(OwnedValue::Text(why.into_bytes().into()))?;
+                let message = self.take(1)?;
+                self.emit(I::Constant {
+                    constant,
+                    to: message,
+                })?;
+                return self.emit(I::Raise {
+                    message,
+                    undoes: Undoes::Statement,
+                });
+            }
             let default = values.defaults.get(*column).copied().flatten();
             let from = match (action, default) {
                 (Action::Cascade, _) => new,

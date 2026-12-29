@@ -419,6 +419,7 @@ fn tables_bring_their_expressions() {
     assert_eq!(count("SELECT b FROM g"), 1);
     assert_eq!(count("SELECT d FROM g"), 2);
     assert_eq!(count("DELETE FROM g"), 0);
+    assert_eq!(count("DELETE FROM g RETURNING a"), 2);
 
     let resolved = resolve(&[], "DELETE FROM t");
     let indexes = resolved.tables()[0].indexes.as_ref().unwrap();

@@ -265,13 +265,6 @@ impl<S: Storage> Maker<'_, S> {
             }
         };
         let (table, text) = self.without_null(format!("CREATE TABLE {text}"))?;
-        if table
-            .columns
-            .iter()
-            .any(|column| column.generated.is_some())
-        {
-            return Err(unsupported("generated columns in a new table, for now"));
-        }
         let root = if table.without_rowid() {
             self.changes.create_index()?
         } else {
@@ -470,29 +463,14 @@ impl<S: Storage> Maker<'_, S> {
         let on = &create.table.name;
         let instead = create.time == Some(TriggerTime::InsteadOf);
         let schema = self.schema;
-        let table = match (schema.table(&on.text), schema.view(&on.text)) {
-            (Some(_), _) if is_reserved(&on.text) => {
-                return Err(invalid("cannot create trigger on system table"));
-            }
-            (Some(table), _) if instead => {
-                let why = format!("cannot create INSTEAD OF trigger on table: {}", table.name);
-                return Err(invalid(why));
-            }
-            (Some(table), _) => table,
-            (None, Some(_)) if instead => {
-                return Err(unsupported("INSTEAD OF triggers, for now"));
-            }
-            (None, Some(view)) => {
-                let time = match create.time {
-                    Some(TriggerTime::After) => "AFTER",
-                    _ => "BEFORE",
-                };
-                let why = format!("cannot create {time} trigger on view: {}", view.name);
-                return Err(invalid(why));
-            }
-            (None, None) => return Err(no_such("table", on)),
-        };
-        if matches!(table.kind, TableKind::Virtual { .. }) {
+        let missing = || no_such("table", on);
+        if schema.table(&on.text).is_none() && schema.view(&on.text).is_none() {
+            return Err(missing());
+        }
+        if schema
+            .table(&on.text)
+            .is_some_and(|table| matches!(table.kind, TableKind::Virtual { .. }))
+        {
             return Err(invalid("cannot create triggers on virtual tables"));
         }
         if is_reserved(&name.text) {
@@ -505,9 +483,41 @@ impl<S: Storage> Maker<'_, S> {
             }
             return Err(invalid(format!("trigger {} already exists", name.text)));
         }
-        if let TriggerEvent::Update(columns) = &create.event {
+        let table = match (schema.table(&on.text), schema.view(&on.text)) {
+            (Some(_), _) if is_reserved(&on.text) => {
+                return Err(invalid("cannot create trigger on system table"));
+            }
+            (Some(table), _) if instead => {
+                let why = format!("cannot create INSTEAD OF trigger on table: {}", table.name);
+                return Err(invalid(why));
+            }
+            (Some(table), _) => Some(table),
+            (None, Some(_)) if instead => None,
+            (None, Some(view)) => {
+                let time = match create.time {
+                    Some(TriggerTime::After) => "AFTER",
+                    _ => "BEFORE",
+                };
+                let why = format!("cannot create {time} trigger on view: {}", view.name);
+                return Err(invalid(why));
+            }
+            (None, None) => return Err(missing()),
+        };
+        if let TriggerEvent::Update(columns) = &create.event
+            && !columns.is_empty()
+        {
             // SQLite takes these, and never runs the trigger for them.
-            let missing = |column: &&Name| table.column(&column.text).is_none();
+            let names: Vec<Box<str>> = match (table, schema.view(&on.text)) {
+                (Some(table), _) => table.columns.iter().map(|own| own.name.clone()).collect(),
+                (None, Some(view)) => {
+                    let parsed = crate::listing::query_of(view)?;
+                    let limits = &self.making.query;
+                    let mut left = limits.expanded;
+                    crate::resolve::resolve_view(&parsed.0, &parsed.1, schema, limits, &mut left)?.1
+                }
+                (None, None) => Vec::new(),
+            };
+            let missing = |column: &&Name| !names.iter().any(|own| same_name(own, &column.text));
             if let Some(column) = columns.iter().find(missing) {
                 return Err(no_such("column", column));
             }

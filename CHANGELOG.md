@@ -70,6 +70,9 @@ versioning: [SemVer](https://semver.org/).
 - A basic planner: conditions with `=`, `IN`, `IS`, `BETWEEN`, `<` and the like find
   rows by number, by primary key or in an index. `INDEXED BY` and `NOT INDEXED` are
   followed. `Program::plan` says what was chosen.
+- `INSTEAD OF` triggers, and with them `INSERT`, `UPDATE` and `DELETE` on views.
+- Generated columns, stored and virtual, in new tables and with `ALTER TABLE … ADD
+  COLUMN`. Rows of tables that have them can be written.
 - The planner reads an index alone if that has all that is needed, uses indexes on
   expressions and with a `WHERE`, one for each side of an `OR`, and makes one for a
   join without. `GROUP BY` and `DISTINCT` can use the order of an index, and

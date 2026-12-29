@@ -656,6 +656,11 @@ impl Resolved {
                     SourceKind::Table(table) => {
                         break table.columns.get(*column).map(|column| column.affinity);
                     }
+                    SourceKind::Query(_)
+                        if matches!(self.source(*source).kind, SourceKind::Fired(_)) =>
+                    {
+                        break None;
+                    }
                     SourceKind::Query(query) | SourceKind::Recursive(query) => {
                         let column = self.query(*query).columns.get(*column);
                         break column.and_then(|column| column.affinity);

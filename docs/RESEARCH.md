@@ -138,6 +138,21 @@ SELECT 1 FROM q n WHERE (n.d, 'A') = (SELECT count(*), n.b WHERE n.a = n.b); -- 
 
 With a `+` before the condition the row is there. SQLDB gives it in both cases.
 
+### 1.11 An index with a generated column and a row that refers to itself
+
+SQLite 3.55.0 refuses an update that changes nothing. 3.46.1 does not:
+
+```sql
+PRAGMA foreign_keys = ON;
+CREATE TABLE c(id INTEGER PRIMARY KEY, a, g AS (a), p INT REFERENCES c(id));
+CREATE INDEX i ON c(p, g);
+INSERT INTO c(id, a, p) VALUES (1, 2, 1), (2, 3, 1);
+UPDATE c SET id = 1 WHERE id = 1;  -- FOREIGN KEY constraint failed
+```
+
+It needs the index with the generated column, a row that refers to itself, and another
+that refers to it. SQLDB accepts it.
+
 ## 2. Group commit
 
 Measured on SQLite 3.46.1 with `synchronous = FULL`, one row per commit, using

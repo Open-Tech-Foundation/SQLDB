@@ -660,7 +660,7 @@ impl<'a, S: Storage> Maker<'a, S> {
         }
         let mut checks = Vec::new();
         let mut given = None;
-        let (mut refers, mut not_null) = (false, false);
+        let (mut refers, mut not_null, mut generated) = (false, false, false);
         for constraint in &column.constraints {
             match &constraint.rule {
                 ColumnConstraint::PrimaryKey { .. } => {
@@ -669,9 +669,7 @@ impl<'a, S: Storage> Maker<'a, S> {
                 ColumnConstraint::Unique(_) => {
                     return Err(invalid("cannot add a UNIQUE column"));
                 }
-                ColumnConstraint::Generated { .. } => {
-                    return Err(unsupported("adding a generated column, for now"));
-                }
+                ColumnConstraint::Generated { .. } => generated = true,
                 ColumnConstraint::Check(check) => checks.push(check),
                 ColumnConstraint::Default(value) => given = Some(value),
                 ColumnConstraint::References(_) => refers = true,
@@ -696,6 +694,14 @@ impl<'a, S: Storage> Maker<'a, S> {
         if !has_rows {
             return Ok(schema);
         }
+        let new = altered(&schema, &table.name)?.columns.last();
+        let new = new.ok_or_else(|| ErrorKind::Internal("no columns".into()))?;
+        let (own, column) = (quoted(&table.name), quoted(&name.text));
+        if new.generated.as_ref().is_some_and(|how| how.stored) {
+            return Err(invalid(
+                "cannot add a STORED generated column to a table with rows",
+            ));
+        }
         // The rows that there are get the default when they are read.
         let value = match given {
             None => OwnedValue::Null,
@@ -709,12 +715,25 @@ impl<'a, S: Storage> Maker<'a, S> {
                 "cannot add a REFERENCES column to a table with rows if its default is not NULL",
             ));
         }
-        if not_null && is_null {
+        if generated {
+            let sql = format!("SELECT 1 FROM {own} WHERE {column} IS NULL LIMIT 1");
+            if not_null && self.finds(&schema, &sql)? {
+                let names = [&*new.name];
+                return Err(violated(ConstraintKind::NotNull, table, &names, None));
+            }
+            let sql = format!("SELECT 1 FROM {own} WHERE {column} IS NOT NULL LIMIT 1");
+            let checked = self.making.query.foreign_keys != ForeignKeys::Off;
+            if refers && checked && self.finds(&schema, &sql)? {
+                return Err(invalid(
+                    "cannot add a generated REFERENCES column to a table with rows in which it \
+                     is not NULL",
+                ));
+            }
+        } else if not_null && is_null {
             return Err(invalid(
                 "cannot add a NOT NULL column to a table with rows if its default is NULL",
             ));
         }
-        let (own, column) = (quoted(&table.name), quoted(&name.text));
         for check in checks {
             let check = self.text_of(check);
             let sql = format!("SELECT 1 FROM {own} WHERE ({check}) IS FALSE LIMIT 1");
@@ -725,21 +744,20 @@ impl<'a, S: Storage> Maker<'a, S> {
                 )));
             }
         }
-        let new = altered(&schema, &table.name)?.columns.last();
-        let types = new.map(|column| match &*column.type_name {
+        let kind = match &*new.type_name {
             "INT" | "INTEGER" => "integer",
             "REAL" => "real",
             "TEXT" => "text",
             "BLOB" => "blob",
             _ => "",
-        });
-        if let Some(kind) = types.filter(|kind| table.strict() && !kind.is_empty() && !is_null) {
-            let sql = format!("SELECT 1 FROM {own} WHERE typeof({column}) <> '{kind}' LIMIT 1");
+        };
+        if table.strict() && !kind.is_empty() && (generated || !is_null) {
+            let sql = format!(
+                "SELECT 1 FROM {own} WHERE typeof({column}) NOT IN ('{kind}', 'null') LIMIT 1"
+            );
             if self.finds(&schema, &sql)? {
-                return Err(invalid(format!(
-                    "the default of {} is no {kind}",
-                    name.text
-                )));
+                let what = if generated { "a value" } else { "the default" };
+                return Err(invalid(format!("{what} of {} is no {kind}", name.text)));
             }
         }
         Ok(schema)
