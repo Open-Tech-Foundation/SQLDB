@@ -43,6 +43,8 @@ fn run(conn: &mut Conn<'_>, sql: &str) {
 fn refused(conn: &mut Conn<'_>, sql: &str, why: &str) {
     let error = conn.execute_script(sql).unwrap_err().to_string();
     assert!(error.contains(why), "{sql}: {error}");
+    // The statement is wrong, and not the file.
+    assert!(!error.contains("damaged"), "{sql}: {error}");
 }
 
 fn is_sound(conn: &mut Conn<'_>) {

@@ -147,6 +147,8 @@ versioning: [SemVer](https://semver.org/).
   Every aggregate can be one too.
 
 ### Fixed
+- `CREATE TABLE` and `ALTER TABLE` with a generated column that needs its own value
+  call the statement wrong, and no longer the file damaged.
 - A WAL with pages of another size than the database's is always an error, also when it
   brings a page 1 of its own.
 - An aggregate that is only in the `ORDER BY` of a query without `FROM` is always an

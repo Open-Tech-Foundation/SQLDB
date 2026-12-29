@@ -16,7 +16,7 @@ use otf_sqldb_syntax::{
 use super::{Maker, in_main, is_reserved, no_such, quoted, text_value, unsupported};
 use crate::compile::{default, written};
 use crate::error::{Constraint, ConstraintKind, Error, ErrorKind, Result, Undoes, invalid};
-use crate::resolve::{ForeignKeys, Meaning, Note, Object, notes, own_expressions};
+use crate::resolve::{ForeignKeys, Meaning, Note, Object, notes, own_expressions, unwritten};
 use crate::resolved::collation;
 use crate::schema::{Row, Schema, define};
 use crate::table::{Indexed, Origin, Table, TableKind, folded, same_name};
@@ -297,7 +297,8 @@ impl<'a, S: Storage> Maker<'a, S> {
         }
         let texts = BTreeMap::from([(("table", folded(&table.name)), text)]);
         let schema = self.store(&texts, None)?;
-        own_expressions(&schema, altered(&schema, &table.name)?, self.making.query)?;
+        own_expressions(&schema, altered(&schema, &table.name)?, self.making.query)
+            .map_err(unwritten)?;
         Ok(schema)
     }
 

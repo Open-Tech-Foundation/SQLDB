@@ -213,7 +213,20 @@ pub(crate) fn definition(
     let purpose = Purpose::Define(index);
     let resolver = Resolver::new(schema, &AllowAll, limits, most, purpose);
     resolver.writes_to(table, index.is_none())?;
-    resolver.finish()
+    let done = resolver.finish();
+    if index.is_none() {
+        done.map_err(unwritten)
+    } else {
+        done
+    }
+}
+
+/// The error for a definition that is not in the file yet: nothing is damaged.
+pub(crate) fn unwritten(mut error: Error) -> Error {
+    if let ErrorKind::Schema { why, .. } = &mut error.kind {
+        error.kind = ErrorKind::Invalid(std::mem::take(why));
+    }
+    error
 }
 
 /// Settles the names in all that a table's definition says about its rows.
