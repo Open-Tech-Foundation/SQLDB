@@ -759,11 +759,11 @@ impl<'d, S: Storage> Connection<'d, S> {
         let truth = || truth.ok_or_else(|| invalid("expected ON or OFF"));
         match &*name.text.to_ascii_lowercase() {
             "foreign_keys" => {
-                // SQLite ignores it there.
-                if self.begun.is_some() {
-                    return Err(invalid("foreign_keys cannot change within a transaction"));
+                let truth = truth()?;
+                // Within a transaction it does nothing, as in SQLite (D23).
+                if self.begun.is_none() {
+                    self.foreign_keys = truth;
                 }
-                self.foreign_keys = truth()?;
             }
             "defer_foreign_keys" => {
                 if self.begun.is_none() {

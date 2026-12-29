@@ -443,12 +443,6 @@ fn foreign_keys() {
     assert_eq!(rows(&mut conn, "PRAGMA foreign_keys"), "0");
     conn.execute_script("PRAGMA foreign_keys = 1").unwrap();
     assert_eq!(code(&mut conn, "INSERT INTO c VALUES (8, 1)"), broken);
-    // Nothing is accepted and then ignored.
-    assert_eq!(
-        code(&mut conn, "BEGIN; PRAGMA foreign_keys = 0"),
-        ErrorCode::Invalid
-    );
-    conn.execute("ROLLBACK", &[]).unwrap();
     assert_eq!(
         code(&mut conn, "PRAGMA defer_foreign_keys = 1"),
         ErrorCode::Invalid
@@ -456,6 +450,73 @@ fn foreign_keys() {
     assert_eq!(
         code(&mut conn, "PRAGMA foreign_keys = 2"),
         ErrorCode::Invalid
+    );
+    sound(&storage);
+}
+
+#[test]
+fn foreign_keys_do_not_change_within_a_transaction() {
+    let (storage, db) = new();
+    let mut conn = db.connect();
+    conn.execute_script(
+        "CREATE TABLE p (id INTEGER PRIMARY KEY);
+         CREATE TABLE c (p REFERENCES p ON DELETE CASCADE);
+         INSERT INTO p VALUES (1), (2);
+         INSERT INTO c VALUES (1), (2)",
+    )
+    .unwrap();
+    let broken = ErrorCode::ForeignKeyViolation;
+    for (begin, end) in [
+        ("BEGIN", "COMMIT"),
+        ("BEGIN IMMEDIATE", "ROLLBACK"),
+        ("SAVEPOINT s", "RELEASE s"),
+    ] {
+        // Off does nothing: they still act, and still refuse.
+        conn.execute_script(&format!("{begin}; PRAGMA foreign_keys = OFF"))
+            .unwrap();
+        assert_eq!(rows(&mut conn, "PRAGMA foreign_keys"), "1", "{begin}");
+        assert_eq!(code(&mut conn, "INSERT INTO c VALUES (9)"), broken);
+        // But what is no value is an error here too.
+        let wrong = code(&mut conn, "PRAGMA foreign_keys = maybe");
+        assert_eq!(wrong, ErrorCode::Invalid);
+        conn.execute_script(&format!("DELETE FROM p WHERE id = 1; {end}"))
+            .unwrap();
+        // Nor does it wait for the end.
+        assert_eq!(rows(&mut conn, "PRAGMA foreign_keys"), "1", "{begin}");
+    }
+    assert_eq!(rows(&mut conn, "SELECT p FROM c"), "2");
+    // And neither does on.
+    conn.execute_script(
+        "PRAGMA foreign_keys = OFF; BEGIN; PRAGMA foreign_keys = ON;
+         INSERT INTO c VALUES (9); COMMIT",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut conn, "PRAGMA foreign_keys"), "0");
+    sound(&storage);
+}
+
+#[test]
+fn a_migration_can_rebuild_a_table() {
+    // As drizzle-kit writes it, and as its migrator runs it.
+    let (storage, db) = new();
+    let mut conn = db.connect();
+    conn.execute_script(
+        "CREATE TABLE a (id INTEGER PRIMARY KEY);
+         CREATE TABLE b (id INTEGER PRIMARY KEY, a REFERENCES a ON DELETE CASCADE);
+         INSERT INTO a VALUES (1); INSERT INTO b VALUES (1, 1);
+         PRAGMA foreign_keys = OFF; BEGIN IMMEDIATE;
+         PRAGMA foreign_keys=OFF;
+         CREATE TABLE new_a (id INTEGER PRIMARY KEY, n TEXT);
+         INSERT INTO new_a (id) SELECT id FROM a;
+         DROP TABLE a; ALTER TABLE new_a RENAME TO a;
+         PRAGMA foreign_keys=ON;
+         COMMIT; PRAGMA foreign_keys = ON",
+    )
+    .unwrap();
+    assert_eq!(rows(&mut conn, "SELECT * FROM b"), "1 1");
+    assert_eq!(
+        code(&mut conn, "INSERT INTO b VALUES (2, 2)"),
+        ErrorCode::ForeignKeyViolation
     );
     sound(&storage);
 }

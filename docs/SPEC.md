@@ -106,7 +106,7 @@ exactly.
 | Foreign keys off unless enabled | On. `PRAGMA foreign_keys = OFF` still works, for migrations |
 | `"text"` becomes a string when no column has that name | An error naming the column. Accepted only when read from an existing schema |
 | An unknown `PRAGMA` is ignored | An error |
-| `PRAGMA foreign_keys` in a transaction, and `defer_foreign_keys` outside one, do nothing | An error |
+| `PRAGMA defer_foreign_keys` outside a transaction does nothing | An error |
 | Only the first statement of a text is prepared | An error, unless run as a script |
 | A condition or order that cannot matter is not checked: `nosuch AND 0`, `x IN ()`, the order in `EXISTS`, the `ON` of a `LEFT JOIN` that adds nothing to `DISTINCT` | Names and shapes are always checked |
 | `COLLATE nosuch` is accepted where nothing is compared | An error |
@@ -170,7 +170,9 @@ exactly.
 | The definition of a table made from a query is stored over several lines if it is long | Always on one line, with every name in quotes |
 
 Any other difference is a bug. Anything unsupported is an error that names it;
-nothing is accepted and then ignored.
+nothing is accepted and then ignored, with one exception: `PRAGMA foreign_keys = …`
+within a transaction or savepoint does nothing, as in SQLite (D23). Reading it back
+says what holds.
 
 ## 3. Left out
 

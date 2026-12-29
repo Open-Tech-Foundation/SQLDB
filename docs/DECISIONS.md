@@ -170,6 +170,14 @@ nobody promises that, so a program that makes tokens in SQL brings its own.
 would carry; reading `/dev/urandom` or `/etc/localtime`, as the engine opens no file (D2).
 *Accepted cost:* `'localtime'` is an error until a host knows the zone.
 
+## D23: `PRAGMA foreign_keys` within a transaction does nothing
+2026-12-29. As in SQLite: no effect and no error. Migrations are written against that, and those of
+`drizzle-kit` set it within the transaction that runs them.
+
+*Rejected:* an error, which stopped such migrations; letting it take effect there, as a
+migration that SQLite runs with its foreign keys on would then lose their protection.
+*Accepted cost:* the one setting that is accepted and then ignored.
+
 ---
 
 ## Open questions
